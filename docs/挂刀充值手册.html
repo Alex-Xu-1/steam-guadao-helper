@@ -1,0 +1,490 @@
+<title>挂刀充值手册</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one reading column, a ledger-style timeline up top, numbered step rail for the real sequence */
+:root{
+  --bg:#F1F3F5; --surface:#FFFFFF; --ink:#15202B; --muted:#5B6773; --line:#D6DCE2;
+  --accent:#1E6B5A; --accent-soft:#E2EFEB; --warn:#A8501B; --warn-soft:#F7E9DF; --ok:#2E7A4C; --bad:#B23A3A;
+  --f-body:"Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+  --f-display:"Space Grotesk","Noto Sans SC","PingFang SC",system-ui,sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0F151B; --surface:#161E26; --ink:#E5EAEF; --muted:#97A3AF; --line:#27323D;
+  --accent:#55B79E; --accent-soft:#17302A; --warn:#E08A55; --warn-soft:#33231A; --ok:#5DBB84; --bad:#E06A6A; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0F151B; --surface:#161E26; --ink:#E5EAEF; --muted:#97A3AF; --line:#27323D;
+  --accent:#55B79E; --accent-soft:#17302A; --warn:#E08A55; --warn-soft:#33231A; --ok:#5DBB84; --bad:#E06A6A; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15.5px;line-height:1.7;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:40px 80px}
+.wrap{max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:56px}
+h1,h2,h3{font-family:var(--f-display);text-wrap:balance;line-height:1.3;margin:0}
+h1{font-size:clamp(28px,5vw,38px);font-weight:700;letter-spacing:-.01em}
+h2{font-size:22px;font-weight:700;display:flex;align-items:baseline;gap:10px}
+h3{font-size:16.5px;font-weight:700}
+p{margin:0}
+a{color:var(--accent);text-underline-offset:3px}
+a:focus-visible,button:focus-visible,input:focus-visible,label:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.eyebrow{font-family:var(--f-mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.lede{color:var(--muted);max-width:62ch;margin-top:12px}
+section{display:flex;flex-direction:column;gap:18px}
+.sec-tag{font-family:var(--f-mono);font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.06em}
+.mono{font-family:var(--f-mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)}
+.small{font-size:13.5px}
+
+/* summary strip */
+.flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.flow div{background:var(--surface);padding:14px 16px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.flow b{font-family:var(--f-display);font-size:15px}
+.flow span{font-size:13px;color:var(--muted)}
+.flow .k{font-family:var(--f-mono);font-size:12px;color:var(--accent)}
+
+/* timeline */
+.timeline{display:grid;grid-template-columns:1fr 2.2fr 1fr;align-items:stretch;gap:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface)}
+.timeline > div{padding:16px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.timeline .wait{background:repeating-linear-gradient(135deg,transparent 0 8px,var(--accent-soft) 8px 16px);border-inline:1px dashed var(--line);justify-content:center;align-items:center;text-align:center}
+.timeline .day{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.timeline .mins{font-family:var(--f-display);font-size:26px;font-weight:700;color:var(--accent)}
+@media (max-width:560px){.timeline{grid-template-columns:1fr}.timeline .wait{border-inline:0;border-block:1px dashed var(--line);padding:12px}}
+
+/* tool cards */
+.tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.tool{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.tool .role{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-family:var(--f-mono);padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);width:fit-content}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.chip.bad{background:var(--warn-soft);color:var(--bad)}
+.notuse{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:var(--surface);display:flex;flex-direction:column;gap:6px}
+.notuse ul{margin:0;padding-left:1.2em}
+
+/* checklist */
+.check{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden}
+.check label{display:grid;grid-template-columns:22px 1fr;gap:12px;padding:12px 16px;border-top:1px solid var(--line);cursor:pointer;align-items:start}
+.check label:first-child{border-top:0}
+.check input{width:18px;height:18px;margin-top:4px;accent-color:var(--accent)}
+.check label:has(input:checked) .t{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--line)}
+.check .t b{font-weight:600}
+.check.steps label.inl{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface);width:fit-content;grid-template-columns:none}
+.check.steps label.inl input{margin-top:0}
+.check .d{display:block;font-size:13.5px;color:var(--muted);margin-top:2px}
+.progress{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--muted)}
+.bar{flex:1;height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .25s}
+.resetbtn{font:inherit;font-size:13px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:6px;padding:3px 10px;cursor:pointer}
+.resetbtn:hover{color:var(--ink)}
+
+/* steps */
+.steps{display:flex;flex-direction:column;gap:0;counter-reset:s}
+.step{display:grid;grid-template-columns:44px 1fr;gap:16px;position:relative;padding-bottom:28px}
+.step:last-child{padding-bottom:0}
+.step::before{content:"";position:absolute;left:21px;top:40px;bottom:0;width:2px;background:var(--line)}
+.step:last-child::before{display:none}
+.num{width:44px;height:44px;border-radius:50%;border:2px solid var(--accent);display:grid;place-items:center;font-family:var(--f-mono);font-weight:600;color:var(--accent);background:var(--bg);position:relative;z-index:1}
+.step.pause .num{border-style:dashed;color:var(--muted);border-color:var(--muted)}
+.body{display:flex;flex-direction:column;gap:10px;min-width:0;padding-top:6px}
+.meta{display:flex;flex-wrap:wrap;gap:8px}
+.body ol,.body ul{margin:0;padding-left:1.25em;display:flex;flex-direction:column;gap:4px}
+.tip{border-left:3px solid var(--warn);background:var(--warn-soft);padding:10px 14px;border-radius:0 8px 8px 0;font-size:14px}
+.tip b{color:var(--warn)}
+.ok{border-left:3px solid var(--accent);background:var(--accent-soft);padding:10px 14px;border-radius:0 8px 8px 0;font-size:14px}
+
+/* tables */
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:520px;font-size:14px}
+th,td{text-align:left;padding:10px 14px;border-top:1px solid var(--line);vertical-align:top}
+thead th{border-top:0;font-family:var(--f-mono);font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.04em;background:var(--bg)}
+td.n{font-family:var(--f-mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* calculator */
+.calc{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px;display:grid;grid-template-columns:1fr 1fr;gap:24px}
+@media (max-width:640px){.calc{grid-template-columns:1fr}}
+.calc fieldset{border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:12px;min-width:0}
+.calc legend{font-family:var(--f-display);font-weight:700;font-size:15.5px;margin-bottom:6px;padding:0}
+.field{display:flex;flex-direction:column;gap:4px}
+.field label{font-size:13px;color:var(--muted)}
+.field input{font:inherit;font-family:var(--f-mono);font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);width:100%}
+.out{border-top:1px dashed var(--line);padding-top:12px;display:flex;flex-direction:column;gap:6px}
+.out .row{display:flex;justify-content:space-between;gap:12px;font-size:14px}
+.out .row b{font-family:var(--f-mono);font-variant-numeric:tabular-nums}
+.out .big{font-family:var(--f-display);font-size:30px;font-weight:700}
+.verdict{font-size:13px;font-family:var(--f-mono);padding:3px 10px;border-radius:999px;width:fit-content}
+.v-great{background:var(--accent-soft);color:var(--ok)}
+.v-ok{background:var(--accent-soft);color:var(--accent)}
+.v-meh{background:var(--warn-soft);color:var(--warn)}
+.v-bad{background:var(--warn-soft);color:var(--bad)}
+
+/* red lines */
+.redlines{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.red{background:var(--surface);border:1px solid var(--line);border-top:3px solid var(--bad);border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.red h3{font-size:15px}
+.red p{font-size:13.5px;color:var(--muted)}
+
+details{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 16px}
+details+details{margin-top:-8px}
+summary{cursor:pointer;font-weight:600}
+details p{margin-top:8px;color:var(--muted);font-size:14.5px}
+.sources{font-size:13px;color:var(--muted);columns:2 260px;column-gap:24px;padding-left:1.2em;margin:0}
+.sources li{break-inside:avoid;margin-bottom:4px}
+footer{font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:16px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">CS2 饰品 → Steam 钱包 · 半自动方案 · 2026-11 版</div>
+  <h1 style="margin-top:8px">挂刀充值手册</h1>
+  <p class="lede">只为了便宜买 Steam 游戏：用人民币在第三方平台买 CS2 饰品，等交易保护期结束后在 Steam 社区市场卖掉，换成钱包余额。按目前行情，花 80–85 元左右能换到 100 元余额。整套方案不交出任何账号凭据，每批只需手动操作两次，共约 15 分钟。</p>
+</header>
+
+<section>
+  <div class="flow" aria-label="流程概览">
+    <div><span class="k">找</span><b>SkinPan 选饰品</b><span>比例 0.78–0.85，高流动性</span></div>
+    <div><span class="k">买</span><b>BUFF 下单</b><span>手动，每件约 30 秒</span></div>
+    <div><span class="k">收</span><b>Steam 接受报价</b><span>只收不出，无需令牌确认</span></div>
+    <div><span class="k">等</span><b>交易保护期</b><span>约 7 天，不能出售</span></div>
+    <div><span class="k">卖</span><b>SEE 批量上架</b><span>手机里一次性全部确认</span></div>
+  </div>
+  <div class="timeline" aria-label="一批的时间线">
+    <div><span class="day">第 1 天</span><span class="mins">≈10 分钟</span><span class="small muted">选饰品、下单、收货</span></div>
+    <div class="wait"><span class="day">第 2–7 天</span><span class="small muted">交易保护期，什么都不用做</span></div>
+    <div><span class="day">约第 8 天</span><span class="mins">≈5 分钟</span><span class="small muted">上架、确认、看成交</span></div>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">工具</span>
+  <h2>只用三样东西</h2>
+  <div class="tools">
+    <div class="tool">
+      <span class="role">选饰品 · 只读</span>
+      <h3><a href="https://skinpan.com/zh/steam-balance" target="_blank" rel="noopener">SkinPan 挂刀行情</a></h3>
+      <p class="small muted">各平台最低买入价对比 Steam 扣费后的到手额，直接给出比例、流动性和 7 日走势。不登录、不碰账号。</p>
+      <span class="chip">风险 0</span>
+    </div>
+    <div class="tool">
+      <span class="role">买入 · 有担保的平台</span>
+      <h3><a href="https://buff.163.com" target="_blank" rel="noopener">网易 BUFF</a></h3>
+      <p class="small muted">卖家撤销交易会被扣保证金并赔付买家，货款等保护期结束才结算给卖家。悠悠有品可以作为备选。</p>
+      <span class="chip">有赔付规则</span>
+    </div>
+    <div class="tool">
+      <span class="role">上架 · 浏览器脚本</span>
+      <h3><a href="https://github.com/Nuklon/Steam-Economy-Enhancer" target="_blank" rel="noopener">Steam Economy Enhancer</a></h3>
+      <p class="small muted">开源油猴脚本，在你的 Steam 库存页面加上“批量按市场价出售”。需要你点击才执行，每个挂单仍要在手机上确认。</p>
+      <span class="chip">风险很低</span>
+    </div>
+  </div>
+  <div class="notuse">
+    <h3>刻意不用的</h3>
+    <ul class="small">
+      <li><b>Steamauto 自动收货</b>：每批只省一两分钟，却要交出令牌文件（maFile）和平台 Cookie。</li>
+      <li><b>steamguard-cli / ASF 自动确认</b>：规则写错一条，钓鱼报价也会被自动放行。</li>
+      <li><b>闭源“自动挂刀”工具</b>：账号凭据放在别人的服务器上，违规和盗号两头都有风险。</li>
+      <li><b>低价礼品卡、代充、来路不明的 Key</b>：这不属于挂刀，是黑卡资金，最容易吃红信。</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">只做一次</span>
+  <h2>准备工作</h2>
+  <p class="muted small">勾选状态只保存在你这个浏览器里。具体条件以 Steam 帮助页面为准。</p>
+  <div class="progress"><div class="bar"><i id="setupBar"></i></div><span id="setupCount" class="mono">0/8</span><button class="resetbtn" type="button" data-reset="setup">清空</button></div>
+  <div class="check" data-group="setup">
+    <label><input type="checkbox" id="s1"><span class="t"><b>开通 Steam 手机令牌</b>，并且已经用满 7 天以上<span class="d">没有令牌或开通不满 7 天，交易和市场挂单会被暂扣（最长 15 天），整个周期会拖得更久。</span></span></label>
+    <label><input type="checkbox" id="s2"><span class="t"><b>确认社区市场可以用</b><span class="d">一般要求：开通令牌满 15 天、过去一年有过 Steam 消费、最近没有改密码或在新设备上登录。打开 steamcommunity.com/market，能看到出售入口就说明没问题。</span></span></label>
+    <label><input type="checkbox" id="s3"><span class="t"><b>库存隐私设为“公开”</b><span class="d">个人资料 → 编辑 → 隐私设置 → 库存：公开。第三方平台需要能看到你的库存，才能确认收货。</span></span></label>
+    <label><input type="checkbox" id="s4"><span class="t"><b>复制你的交易链接</b><span class="d">直接打开 <a href="https://steamcommunity.com/my/tradeoffers/privacy" target="_blank" rel="noopener">steamcommunity.com/my/tradeoffers/privacy</a>（需要先在浏览器里登录 Steam），页面最下方“第三方网站”一栏里以 <span class="mono">https://steamcommunity.com/tradeoffer/new/?partner=</span> 开头的就是。客户端里的路径：库存 → 交易报价 → “谁可以向我发送交易报价？”。只把它填到 BUFF 的官方页面里。</span></span></label>
+    <label><input type="checkbox" id="s5"><span class="t"><b>注册 BUFF 并绑定 Steam 账号和交易链接</b><span class="d">官网是 <a href="https://buff.163.com" target="_blank" rel="noopener">buff.163.com</a>（网易出品），认准这个域名，搜索结果里的仿冒站很多。只通过 Steam 官方登录页授权。<b>作为买家不需要提供 Steam API Key</b>，任何网站向你要 API Key 都要提高警惕。</span></span></label>
+    <label><input type="checkbox" id="s6"><span class="t"><b>检查并作废陌生的 API Key</b><span class="d">打开 steamcommunity.com/dev/apikey。如果有一个不是你自己申请的 Key，立即撤销，然后修改密码。这是被盗号时最常见的后门。</span></span></label>
+    <label><input type="checkbox" id="s7"><span class="t"><b>安装 Tampermonkey 和 Steam Economy Enhancer</b><span class="d">装好 Tampermonkey 后，打开官方一键安装链接 <a href="https://raw.githubusercontent.com/Nuklon/Steam-Economy-Enhancer/master/code.user.js" target="_blank" rel="noopener">code.user.js</a>，在弹出的安装页点“安装”。Chrome 需要先在扩展详情里打开“允许用户脚本”，否则脚本不会运行。SEE 的 README 写的是 Violentmonkey，用 Tampermonkey 一般也可以，如果库存页没出现出售按钮，换成 Violentmonkey 再试。</span></span></label>
+    <label><input type="checkbox" id="s8"><span class="t"><b>准备一个记账表</b><span class="d">每批记录：日期、饰品、买入价、Steam 到手额、实际比例。跑两三批就知道你自己的真实折扣。用挂刀助手程序的话会自动记账，导出 CSV。</span></span></label>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">每一批</span>
+  <h2>操作步骤</h2>
+  <div class="progress"><div class="bar"><i id="batchBar"></i></div><span id="batchCount" class="mono">0/7</span><button class="resetbtn" type="button" data-reset="batch">开始新的一批</button></div>
+
+  <div class="steps check" data-group="batch" style="border:0;background:none;overflow:visible">
+
+    <div class="step">
+      <div class="num">1</div>
+      <div class="body">
+        <h3>定目标：要多少余额</h3>
+        <div class="meta"><span class="chip">1 分钟</span><span class="chip">第 1 天</span></div>
+        <p>算出你接下来要买的游戏还差多少余额，多留 5–10% 的余量，用来应对价格下跌。一批控制在 <span class="mono">¥200–¥2,000</span>。</p>
+        <label class="inl"><input type="checkbox" id="b1"> <span class="t small">已定好目标余额</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">2</div>
+      <div class="body">
+        <h3>在 SkinPan 选饰品</h3>
+        <div class="meta"><span class="chip">3–5 分钟</span></div>
+        <ol>
+          <li>打开 SkinPan 挂刀行情，选择“现金 → Steam 余额”，买入平台筛选 BUFF。</li>
+          <li><b>不要直接选排在最前面的。</b>比例 0.3 左右的多是几毛钱的印花，Steam 上的挂单价根本卖不出去。</li>
+          <li>按下面的“选饰品标准”挑 3–5 种饰品分散买，别全押在一种上。</li>
+          <li>用下面的计算器核一遍：BUFF 价格 ÷ Steam 到手额。</li>
+        </ol>
+        <label class="inl"><input type="checkbox" id="b2"> <span class="t small">已定好购物清单</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">3</div>
+      <div class="body">
+        <h3>在 BUFF 下单</h3>
+        <div class="meta"><span class="chip">约 5 分钟</span><span class="chip">每件约 30 秒</span></div>
+        <ol>
+          <li>搜索饰品，确认磨损等级和你在 SkinPan 上看到的一致。</li>
+          <li>选最低价或接近最低价的在售商品，付款。</li>
+          <li>订单进入“等待卖家发货”。卖家会给你发一个 Steam 交易报价。</li>
+        </ol>
+        <div class="tip"><b>只在平台内付款。</b>任何让你走微信、支付宝、QQ 私下转账的卖家都不要理。这正是“7 天撤销交易”骗局的标准套路。</div>
+        <label class="inl"><input type="checkbox" id="b3"> <span class="t small">已全部下单</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">4</div>
+      <div class="body">
+        <h3>在 Steam 接受报价</h3>
+        <div class="meta"><span class="chip">每件 10–20 秒</span><span class="chip warn">别拖太久</span></div>
+        <ol>
+          <li>Steam 客户端或手机 App 收到报价通知后，打开报价。</li>
+          <li><b>核对：你这一侧是空的</b>（不付出任何物品），对方那一侧是你买的饰品。</li>
+          <li>点接受。只收不出的报价不需要令牌确认。</li>
+          <li>回到 BUFF，确认订单显示已完成。</li>
+        </ol>
+        <div class="tip"><b>你这一侧有任何物品，一律拒绝。</b>买东西永远不需要你付出物品。报价长时间不接受，订单可能被取消并退款，不会亏钱，但要重新买。</div>
+        <label class="inl"><input type="checkbox" id="b4"> <span class="t small">已全部收货</span></label>
+      </div>
+    </div>
+
+    <div class="step pause">
+      <div class="num">7d</div>
+      <div class="body">
+        <h3>等交易保护期结束</h3>
+        <div class="meta"><span class="chip">0 分钟</span><span class="chip">约 7 天</span></div>
+        <p>通过交易得到的 CS2 饰品有大约 7 天的保护期，期间不能在 Steam 市场出售，库存里会显示可以出售的时间。</p>
+        <div class="tip"><b>永远不要点“撤销交易”。</b>它会把你 7 天内所有带保护的交易一起撤回，并且锁住你的交易和社区市场 30 天。</div>
+        <p class="small muted">这一周里饰品价格可能下跌，这是挂刀最主要的成本。只要选的是高流动性饰品并分散购买，通常只会损失一两个点。</p>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">5</div>
+      <div class="body">
+        <h3>用 SEE 批量上架</h3>
+        <div class="meta"><span class="chip">1–2 分钟</span><span class="chip">约第 8 天</span></div>
+        <ol>
+          <li>在浏览器里打开你的 Steam 库存页面（不是客户端），切换到 CS2 库存。</li>
+          <li>SEE 会在页面上加出售按钮：选中这批饰品，用“按最低挂单价出售”批量上架。按钮的具体名称以脚本当前版本为准。</li>
+          <li>想更快成交，可以在 SEE 设置里把价格设成比最低价低一分，或者直接卖给最高求购（立即成交，价格略低）。</li>
+        </ol>
+        <label class="inl"><input type="checkbox" id="b5"> <span class="t small">已全部挂单</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">6</div>
+      <div class="body">
+        <h3>在手机上确认挂单</h3>
+        <div class="meta"><span class="chip">约 30 秒</span></div>
+        <p>打开 Steam 手机 App → 令牌 → 确认。<b>核对列表里全是你刚挂的饰品</b>，再点“全部确认”。如果出现你不认识的交易确认，不要点，先检查账号安全。</p>
+        <label class="inl"><input type="checkbox" id="b6"> <span class="t small">已确认</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">7</div>
+      <div class="body">
+        <h3>看成交、改价、记账</h3>
+        <div class="meta"><span class="chip">0–3 分钟</span></div>
+        <p>高流动性饰品一般几分钟到几小时就会卖出。隔天还没卖出的，撤下后按新的最低价重挂。全部成交后，在记账表里记下实际到手额和比例。</p>
+        <div class="ok">余额到账，就可以去买游戏了。最好平时比例低的时候提前倒好，别等大促当天再开始。</div>
+        <label class="inl"><input type="checkbox" id="b7"> <span class="t small">已全部成交并记账</span></label>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">计算</span>
+  <h2>折扣计算器</h2>
+  <p class="muted small">Steam 按卖家到手额收 15%（5% 交易费 + 10% 游戏费），每项按分取整、最低 0.01，折合售价的约 13%。下面按这个规则计算。</p>
+  <div class="calc">
+    <fieldset>
+      <legend>这件饰品值不值得买</legend>
+      <div class="field"><label for="cBuy">BUFF 买入价（元）</label><input id="cBuy" type="number" inputmode="decimal" min="0" step="0.01" value="68.5"></div>
+      <div class="field"><label for="cSteam">Steam 最低挂单价（元）</label><input id="cSteam" type="number" inputmode="decimal" min="0" step="0.01" value="96"></div>
+      <div class="out">
+        <div class="row"><span>到手余额</span><b id="oNet">—</b></div>
+        <div class="row"><span>Steam 抽成</span><b id="oFee">—</b></div>
+        <div class="big mono" id="oRatio">—</div>
+        <span class="verdict" id="oVerdict">—</span>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>想要的余额要花多少钱</legend>
+      <div class="field"><label for="cTarget">目标余额（元）</label><input id="cTarget" type="number" inputmode="decimal" min="0" step="1" value="500"></div>
+      <div class="field"><label for="cRate">预计比例</label><input id="cRate" type="number" inputmode="decimal" min="0.3" max="1.2" step="0.01" value="0.82"></div>
+      <div class="out">
+        <div class="row"><span>建议多倒 8% 余量</span><b id="oPad">—</b></div>
+        <div class="row"><span>预计现金成本</span><b id="oCash">—</b></div>
+        <div class="big mono" id="oSave">—</div>
+        <span class="small muted">相对原价直接充值能省下的钱</span>
+      </div>
+    </fieldset>
+  </div>
+  <p class="small muted">示例数字仅用于演示。实际比例会随行情变化，请以 SkinPan 上的当前数据为准。</p>
+</section>
+
+<section>
+  <span class="sec-tag">标准</span>
+  <h2>选饰品标准</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>指标</th><th>建议</th><th>原因</th></tr></thead>
+      <tbody>
+        <tr><td>比例</td><td class="n">0.78–0.85</td><td>低于 0.7 的大多是挂单价卖不掉的冷门货；高于 0.88 就不太划算了</td></tr>
+        <tr><td>流动性</td><td>SkinPan 标“高流动性”</td><td>上架后要能很快卖掉，比例再低卖不出去也没用</td></tr>
+        <tr><td>单价</td><td class="n">¥20–¥300</td><td>太便宜的手续费取整误差大；太贵的价格波动和撤销风险更集中</td></tr>
+        <tr><td>7 日走势</td><td>平稳或小幅上涨</td><td>保护期内正在下跌的饰品，等能卖的时候可能已经亏了</td></tr>
+        <tr><td>分散度</td><td>3–5 种</td><td>单一饰品突然下跌时损失有限</td></tr>
+        <tr><td>避开</td><td colspan="2">几毛钱的印花、刚发售的新箱子新饰品、Major 期间价格剧烈波动的战队印花</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>时机</th><th>比例倾向</th><th>建议</th></tr></thead>
+      <tbody>
+        <tr><td>平时</td><td class="n">偏低</td><td>最好的倒余额时机，提前备好</td></tr>
+        <tr><td>大作发售、Steam 大促前</td><td class="n">偏高</td><td>大家都在挂，比例变差，尽量避开</td></tr>
+        <tr><td>Major 期间</td><td class="n">波动大</td><td>饰品价格不稳定，保护期内风险更高</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">底线</span>
+  <h2>五条红线</h2>
+  <div class="redlines">
+    <div class="red"><h3>不买黑卡余额</h3><p>低价礼品卡、低价代充、来路不明的 Key，资金多来自盗刷信用卡。卡主拒付后，账号会吃红信、游戏被回收。</p></div>
+    <div class="red"><h3>不点撤销交易</h3><p>会撤回你 7 天内所有带保护的交易，还会锁住交易和市场 30 天。</p></div>
+    <div class="red"><h3>不站外交易</h3><p>只在 BUFF 或悠悠付款。私下转账的交易，卖家撤回饰品后你无处追讨。</p></div>
+    <div class="red"><h3>不在小号之间倒</h3><p>小号互转饰品、低价物品高价卖给自己、转移余额，看起来像洗钱，容易触发红信。</p></div>
+    <div class="red"><h3>不交出凭据</h3><p>令牌文件、Steam 密码、API Key、平台 Cookie，不给任何工具或个人。</p></div>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">问答</span>
+  <h2>常见问题</h2>
+  <details><summary>为什么 SkinPan 排在最前面的比例只有 0.25？</summary><p>那些大多是一两块钱的印花，Steam 上的最低挂单价是很久以前留下的，根本卖不出去，加上手续费取整的误差，比例看起来就特别低。按“高流动性”加 ¥20 以上的单价筛选，看到的才是能真实成交的比例，目前大约在 0.8 左右。</p></details>
+  <details><summary>卖家在保护期内撤销交易怎么办？</summary><p>饰品会退回卖家，你的账号不会受影响。按照 BUFF 的规则，卖家撤销会被扣掉全部保证金，并按违约情形赔付买家；货款要等保护期结束才结算给卖家。在悠悠有品买入时，以平台当前的赔付规则为准。</p></details>
+  <details><summary>要不要多个平台同时比价？</summary><p>BUFF 做主力，悠悠有品用来比价就够了：同一件饰品两边差价超过 2–3% 时，去便宜的那边买。不建议再加更多平台，尤其是海外平台，支付、提现和售后规则都不一样，省下的一两个点抵不过麻烦和风险。SkinPan 本身已经比较了二十多个平台的价格，看它就知道哪边便宜。</p></details>
+  <details><summary>用 Steam Economy Enhancer 会被封号吗？</summary><p>它需要你手动点击才会执行，每个挂单仍要在手机上确认，属于“人在操作”的辅助工具，使用的人非常多，目前没查到因它封号的案例。风险较高的是无人值守、自动上架、自动改价、自动确认的机器人。</p></details>
+  <details><summary>余额有上限吗？</summary><p>Steam 钱包上限为 2,000 美元等值的当地货币。超过的部分无法到账，市场上也不能卖出会让余额超过上限的饰品。只为了买游戏，一般碰不到这个上限。</p></details>
+  <details><summary>赶着买快结束的促销游戏，来得及吗？</summary><p>从下单到余额到账大约要 7–9 天。如果促销 7 天内就结束，基本来不及，直接原价充值或者等下次促销。养成平时提前倒好余额的习惯最省事。</p></details>
+  <details><summary>能把余额再换回现金吗？</summary><p>可以反向操作，但每次都会有损耗。七五折换入、七折换回，一个来回大约亏 6.7%，还没算手续费。这份手册只用于买游戏，不建议来回倒。</p></details>
+</section>
+
+<section>
+  <span class="sec-tag">来源</span>
+  <h2>参考资料</h2>
+  <ul class="sources">
+    <li><a href="https://skinpan.com/zh/steam-balance" target="_blank" rel="noopener">SkinPan · Steam 挂刀行情</a></li>
+    <li><a href="https://github.com/Nuklon/Steam-Economy-Enhancer" target="_blank" rel="noopener">Steam Economy Enhancer · GitHub</a></li>
+    <li><a href="https://buff.163.com/news/76264" target="_blank" rel="noopener">BUFF · Steam 交易保护功能官方说明</a></li>
+    <li><a href="https://buff.163.com/news/76284" target="_blank" rel="noopener">BUFF · 交易保护相关调整说明</a></li>
+    <li><a href="https://skinport.com/blog/how-to-reverse-cs2-trades" target="_blank" rel="noopener">Skinport · How to reverse CS2 trades</a></li>
+    <li><a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3527947019" target="_blank" rel="noopener">Steam 社区 · Trade Protection Scam Guide</a></li>
+    <li><a href="https://404panda.com/blog/lockdown" target="_blank" rel="noopener">Steam 红信说明</a></li>
+    <li><a href="https://cs2.io/en/guides/scam-protection" target="_blank" rel="noopener">CS2 Scam Protection</a></li>
+  </ul>
+</section>
+
+<footer>本手册根据 2026 年 11 月的公开信息整理，平台规则随时可能调整，操作前请以 Steam、BUFF 的官方说明为准。这不是投资建议：饰品价格会波动，挂刀只用于折价获得自己要花的游戏余额。</footer>
+
+</div>
+
+<script>
+(function(){
+  var KEY='guadao-guide-v1';
+  var state={};
+  try{state=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){state={};}
+  function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
+  var groups={setup:{bar:'setupBar',count:'setupCount'},batch:{bar:'batchBar',count:'batchCount'}};
+  function boxes(g){return Array.prototype.slice.call(document.querySelectorAll('[data-group="'+g+'"] input[type=checkbox]'));}
+  function render(g){
+    var b=boxes(g),n=b.filter(function(x){return x.checked;}).length;
+    document.getElementById(groups[g].bar).style.width=(b.length?n/b.length*100:0)+'%';
+    document.getElementById(groups[g].count).textContent=n+'/'+b.length;
+  }
+  Object.keys(groups).forEach(function(g){
+    boxes(g).forEach(function(x){
+      if(state[x.id])x.checked=true;
+      x.addEventListener('change',function(){state[x.id]=x.checked;save();render(g);});
+    });
+    render(g);
+  });
+  document.querySelectorAll('[data-reset]').forEach(function(btn){
+    btn.addEventListener('click',function(){
+      var g=btn.getAttribute('data-reset');
+      boxes(g).forEach(function(x){x.checked=false;delete state[x.id];});
+      save();render(g);
+    });
+  });
+
+  // Steam fee: buyer price = net + max(1, floor(net*0.05)) + max(1, floor(net*0.10)), in cents
+  function priceFromNet(c){return c+Math.max(1,Math.floor(c*0.05))+Math.max(1,Math.floor(c*0.10));}
+  function netFromPrice(p){
+    var c=Math.floor(p/1.15)+3;
+    while(c>0&&priceFromNet(c)>p)c--;
+    return c;
+  }
+  function fmt(c){return '¥'+(c/100).toFixed(2);}
+  function verdict(r){
+    if(!isFinite(r)||r<=0)return ['—',''];
+    if(r<0.70)return ['低得可疑：先核对 Steam 挂单能否成交','v-meh'];
+    if(r<=0.80)return ['很好','v-great'];
+    if(r<=0.85)return ['可以买','v-ok'];
+    if(r<=0.90)return ['一般','v-meh'];
+    return ['不值得','v-bad'];
+  }
+  var $=function(id){return document.getElementById(id);};
+  function calc1(){
+    var buy=parseFloat($('cBuy').value),st=parseFloat($('cSteam').value);
+    if(!(buy>0)||!(st>0)){$('oNet').textContent=$('oFee').textContent=$('oRatio').textContent='—';$('oVerdict').textContent='请输入价格';$('oVerdict').className='verdict';return;}
+    var p=Math.round(st*100),net=netFromPrice(p),r=(buy*100)/net;
+    $('oNet').textContent=fmt(net);
+    $('oFee').textContent=fmt(p-net)+'（'+((p-net)/p*100).toFixed(1)+'%）';
+    $('oRatio').textContent='比例 '+r.toFixed(3);
+    var v=verdict(r);$('oVerdict').textContent=v[0];$('oVerdict').className='verdict '+v[1];
+  }
+  function calc2(){
+    var t=parseFloat($('cTarget').value),r=parseFloat($('cRate').value);
+    if(!(t>0)||!(r>0)){$('oPad').textContent=$('oCash').textContent=$('oSave').textContent='—';return;}
+    var pad=t*1.08,cash=pad*r;
+    $('oPad').textContent='¥'+pad.toFixed(0);
+    $('oCash').textContent='¥'+cash.toFixed(0);
+    $('oSave').textContent='省 ¥'+(pad-cash).toFixed(0);
+  }
+  ['cBuy','cSteam'].forEach(function(id){$(id).addEventListener('input',calc1);});
+  ['cTarget','cRate'].forEach(function(id){$(id).addEventListener('input',calc2);});
+  calc1();calc2();
+})();
+</script>

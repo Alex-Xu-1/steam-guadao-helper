@@ -1,0 +1,331 @@
+"""行情：SkinPan 候选 → Steam 实时价复核 → 生成购物清单；以及公开库存读取。
+
+数据来源（全部免登录）：
+- SkinPan /api/steam-balance：各平台最低买入价与 Steam 价的对比（美元分）
+- Steam /market/priceoverview：人民币最低价、中位成交价、24 小时成交量
+- open.er-api.com：美元兑人民币汇率
+- ModestSerhat/cs2-marketplace-ids：饰品名 → BUFF / 悠悠商品 ID（用于直接打开商品页）
+- Steam /inventory/<steamid>/730/2：你的公开库存（确认收货、确认卖出）
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import urllib.parse
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from . import fees
+from .net import FetchError, get_json, get_text
+
+SKINPAN_API = "https://skinpan.com/api/steam-balance"
+STEAM_OVERVIEW = "https://steamcommunity.com/market/priceoverview/"
+FX_API = "https://open.er-api.com/v6/latest/USD"
+IDS_URL = "https://raw.githubusercontent.com/ModestSerhat/cs2-marketplace-ids/main/cs2_marketplaceids.json"
+
+STEAM_INTERVAL = 3.5  # priceoverview 大约每分钟 20 次，留余量
+
+
+@dataclass
+class Candidate:
+    name: str
+    name_zh: str
+    market: str
+    buy_cny: float               # 第三方最低价（由 SkinPan 美元价换算，下单时以平台实际价为准）
+    skinpan_steam_cny: float     # SkinPan 记录的 Steam 最低价
+    skinpan_ratio: float
+    volume: float                # SkinPan 的成交活跃度
+    liquidity: str
+    trend_change: float
+    steam_low_cny: float | None = None
+    steam_median_cny: float | None = None
+    steam_vol_24h: int | None = None
+    verified_ratio: float | None = None
+    net_each_cny: float | None = None
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# ---------- 基础数据 ----------
+
+def fx_usd_cny() -> float:
+    try:
+        data = get_json(FX_API, cache_seconds=6 * 3600)
+        rate = float(data["rates"]["CNY"])
+        if 5 < rate < 10:
+            return rate
+    except (FetchError, KeyError, ValueError, TypeError):
+        pass
+    return 7.1
+
+
+def parse_cny(text: str | None) -> float | None:
+    if not text:
+        return None
+    s = re.sub(r"[^\d.,]", "", text)
+    if not s:
+        return None
+    # Steam 人民币格式一般是 "¥ 1,234.56"
+    s = s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+_ids_cache: dict[str, dict[str, Any]] | None = None
+
+
+def marketplace_ids() -> dict[str, dict[str, Any]]:
+    global _ids_cache
+    if _ids_cache is None:
+        try:
+            data = get_json(IDS_URL, cache_seconds=7 * 86400, timeout=60)
+            _ids_cache = data.get("items", {}) if isinstance(data, dict) else {}
+        except FetchError:
+            _ids_cache = {}
+    return _ids_cache
+
+
+def buff_url(name: str) -> str:
+    gid = (marketplace_ids().get(name) or {}).get("buff163_goods_id")
+    if gid:
+        return f"https://buff.163.com/goods/{gid}"
+    return "https://buff.163.com/market/csgo#game=csgo&page_num=1&search=" + urllib.parse.quote(name)
+
+
+def youpin_url(name: str) -> str | None:
+    yid = (marketplace_ids().get(name) or {}).get("youpin_id")
+    return f"https://www.youpin898.com/goodInfo?id={yid}" if yid else None
+
+
+def steam_listing_url(name: str) -> str:
+    return "https://steamcommunity.com/market/listings/730/" + urllib.parse.quote(name)
+
+
+# ---------- SkinPan 候选 ----------
+
+def skinpan_candidates(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> list[Candidate]:
+    fx = fx_usd_cny()
+    lo = int(cfg["min_price_cny"] / fx * 100)
+    hi = int(cfg["max_price_cny"] / fx * 100)
+    out: list[Candidate] = []
+    for page in range(pages):
+        q = {
+            "markets": cfg.get("buy_market", "buff163"),
+            "liquidity": "high",
+            "priceMin": lo,
+            "priceMax": hi,
+            "sort": "ratio.asc",
+            "size": size,
+        }
+        if page:
+            q["page"] = page
+        data = get_json(SKINPAN_API + "?" + urllib.parse.urlencode(q), cache_seconds=15 * 60, min_interval=1.0)
+        for r in data.get("rows", []):
+            try:
+                out.append(Candidate(
+                    name=r["marketName"],
+                    name_zh=r.get("nameZh") or r["marketName"],
+                    market=r.get("market", ""),
+                    buy_cny=round(float(r["pay"]) / 100 * fx, 2),
+                    skinpan_steam_cny=round(float(r["sale"]) / 100 * fx, 2),
+                    skinpan_ratio=round(float(r["ratio"]), 4),
+                    volume=float(r.get("volume") or 0),
+                    liquidity=r.get("liquidity") or "",
+                    trend_change=float((r.get("trend") or {}).get("change") or 0),
+                ))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if len(data.get("rows", [])) < size:
+            break
+    return out
+
+
+# ---------- Steam 复核 ----------
+
+def steam_overview(name: str) -> dict[str, Any]:
+    url = STEAM_OVERVIEW + "?" + urllib.parse.urlencode({"appid": 730, "currency": 23, "market_hash_name": name})
+    data = get_json(url, cache_seconds=20 * 60, min_interval=STEAM_INTERVAL, retries=1)
+    if not data or not data.get("success"):
+        raise FetchError(f"Steam 没有返回价格：{name}")
+    vol = data.get("volume")
+    return {
+        "low": parse_cny(data.get("lowest_price")),
+        "median": parse_cny(data.get("median_price")),
+        "volume": int(str(vol).replace(",", "")) if vol else 0,
+    }
+
+
+def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progress=None) -> list[Candidate]:
+    """用 Steam 实时人民币价复核。保守价 = min(最低挂单价, 24h 中位成交价)。"""
+    lo_r, hi_r = cfg["min_ratio"], cfg["max_ratio"]
+    pool = [c for c in cands if c.trend_change > -0.08]
+    # 先排除 SkinPan 比例明显不在区间里的，减少请求
+    pool = [c for c in pool if lo_r - 0.15 <= c.skinpan_ratio <= hi_r + 0.05][: limit]
+    checked: list[Candidate] = []
+    fails = 0
+    for i, c in enumerate(pool, 1):
+        if progress:
+            progress(i, len(pool), c)
+        ov = None
+        if fails < 2:
+            try:
+                ov = steam_overview(c.name)
+                fails = 0
+            except FetchError:
+                fails += 1
+        if ov is None:
+            # Steam 限流时降级：用 SkinPan 记录的 Steam 价，成交量用 SkinPan 的活跃度估计
+            ov = {"low": c.skinpan_steam_cny, "median": None, "volume": int(c.volume * 3)}
+            c.notes.append("未复核")
+        c.steam_low_cny, c.steam_median_cny, c.steam_vol_24h = ov["low"], ov["median"], ov["volume"]
+        prices = [p for p in (ov["low"], ov["median"]) if p]
+        if not prices:
+            continue
+        conservative = min(prices)
+        net = fees.net_from_price(round(conservative * 100))
+        if net <= 0:
+            continue
+        c.net_each_cny = net / 100
+        c.verified_ratio = round(c.buy_cny * 100 / net, 4)
+        if ov["low"] and ov["median"] and ov["low"] > ov["median"] * 1.25:
+            c.notes.append("最低挂单价远高于成交中位价，按中位价计算")
+        checked.append(c)
+    good = [
+        c for c in checked
+        if c.verified_ratio is not None
+        and lo_r <= c.verified_ratio <= hi_r
+        and (c.steam_vol_24h or 0) >= cfg["min_steam_volume_24h"]
+    ]
+    good.sort(key=lambda c: c.verified_ratio or 9)
+    return good
+
+
+# ---------- 购物清单 ----------
+
+def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """把目标余额平均分到几种饰品上；每种的件数不超过 Steam 日成交量的 1/4，方便卖出。"""
+    if not good:
+        return []
+    pad = 1 + cfg.get("pad_percent", 8) / 100
+    need = target_cny * pad
+    kinds = max(1, min(int(cfg.get("kinds_per_batch", 4)), len(good)))
+    share = need / kinds
+    # 单件到手额远超每种的份额会撑爆预算，跳过；都太贵就只取最便宜的一件
+    picks = [c for c in good if c.net_each_cny and c.net_each_cny <= share * 1.6][:kinds]
+    if not picks:
+        picks = [min((c for c in good if c.net_each_cny), key=lambda c: c.net_each_cny)]
+    share = need / len(picks)
+    lines: list[dict[str, Any]] = []
+    for c in picks:
+        net = c.net_each_cny or 0
+        if net <= 0:
+            continue
+        cap = max(1, (c.steam_vol_24h or 4) // 4)
+        qty = max(1, min(cap, round(share / net)))
+        lines.append({"cand": c, "qty": qty})
+    got = sum(l["qty"] * (l["cand"].net_each_cny or 0) for l in lines)
+    # 不够就按比例从好到差补件数
+    guard = 0
+    while got < need * 0.97 and guard < 200:
+        guard += 1
+        added = False
+        for l in lines:
+            c = l["cand"]
+            cap = max(1, (c.steam_vol_24h or 4) // 4)
+            if l["qty"] < cap and got + (c.net_each_cny or 0) <= need * 1.08:
+                l["qty"] += 1
+                got += c.net_each_cny or 0
+                added = True
+                if got >= need * 0.97:
+                    break
+        if not added:
+            break
+    # 超出太多就从单价高的开始减件数，保证仍然够目标
+    changed = True
+    while changed and got > need * 1.08:
+        changed = False
+        for l in sorted(lines, key=lambda x: -(x["cand"].net_each_cny or 0)):
+            n = l["cand"].net_each_cny or 0
+            if l["qty"] > 0 and got - n >= need * 0.97:
+                l["qty"] -= 1
+                got -= n
+                changed = True
+                break
+    lines = [l for l in lines if l["qty"] > 0]
+    out = []
+    for l in lines:
+        c = l["cand"]
+        out.append({
+            "name": c.name,
+            "name_zh": c.name_zh,
+            "platform": c.market,
+            "qty": l["qty"],
+            "buy_each": c.buy_cny,
+            "net_each": c.net_each_cny,
+            "steam_ref": min(p for p in (c.steam_low_cny, c.steam_median_cny) if p),
+            "ratio": c.verified_ratio,
+            "vol24": c.steam_vol_24h,
+        })
+    return out
+
+
+def plan_totals(lines: list[dict[str, Any]]) -> dict[str, float]:
+    cash = sum(l["qty"] * l["buy_each"] for l in lines)
+    net = sum(l["qty"] * (l["net_each"] or 0) for l in lines)
+    return {"cash": round(cash, 2), "net": round(net, 2), "ratio": round(cash / net, 4) if net else math.nan}
+
+
+# ---------- 公开库存 ----------
+
+def resolve_steamid(profile: str) -> str:
+    profile = profile.strip()
+    if re.fullmatch(r"7656\d{13}", profile):
+        return profile
+    m = re.search(r"steamcommunity\.com/profiles/(7656\d{13})", profile)
+    if m:
+        return m.group(1)
+    m = re.search(r"steamcommunity\.com/id/([^/?#]+)", profile)
+    vanity = m.group(1) if m else profile
+    xml = get_text(f"https://steamcommunity.com/id/{urllib.parse.quote(vanity)}/?xml=1", min_interval=2)
+    m = re.search(r"<steamID64>(\d+)</steamID64>", xml)
+    if not m:
+        raise FetchError("没能从这个链接识别出 Steam ID，请粘贴形如 https://steamcommunity.com/profiles/7656... 的链接")
+    return m.group(1)
+
+
+def inventory(steamid: str) -> list[dict[str, Any]]:
+    url = f"https://steamcommunity.com/inventory/{steamid}/730/2?l=schinese&count=2000"
+    try:
+        data = get_json(url, min_interval=6, retries=1)
+    except FetchError as exc:
+        raise FetchError("读取库存失败。请确认 Steam 隐私设置里“库存”为公开，稍后再试。") from exc
+    if not data or "assets" not in data:
+        return []
+    desc = {(d["classid"], d.get("instanceid", "0")): d for d in data.get("descriptions", [])}
+    items = []
+    for a in data["assets"]:
+        d = desc.get((a["classid"], a.get("instanceid", "0")), {})
+        hint = ""
+        for od in (d.get("owner_descriptions") or []) + (d.get("descriptions") or []):
+            v = od.get("value", "")
+            if "之后" in v or "After" in v or "保护" in v:
+                hint = re.sub(r"<[^>]+>", "", v).strip()
+                break
+        items.append({
+            "assetid": a["assetid"],
+            "name": d.get("market_hash_name", ""),
+            "name_zh": d.get("name", ""),
+            "marketable": bool(d.get("marketable")),
+            "tradable": bool(d.get("tradable")),
+            "hint": hint,
+        })
+    return items
+
+
+def inventory_url(steamid: str) -> str:
+    return f"https://steamcommunity.com/profiles/{steamid}/inventory/#730"

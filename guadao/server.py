@@ -1,0 +1,295 @@
+"""本地服务：给图形界面提供静态页面和 JSON 接口。只监听 127.0.0.1，每个接口都要带启动令牌。"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import secrets
+import threading
+import time
+import traceback
+import urllib.parse
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable
+
+from . import __version__, flow, ui
+from .net import FetchError
+from .paths import WEB, load_config
+
+ALLOWED_OPEN_HOSTS = (
+    "steamcommunity.com", "store.steampowered.com", "help.steampowered.com",
+    "buff.163.com", "www.youpin898.com", "youpin898.com", "skinpan.com",
+    "github.com", "raw.githubusercontent.com", "claude.ai",
+)
+
+
+# ======================= 后台任务 =======================
+
+class Jobs:
+    def __init__(self) -> None:
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def start(self, kind: str, fn: Callable[[Callable[[int, int, str], None]], Any]) -> str:
+        jid = uuid.uuid4().hex[:12]
+        job = {"id": jid, "kind": kind, "state": "running", "progress": 0, "total": 0, "current": "",
+               "result": None, "error": None, "started": time.time()}
+        with self._lock:
+            self._jobs[jid] = job
+            # 只保留最近 30 个
+            for old in sorted(self._jobs.values(), key=lambda j: j["started"])[:-30]:
+                self._jobs.pop(old["id"], None)
+
+        def progress(i: int, n: int, cur: str) -> None:
+            job.update(progress=i, total=n, current=cur)
+
+        def run() -> None:
+            try:
+                job["result"] = fn(progress)
+                job["state"] = "done"
+            except (flow.FlowError, FetchError) as exc:
+                job["error"], job["state"] = str(exc), "error"
+            except Exception as exc:  # pragma: no cover
+                traceback.print_exc()
+                job["error"], job["state"] = f"程序出错：{exc}", "error"
+
+        threading.Thread(target=run, daemon=True).start()
+        return jid
+
+    def get(self, jid: str) -> dict[str, Any] | None:
+        job = self._jobs.get(jid)
+        return {k: v for k, v in job.items()} if job else None
+
+
+# ======================= 服务 =======================
+
+class App:
+    def __init__(self, token: str | None = None, idle_timeout: float | None = None) -> None:
+        self.token = token or secrets.token_urlsafe(18)
+        self.jobs = Jobs()
+        self.last_ping = time.time()
+        self.idle_timeout = idle_timeout
+        self.httpd: ThreadingHTTPServer | None = None
+        self.notices: list[dict[str, Any]] = []
+        self._last_auto_scan = 0.0
+
+    # ---------- 路由 ----------
+
+    def route(self, method: str, path: str, body: dict[str, Any], query: dict[str, str]) -> Any:
+        parts = [p for p in path.split("/") if p][1:]  # 去掉 "api"
+        head = parts[0] if parts else ""
+
+        if head == "ping":
+            self.last_ping = time.time()
+            notices, self.notices = self.notices, []
+            return {"ok": True, "version": __version__, "notices": notices}
+        if head == "state":
+            return flow.dashboard()
+        if head == "config":
+            return flow.update_config(body) if method == "POST" else flow.get_config()
+        if head == "profile":
+            return flow.verify_profile(body.get("profile", ""))
+        if head == "jobs" and len(parts) == 2:
+            job = self.jobs.get(parts[1])
+            if not job:
+                raise flow.FlowError("任务不存在或已过期")
+            return job
+        if head == "scan":
+            limit = int(body.get("limit") or 25)
+            return {"job": self.jobs.start("scan", lambda p: flow.scan(limit=limit, progress=p))}
+        if head == "plan":
+            target = float(body.get("target") or 0)
+            engine = body.get("engine") or "default"
+            cands = body.get("candidates")
+            return {"job": self.jobs.start("plan", lambda p: flow.make_plan(target, engine, cands, p))}
+        if head == "totals":
+            return flow.totals(body.get("lines") or [])
+        if head == "net":
+            return {"net_each": flow.net_each(float(body.get("price") or 0))}
+        if head == "ledger":
+            return flow.ledger_data()
+        if head == "export":
+            out = flow.export()
+            if body.get("reveal"):
+                ui.open_file(__import__("pathlib").Path(out["ledger"]).parent)
+            return out
+        if head == "open":
+            return self.open_external(body.get("url", ""))
+        if head == "batch":
+            return self.route_batch(method, parts[1:], body, query)
+        raise flow.FlowError(f"未知接口：{path}")
+
+    def route_batch(self, method: str, parts: list[str], body: dict[str, Any], query: dict[str, str]) -> Any:
+        if not parts:
+            if method == "POST":
+                return flow.create_batch(float(body.get("target") or 0), body.get("lines") or [])
+            aid = flow.active_batch_id()
+            return flow.get_batch(aid) if aid else None
+        bid = int(parts[0])
+        action = "/".join(parts[1:])
+        if action == "":
+            return flow.get_batch(bid)
+        if action == "cancel":
+            return flow.cancel_batch(bid)
+        if action == "buy":
+            return flow.record_buy(bid, int(body["line_id"]), int(body.get("qty") or 0),
+                                   float(body.get("price") or 0), bool(body.get("skipped")))
+        if action == "buy/done":
+            return flow.finish_buying(bid)
+        if action == "receive/check":
+            return {"job": self.jobs.start("receive", lambda p: flow.check_receipt(bid))}
+        if action == "receive/done":
+            rec = {int(k): int(v) for k, v in (body.get("received") or {}).items()}
+            return flow.mark_received(bid, rec or None)
+        if action == "calendar":
+            return flow.open_calendar(bid)
+        if action == "wait":
+            check = bool(body.get("check_inventory"))
+            if check:
+                return {"job": self.jobs.start("wait", lambda p: flow.wait_state(bid, True))}
+            return flow.wait_state(bid, False)
+        if action == "list/start":
+            return flow.start_listing(bid)
+        if action == "list/suggest":
+            return {"job": self.jobs.start("suggest", lambda p: flow.list_suggestions(bid, p))}
+        if action == "list/save":
+            prices = {int(k): float(v) for k, v in (body.get("prices") or {}).items() if v not in (None, "")}
+            return flow.save_listing(bid, prices)
+        if action == "confirm":
+            return flow.confirm_listing(bid)
+        if action == "sell/guess":
+            return {"job": self.jobs.start("sellguess", lambda p: flow.sell_guess(bid))}
+        if action == "sell/save":
+            entries = {int(k): v for k, v in (body.get("entries") or {}).items()}
+            return flow.record_sales(bid, entries, bool(body.get("finish")))
+        raise flow.FlowError(f"未知操作：{action}")
+
+    def open_external(self, url: str) -> dict[str, Any]:
+        u = urllib.parse.urlparse(url or "")
+        if u.scheme != "https" or not any(u.netloc == h or u.netloc.endswith("." + h) for h in ALLOWED_OPEN_HOSTS):
+            raise flow.FlowError("只能打开 Steam、BUFF、悠悠有品等白名单网站的 https 链接")
+        webbrowser.open(url)
+        return {"ok": True}
+
+    # ---------- 后台定时 ----------
+
+    def background(self) -> None:
+        while True:
+            time.sleep(30)
+            try:
+                for bid in flow.check_unlocks():
+                    msg = f"第 {bid} 批已过交易保护期，可以上架了"
+                    ui.notify("挂刀助手", msg)
+                    self.notices.append({"kind": "unlock", "batch": bid, "message": msg})
+                cfg = load_config()
+                hours = float(cfg.get("auto_scan_hours") or 2)
+                if cfg.get("auto_scan") and time.time() - self._last_auto_scan > hours * 3600:
+                    self._last_auto_scan = time.time()
+                    good = flow.scan(cfg, limit=15)
+                    if good and good[0]["verified_ratio"] <= float(cfg.get("alert_below") or 0.78):
+                        g = good[0]
+                        msg = f"{g['name_zh']} 比例 {g['verified_ratio']:.3f}，低于你设的 {cfg['alert_below']}"
+                        ui.notify("挂刀助手：比例到价", msg)
+                        self.notices.append({"kind": "alert", "message": msg})
+            except Exception:
+                traceback.print_exc()
+            if self.idle_timeout and time.time() - self.last_ping > self.idle_timeout and self.httpd:
+                print("窗口已关闭，退出。")
+                threading.Thread(target=self.httpd.shutdown, daemon=True).start()
+                return
+
+    # ---------- 启动 ----------
+
+    def make_server(self, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+        app = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "guadao"
+
+            def log_message(self, fmt: str, *args: Any) -> None:  # 安静一点
+                pass
+
+            def _send(self, code: int, payload: bytes, ctype: str) -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _json(self, code: int, obj: Any) -> None:
+                self._send(code, json.dumps(obj, ensure_ascii=False, default=str).encode("utf-8"),
+                           "application/json; charset=utf-8")
+
+            def _authed(self) -> bool:
+                return secrets.compare_digest(self.headers.get("X-Guadao-Token", ""), app.token)
+
+            def _handle(self, method: str) -> None:
+                u = urllib.parse.urlparse(self.path)
+                if not u.path.startswith("/api/"):
+                    if method != "GET":
+                        return self._json(405, {"error": "不支持"})
+                    return self._static(u.path)
+                if not self._authed():
+                    return self._json(403, {"error": "令牌无效，请从挂刀助手 App 打开"})
+                body: dict[str, Any] = {}
+                if method == "POST":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    if n:
+                        try:
+                            body = json.loads(self.rfile.read(min(n, 2_000_000)).decode("utf-8")) or {}
+                        except ValueError:
+                            return self._json(400, {"error": "请求格式不对"})
+                query = dict(urllib.parse.parse_qsl(u.query))
+                try:
+                    self._json(200, {"data": app.route(method, u.path, body, query)})
+                except (flow.FlowError, FetchError) as exc:
+                    self._json(400, {"error": str(exc)})
+                except (KeyError, ValueError, TypeError) as exc:
+                    self._json(400, {"error": f"参数不对：{exc}"})
+                except Exception as exc:  # pragma: no cover
+                    traceback.print_exc()
+                    self._json(500, {"error": f"程序出错：{exc}"})
+
+            def _static(self, path: str) -> None:
+                name = "index.html" if path in ("/", "") else path.lstrip("/")
+                f = (WEB / name).resolve()
+                if WEB.resolve() not in f.parents or not f.is_file():
+                    return self._send(404, b"not found", "text/plain")
+                ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+                if ctype.startswith("text/") or ctype in ("application/javascript",):
+                    ctype += "; charset=utf-8"
+                self._send(200, f.read_bytes(), ctype)
+
+            def do_GET(self) -> None:
+                self._handle("GET")
+
+            def do_POST(self) -> None:
+                self._handle("POST")
+
+        self.httpd = ThreadingHTTPServer((host, port), Handler)
+        self.httpd.daemon_threads = True
+        return self.httpd
+
+    def url(self) -> str:
+        assert self.httpd
+        host, port = self.httpd.server_address[:2]
+        return f"http://{host}:{port}/?t={self.token}"
+
+
+def serve_forever(port: int = 0, idle_timeout: float | None = None, on_ready: Callable[[App], None] | None = None) -> App:
+    app = App(idle_timeout=idle_timeout)
+    httpd = app.make_server(port=port)
+    threading.Thread(target=app.background, daemon=True).start()
+    if on_ready:
+        on_ready(app)
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return app

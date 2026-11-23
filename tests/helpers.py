@@ -1,0 +1,67 @@
+"""测试用的隔离环境：临时数据库、临时配置、假行情、假库存。"""
+
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from guadao import ledger, market, paths, ui  # noqa: E402
+
+
+class FakeSteam:
+    def __init__(self):
+        self.inv = [{"assetid": "1", "name": "Old Item", "name_zh": "旧物品", "marketable": True, "tradable": True, "hint": ""}]
+        self.prices = {}
+
+    def overview(self, name):
+        return self.prices.get(name, {"low": 95.0, "median": 92.0, "volume": 40})
+
+    def inventory(self, sid):
+        return list(self.inv)
+
+    def give(self, name, n, marketable=False):
+        base = len(self.inv) + 100
+        for i in range(n):
+            self.inv.append({"assetid": str(base + i), "name": name, "name_zh": name, "marketable": marketable,
+                             "tradable": False, "hint": "交易保护至 2026年11月30日"})
+
+    def take(self, name, n):
+        for _ in range(n):
+            for i, it in enumerate(self.inv):
+                if it["name"] == name:
+                    self.inv.pop(i)
+                    break
+
+
+def isolate(test_case, steamid="76561190000000000"):
+    tmp = tempfile.TemporaryDirectory()
+    test_case.addCleanup(tmp.cleanup)
+    d = Path(tmp.name)
+    saved = {
+        (ledger, "DB_PATH"): ledger.DB_PATH, (ledger, "EXPORTS"): ledger.EXPORTS,
+        (paths, "CONFIG_PATH"): paths.CONFIG_PATH, (ui, "REMINDERS"): ui.REMINDERS,
+        (ui, "open_file"): ui.open_file, (market, "steam_overview"): market.steam_overview,
+        (market, "inventory"): market.inventory, (market, "marketplace_ids"): market.marketplace_ids,
+    }
+    for (mod, name), val in saved.items():
+        test_case.addCleanup(setattr, mod, name, val)
+    fake = FakeSteam()
+    ledger.DB_PATH, ledger.EXPORTS = d / "t.db", d
+    paths.CONFIG_PATH, ui.REMINDERS = d / "config.json", d
+    ui.open_file = lambda p: None
+    market.steam_overview = fake.overview
+    market.inventory = fake.inventory
+    market.marketplace_ids = lambda: {}
+    cfg = paths.load_config()
+    cfg["steamid64"] = steamid
+    paths.save_config(cfg)
+    return fake, d
+
+
+PLAN_LINES = [
+    {"name": "P90 | Asiimov (Field-Tested)", "name_zh": "P90 | 二西莫夫", "platform": "buff163", "qty": 2,
+     "buy_each": 62.0, "net_each": 80.0, "ratio": 0.775},
+    {"name": "AK-47 | Slate (Field-Tested)", "name_zh": "AK-47 | 墨岩", "platform": "buff163", "qty": 3,
+     "buy_each": 40.0, "net_each": 50.0, "ratio": 0.8},
+]

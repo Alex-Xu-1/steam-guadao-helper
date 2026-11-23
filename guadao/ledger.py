@@ -1,0 +1,219 @@
+"""记账：SQLite 本地账本 + CSV 导出（带 BOM，Excel / Numbers 直接打开不乱码）。"""
+
+from __future__ import annotations
+
+import csv
+import sqlite3
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import fees
+from .paths import DB_PATH, EXPORTS, ensure_dirs
+
+STATUSES = ["plan", "buy", "receive", "wait", "list", "confirm", "sell", "done"]
+STATUS_ZH = {
+    "plan": "选饰品",
+    "buy": "下单",
+    "receive": "收货",
+    "wait": "交易保护期",
+    "list": "上架",
+    "confirm": "手机确认",
+    "sell": "等待成交",
+    "done": "已完成",
+    "cancelled": "已取消",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at TEXT NOT NULL,
+  target_cny REAL NOT NULL,
+  status TEXT NOT NULL,
+  received_at TEXT,
+  unlock_at TEXT,
+  listed_at TEXT,
+  done_at TEXT,
+  inv_before TEXT,
+  notes TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  batch_id INTEGER NOT NULL REFERENCES batches(id),
+  name TEXT NOT NULL,
+  name_zh TEXT,
+  platform TEXT,
+  qty INTEGER NOT NULL,
+  plan_buy_each REAL,
+  plan_net_each REAL,
+  plan_ratio REAL,
+  bought_qty INTEGER DEFAULT 0,
+  buy_each REAL,
+  bought_at TEXT,
+  received_qty INTEGER DEFAULT 0,
+  list_price_each REAL,
+  sold_qty INTEGER DEFAULT 0,
+  net_total REAL,
+  sold_at TEXT,
+  notes TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  batch_id INTEGER,
+  kind TEXT NOT NULL,
+  detail TEXT
+);
+CREATE TABLE IF NOT EXISTS market_index (
+  ts TEXT NOT NULL,
+  n INTEGER,
+  best REAL,
+  p25 REAL,
+  median REAL,
+  source TEXT
+);
+"""
+
+
+def now() -> str:
+    return datetime.now().replace(microsecond=0).isoformat(sep=" ")
+
+
+def connect() -> sqlite3.Connection:
+    ensure_dirs()
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    con.executescript(SCHEMA)
+    return con
+
+
+def log(con: sqlite3.Connection, batch_id: int | None, kind: str, detail: str = "") -> None:
+    con.execute("INSERT INTO events(ts,batch_id,kind,detail) VALUES (?,?,?,?)", (now(), batch_id, kind, detail))
+    con.commit()
+
+
+# ---------- batches ----------
+
+def new_batch(con: sqlite3.Connection, target: float, lines: Iterable[dict[str, Any]]) -> int:
+    lines = list(lines)
+    cur = con.execute("INSERT INTO batches(created_at,target_cny,status) VALUES (?,?,?)", (now(), target, "buy"))
+    bid = int(cur.lastrowid)
+    for l in lines:
+        con.execute(
+            "INSERT INTO lines(batch_id,name,name_zh,platform,qty,plan_buy_each,plan_net_each,plan_ratio) VALUES (?,?,?,?,?,?,?,?)",
+            (bid, l["name"], l.get("name_zh"), l.get("platform"), l["qty"], l.get("buy_each"), l.get("net_each"), l.get("ratio")),
+        )
+    con.commit()
+    log(con, bid, "plan", f"目标 ¥{target:.2f}，{len(lines)} 种饰品")
+    return bid
+
+
+def active_batch(con: sqlite3.Connection) -> sqlite3.Row | None:
+    return con.execute(
+        "SELECT * FROM batches WHERE status NOT IN ('done','cancelled') ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+
+
+def get_batch(con: sqlite3.Connection, bid: int) -> sqlite3.Row | None:
+    return con.execute("SELECT * FROM batches WHERE id=?", (bid,)).fetchone()
+
+
+def batch_lines(con: sqlite3.Connection, bid: int) -> list[sqlite3.Row]:
+    return con.execute("SELECT * FROM lines WHERE batch_id=? ORDER BY id", (bid,)).fetchall()
+
+
+def set_status(con: sqlite3.Connection, bid: int, status: str, **cols: Any) -> None:
+    sets = ["status=?"] + [f"{k}=?" for k in cols]
+    con.execute(f"UPDATE batches SET {', '.join(sets)} WHERE id=?", (status, *cols.values(), bid))
+    con.commit()
+    log(con, bid, "status", STATUS_ZH.get(status, status))
+
+
+def update_line(con: sqlite3.Connection, line_id: int, **cols: Any) -> None:
+    if not cols:
+        return
+    sets = ", ".join(f"{k}=?" for k in cols)
+    con.execute(f"UPDATE lines SET {sets} WHERE id=?", (*cols.values(), line_id))
+    con.commit()
+
+
+def unlock_time(received_at: str, days: int) -> str:
+    t = datetime.fromisoformat(received_at) + timedelta(days=days, hours=1)
+    return t.replace(microsecond=0).isoformat(sep=" ")
+
+
+# ---------- 统计 ----------
+
+def batch_summary(con: sqlite3.Connection, bid: int) -> dict[str, Any]:
+    rows = batch_lines(con, bid)
+    cash = sum((r["buy_each"] or 0) * (r["bought_qty"] or 0) for r in rows)
+    net = sum(r["net_total"] or 0 for r in rows)
+    sold_cost = sum((r["buy_each"] or 0) * (r["sold_qty"] or 0) for r in rows)
+    return {
+        "cash": round(cash, 2),
+        "net": round(net, 2),
+        "ratio": round(sold_cost / net, 4) if net else None,
+        "saved": round(net - sold_cost, 2) if net else None,
+    }
+
+
+def net_for_sale(price_each_cny: float, qty: int) -> float:
+    return round(fees.net_from_price(round(price_each_cny * 100)) * qty / 100, 2)
+
+
+# ---------- 导出 ----------
+
+LINE_HEADERS = [
+    "批次", "批次创建", "状态", "饰品", "英文名", "平台", "计划件数", "计划买入单价", "计划比例",
+    "实际买入件数", "实际买入单价", "买入总额", "买入时间", "收货件数", "收货时间", "可出售时间",
+    "Steam 挂单单价", "已卖件数", "Steam 到手总额", "实际比例", "卖出时间", "备注",
+]
+
+
+def export_csv(con: sqlite3.Connection, path: Path | None = None) -> Path:
+    ensure_dirs()
+    path = path or EXPORTS / "ledger.csv"
+    rows = con.execute(
+        "SELECT l.*, b.created_at AS b_created, b.status AS b_status, b.received_at, b.unlock_at "
+        "FROM lines l JOIN batches b ON b.id=l.batch_id ORDER BY l.batch_id, l.id"
+    ).fetchall()
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(LINE_HEADERS)
+        for r in rows:
+            spent = (r["buy_each"] or 0) * (r["bought_qty"] or 0)
+            sold_cost = (r["buy_each"] or 0) * (r["sold_qty"] or 0)
+            real_ratio = round(sold_cost / r["net_total"], 4) if r["net_total"] else ""
+            w.writerow([
+                r["batch_id"], r["b_created"], STATUS_ZH.get(r["b_status"], r["b_status"]), r["name_zh"], r["name"],
+                r["platform"], r["qty"], r["plan_buy_each"], r["plan_ratio"], r["bought_qty"], r["buy_each"],
+                round(spent, 2) if spent else "", r["bought_at"], r["received_qty"], r["received_at"], r["unlock_at"],
+                r["list_price_each"], r["sold_qty"], r["net_total"], real_ratio, r["sold_at"], r["notes"],
+            ])
+    return path
+
+
+def export_batches_csv(con: sqlite3.Connection, path: Path | None = None) -> Path:
+    ensure_dirs()
+    path = path or EXPORTS / "batches.csv"
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["批次", "创建", "目标余额", "状态", "收货", "可出售", "上架", "完成", "现金支出", "到手余额", "实际比例", "相当于省下"])
+        for b in con.execute("SELECT * FROM batches ORDER BY id"):
+            s = batch_summary(con, b["id"])
+            w.writerow([b["id"], b["created_at"], b["target_cny"], STATUS_ZH.get(b["status"], b["status"]),
+                        b["received_at"], b["unlock_at"], b["listed_at"], b["done_at"],
+                        s["cash"], s["net"], s["ratio"] or "", s["saved"] or ""])
+    return path
+
+
+def record_index(con: sqlite3.Connection, ratios: list[float], source: str) -> dict[str, Any] | None:
+    rs = sorted(r for r in ratios if r)
+    if not rs:
+        return None
+    def q(p: float) -> float:
+        return rs[min(len(rs) - 1, int(p * (len(rs) - 1) + 0.5))]
+    row = {"ts": now(), "n": len(rs), "best": rs[0], "p25": q(0.25), "median": q(0.5), "source": source}
+    con.execute("INSERT INTO market_index(ts,n,best,p25,median,source) VALUES (:ts,:n,:best,:p25,:median,:source)", row)
+    con.commit()
+    return row

@@ -1,0 +1,3 @@
+[submodule "vendor/steam-hangdao-calc"]
+	path = vendor/steam-hangdao-calc
+	url = https://github.com/skysskkyy/steam-hangdao-calc.git
