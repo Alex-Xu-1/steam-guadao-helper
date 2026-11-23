@@ -48,6 +48,7 @@ def isolate(test_case, steamid="76561190000000000"):
         (ui, "open_file"): ui.open_file, (market, "steam_overview"): market.steam_overview,
         (market, "inventory"): market.inventory, (market, "marketplace_ids"): market.marketplace_ids,
         (market, "buff_quote"): market.buff_quote, (market, "get_json"): market.get_json,
+        (market, "youpin_quote"): market.youpin_quote, (market, "post_json"): market.post_json,
         (net, "CACHE"): net.CACHE,
         (market, "store_prices"): market.store_prices, (market, "steam_players"): market.steam_players,
         (market, "steam_reviews"): market.steam_reviews, (market, "itad_lookup"): market.itad_lookup,

@@ -349,6 +349,55 @@ def buff_quote(name: str, fresh: bool = False) -> dict[str, Any] | None:
             "buy_max": float(d.get("buy_max_price") or 0) or None, "goods_id": gid, "fresh": fresh}
 
 
+# ---------- 悠悠有品实时价（免登录接口） ----------
+
+YOUPIN_LIST = "https://api.youpin898.com/api/homepage/es/commodity/GetCsGoPagedList"
+YOUPIN_INTERVAL = 2.5
+
+
+def youpin_quote(name: str, fresh: bool = False) -> dict[str, Any] | None:
+    """悠悠有品在售最低价（人民币元）和在售数量。
+
+    用的是悠悠网页商品列表页本身在调的公开接口（不带登录信息），返回里的 TemplateInfo.MinPrice
+    就是该饰品的在售最低价。找不到商品 ID 或接口不可用时返回 None。缓存规则同 buff_quote。
+    """
+    yid = (marketplace_ids().get(name) or {}).get("youpin_id")
+    if not yid:
+        return None
+    payload = {"templateId": str(yid), "pageIndex": 1, "pageSize": 1, "sortType": "1",
+               "listSortType": "1", "listType": 10}
+    try:
+        data = post_json(YOUPIN_LIST, payload, cache_seconds=10 * 60, refresh=fresh,
+                         min_interval=YOUPIN_INTERVAL, retries=1,
+                         headers={"Content-Type": "application/json", "App-Version": "5.26.0", "Platform": "pc",
+                                  "Referer": "https://www.youpin898.com/"})
+    except FetchError:
+        return None
+    if not isinstance(data, dict) or data.get("Code") != 0:
+        return None
+    info = (data.get("Data") or {}).get("TemplateInfo") or {}
+    try:
+        price = float(info.get("MinPrice") or 0)
+        sell_num = int(info.get("OnSaleCount") or 0)
+    except (TypeError, ValueError):
+        return None
+    if price <= 0:
+        return None
+    return {"price": price, "sell_num": sell_num, "buy_max": None, "goods_id": yid, "fresh": fresh}
+
+
+LIVE_SOURCES = {"buff163": ("BUFF", "buff_quote"), "youpin": ("悠悠", "youpin_quote")}
+
+
+def live_quote(name: str, buy_market: str, fresh: bool = False) -> dict[str, Any] | None:
+    """按买入平台取实时价；不支持实时价的平台（如 C5）返回 None。结果里带 src（平台中文简称）。"""
+    src = LIVE_SOURCES.get(buy_market)
+    if not src:
+        return None
+    q = globals()[src[1]](name, fresh=fresh)  # 每次按名字查，测试替换 buff_quote/youpin_quote 时也能生效
+    return {**q, "src": src[0]} if q else None
+
+
 # ---------- Steam 商店（愿望单） ----------
 
 STORE_SEARCH = "https://store.steampowered.com/api/storesearch/"

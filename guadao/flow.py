@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import math
+
 import json
 import re
 import threading
@@ -94,14 +96,19 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             candidates = scan(cfg, progress=progress)
         banned = blacklist_names()
         good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
+        good, demoted = rank_by_track(good)
         lines = market.build_plan(good, target, cfg)
+        used = {l["name"] for l in lines}
+        shown = [demoted[n] for n in demoted if n not in used]
+        if shown:
+            notes.append("这些饰品以前倒的时候到手比计划少得多（或没卖完），已经排到后面：" + "、".join(shown[:5]) + "。")
         unv = {d["name"] for d in candidates if d.get("unverified")}
         for l in lines:
             l["unverified"] = l["name"] in unv
         if unv & {l["name"] for l in lines}:
             notes.append("带 * 的饰品因为 Steam 限流没能实时复核，下单前请在 Steam 市场页看一眼。")
-        if cfg.get("buy_market", "buff163") == "buff163":
-            notes += apply_buff_quotes(lines, cfg, progress)
+        if cfg.get("buy_market", "buff163") in market.LIVE_SOURCES:
+            notes += apply_live_quotes(lines, cfg, progress)
     # 不管用哪个引擎，最后都按黑名单过滤一遍（hangdao 引擎自己不知道黑名单）
     banned = blacklist_names()
     dropped = [l.get("name_zh") or l["name"] for l in lines if l["name"] in banned]
@@ -113,32 +120,49 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         l["buff_url"] = market.buff_url(l["name"])
         l["youpin_url"] = market.youpin_url(l["name"])
     t = totals(lines)
+    split = None
     if lines and t["net"] < target * 0.95:
+        split = split_plan(target, t["net"], cfg)
         notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，凑不满目标 ¥{target:.0f}："
                         "符合条件的饰品太少，或者每种饰品的件数受 Steam 日成交量限制（最多买日成交量的 1/4）。"
-                        "可以在设置里放宽价格或比例区间，或者分两批倒。")
+                        f"可以在设置里放宽价格或比例区间，或者分 {split['batches']} 批倒：每批约 ¥{split['each']:.0f}，"
+                        f"一批接一批大约要 {split['days']} 天。")
     elif lines and t["net"] > target * 1.3:
         notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，比目标 ¥{target:.0f} 多出不少：符合条件的饰品单价都偏高。"
                         "可以删掉一些件数，或者在设置里调低单件最高价。")
-    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t}
+    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t, "split": split}
 
 
-def apply_buff_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
+SPLIT_BUFFER_DAYS = 2  # 和 wish.BUFFER_DAYS 一致：下单、收货、上架、成交的零碎时间
+
+
+def split_plan(target: float, capacity: float, cfg: dict[str, Any]) -> dict[str, Any]:
+    """一批装不下时，按这次清单实际能凑到的到手额估算要分几批。同一时间只能有一批在进行，所以天数是累加的。"""
+    cap = max(capacity, 1.0)
+    n = max(2, math.ceil(target / cap))
+    lead = int(cfg.get("protection_days") or 7) + SPLIT_BUFFER_DAYS
+    return {"batches": n, "each": round(target / n, 2), "capacity": round(cap, 2), "days": n * lead, "lead_days": lead}
+
+
+def apply_live_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
                       progress: Callable[[int, int, str], None] | None = None) -> list[str]:
-    """用 BUFF 免登录接口的实时人民币价替换 SkinPan 的美元换算价，并重算比例。返回给用户看的说明。"""
+    """用买入平台（BUFF / 悠悠）免登录接口的实时人民币价替换 SkinPan 的美元换算价，并重算比例。返回给用户看的说明。"""
+    mkt = cfg.get("buy_market", "buff163")
+    src = market.LIVE_SOURCES.get(mkt, ("BUFF", ""))[0]
     got, over = 0, []
     for i, l in enumerate(lines, 1):
         if progress:
-            progress(i, len(lines), f"查询 BUFF 实时价{PHASE_SEP}{l.get('name_zh') or l['name']}")
-        q = market.buff_quote(l["name"])
+            progress(i, len(lines), f"查询{src}实时价{PHASE_SEP}{l.get('name_zh') or l['name']}")
+        q = market.live_quote(l["name"], mkt)
         if not q:
-            l["buff_live"] = False
+            l["live"] = False
             continue
         got += 1
         l["buy_est"] = l.get("buy_each")
         l["buy_each"] = q["price"]
-        l["buff_live"] = True
-        l["buff_sell_num"] = q["sell_num"]
+        l["live"] = True
+        l["live_src"] = q["src"]
+        l["live_sell_num"] = q["sell_num"]
         if l.get("net_each"):
             l["ratio"] = round(q["price"] / l["net_each"], 4)
             if l["ratio"] > cfg["max_ratio"]:
@@ -146,25 +170,26 @@ def apply_buff_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
     notes = []
     if lines:
         if got == len(lines):
-            notes.append("单价已换成 BUFF 实时在售最低价。")
+            notes.append(f"单价已换成{src}实时在售最低价。")
         elif got:
-            notes.append(f"{got}/{len(lines)} 件换成了 BUFF 实时价，其余仍是 SkinPan 换算价。")
+            notes.append(f"{got}/{len(lines)} 件换成了{src}实时价，其余仍是 SkinPan 换算价。")
         else:
-            notes.append("没取到 BUFF 实时价，单价是 SkinPan 的美元换算价，下单时以 BUFF 页面为准。")
+            notes.append(f"没取到{src}实时价，单价是 SkinPan 的美元换算价，下单时以{src}页面为准。")
     if over:
-        notes.append("按 BUFF 实时价算，这些饰品比例超过了你设的上限，可以删掉：" + "、".join(over))
+        notes.append(f"按{src}实时价算，这些饰品比例超过了你设的上限，可以删掉：" + "、".join(over))
     return notes
 
 
-def buff_quotes_for_batch(bid: int) -> dict[str, Any]:
-    """下单页用：查这一批每种饰品现在的 BUFF 最低价。"""
+def live_quotes_for_batch(bid: int) -> dict[str, Any]:
+    """下单页用：查这一批每种饰品在买入平台现在的最低价。"""
     con, _ = _require(bid, "buy")
+    mkt = get_config().get("buy_market", "buff163")
     out = {}
     for l in ledger.batch_lines(con, bid):
-        q = market.buff_quote(l["name"], fresh=True)  # 用户点“刷新”，必须绕过缓存
+        q = market.live_quote(l["name"], mkt, fresh=True)  # 用户点“刷新”，必须绕过缓存
         if q:
             out[l["id"]] = {**q, "ratio": round(q["price"] / l["plan_net_each"], 4) if l["plan_net_each"] else None}
-    return {"quotes": out}
+    return {"quotes": out, "src": market.LIVE_SOURCES.get(mkt, ("",))[0], "supported": mkt in market.LIVE_SOURCES}
 
 
 def totals(lines: list[dict[str, Any]]) -> dict[str, Any]:
@@ -776,15 +801,27 @@ def wishlist_import(progress: Callable[[int, int, str], None] | None = None, lim
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 
 
-def index_data(days: float | None = 30) -> dict[str, Any]:
-    con = _con()
+def _index_rows(con, days: float | None, basket: bool) -> list[dict[str, Any]]:
+    cond = "COALESCE(source,'')='basket'" if basket else "COALESCE(source,'')!='basket'"
     if days:
         since = (datetime.now() - timedelta(days=days)).replace(microsecond=0).isoformat(sep=" ")
-        rows = con.execute("SELECT * FROM market_index WHERE ts>=? ORDER BY ts", (since,)).fetchall()
+        rows = con.execute(f"SELECT * FROM market_index WHERE {cond} AND ts>=? ORDER BY ts", (since,)).fetchall()
     else:
-        rows = con.execute("SELECT * FROM market_index ORDER BY ts").fetchall()
+        rows = con.execute(f"SELECT * FROM market_index WHERE {cond} ORDER BY ts").fetchall()
     # 旧数据或手动导入的数据可能缺中位数或最低值，这样的点不画、不统计
-    pts = [_row(r) for r in rows if r["median"] is not None and r["best"] is not None]
+    return [_row(r) for r in rows if r["median"] is not None and r["best"] is not None]
+
+
+def index_data(days: float | None = 30) -> dict[str, Any]:
+    """两条线：points/stats 是“你的筛选”每次扫描记的点；basket 是固定样本的市场基准（不随设置变化）。"""
+    con = _con()
+    out = _index_stats(_index_rows(con, days, basket=False))
+    out["basket"] = _index_stats(_index_rows(con, days, basket=True))
+    out["basket_rule"] = BASKET_RULE
+    return out
+
+
+def _index_stats(pts: list[dict[str, Any]]) -> dict[str, Any]:
     stats: dict[str, Any] = {"count": len(pts)}
     if pts:
         meds = [p["median"] for p in pts]
@@ -799,6 +836,120 @@ def index_data(days: float | None = 30) -> dict[str, Any]:
     return {"points": pts, "stats": stats}
 
 
+# 固定样本的“市场基准”挂刀指数：不管你的价格区间、平台怎么设，都用同一套条件，曲线才能前后比较
+BASKET_CFG = {"buy_market": "buff163", "min_price_cny": 30.0, "max_price_cny": 300.0}
+BASKET_SIZE = 50
+BASKET_MIN = 10
+BASKET_EVERY = 3600  # 秒；每小时最多记一个点
+BASKET_RULE = "BUFF · 高流动性 · ¥30–300 · 比例最低的 50 件（SkinPan 数据）"
+
+
+def record_basket(force: bool = False) -> dict[str, Any] | None:
+    """记一个市场基准点。距上一个点不到 1 小时就跳过（除非 force）。数据不够时不记。
+
+    基准只用 SkinPan 一次请求，不做 Steam 复核：它的作用是“同一把尺子量趋势”，绝对值偏乐观没关系，
+    但前后口径必须一致；逐件复核会被 Steam 限流打断，反而让样本数忽多忽少。
+    """
+    con = _con()
+    last = con.execute("SELECT MAX(ts) FROM market_index WHERE source='basket'").fetchone()[0]
+    if not force and last and (datetime.now() - datetime.fromisoformat(last)).total_seconds() < BASKET_EVERY:
+        return None
+    cands = market.skinpan_candidates(BASKET_CFG, pages=1, size=BASKET_SIZE)
+    ratios = [c.skinpan_ratio for c in cands if c.skinpan_ratio and c.skinpan_ratio > 0]
+    if len(ratios) < BASKET_MIN:
+        return None
+    with _db_lock:
+        return ledger.record_index(con, ratios, "basket")
+
+
+# 战绩：同一种饰品在以前各批里，实际到手和计划到手差多少（主要是交易保护期 7 天里的跌价）
+TRACK_MIN_SOLD = 2       # 至少收到过这么多件才评价战绩
+TRACK_DEMOTE = 0.05      # 平均少到手超过 5%，或者有一成以上没卖出，生成清单时排到后面
+
+
+def track_record() -> dict[str, dict[str, Any]]:
+    """按饰品汇总以前各批（已完成或提前结束）的表现。键是英文名。"""
+    con = _con()
+    rows = con.execute(
+        "SELECT l.*, b.received_at AS b_received, b.listed_at AS b_listed FROM lines l JOIN batches b ON b.id=l.batch_id "
+        "WHERE b.status='done' AND COALESCE(l.received_qty,0)>0").fetchall()
+    out: dict[str, dict[str, Any]] = {}
+    for l in rows:
+        t = out.setdefault(l["name"], {"name": l["name"], "name_zh": l["name_zh"], "batches": 0, "received": 0,
+                                       "sold": 0, "plan_net": 0.0, "net": 0.0, "cost": 0.0, "days": []})
+        t["batches"] += 1
+        t["received"] += l["received_qty"] or 0
+        sold = l["sold_qty"] or 0
+        if sold and l["net_total"] and l["plan_net_each"]:
+            t["sold"] += sold
+            t["plan_net"] += l["plan_net_each"] * sold
+            t["net"] += l["net_total"]
+            t["cost"] += (l["buy_each"] or 0) * sold
+            start = l["b_listed"] or l["b_received"]
+            if start and l["sold_at"]:
+                try:
+                    t["days"].append((datetime.fromisoformat(l["sold_at"]) - datetime.fromisoformat(start)).total_seconds() / 86400)
+                except ValueError:
+                    pass
+    for t in out.values():
+        t["drift"] = round(t["net"] / t["plan_net"] - 1, 4) if t["plan_net"] else None
+        t["unsold_rate"] = round(1 - t["sold"] / t["received"], 4) if t["received"] else None
+        t["ratio"] = round(t["cost"] / t["net"], 4) if t["net"] else None
+        t["avg_days"] = round(sum(t["days"]) / len(t["days"]), 1) if t["days"] else None
+        t["loss"] = round(t["plan_net"] - t["net"], 2)
+        del t["days"]
+        t["plan_net"], t["net"], t["cost"] = round(t["plan_net"], 2), round(t["net"], 2), round(t["cost"], 2)
+        t["poor"] = _track_penalty(t) > 0
+    return out
+
+
+def _track_penalty(t: dict[str, Any]) -> float:
+    """0 表示没问题；大于 0 时数值越大越差。卖出件数太少的不评价，避免一次偶然就被冤枉。"""
+    if (t.get("received") or 0) < TRACK_MIN_SOLD:
+        return 0.0
+    p = 0.0
+    if t.get("drift") is not None and t["drift"] < -TRACK_DEMOTE:
+        p += -t["drift"]
+    if (t.get("unsold_rate") or 0) >= 0.1:
+        p += t["unsold_rate"] * 0.5
+    return p
+
+
+def rank_by_track(good: list[market.Candidate]) -> tuple[list[market.Candidate], dict[str, str]]:
+    """按战绩软降权：不删除，只把以前亏得多的饰品往后排（比例乘以 1+惩罚再稳定排序）。"""
+    tr = track_record()
+    demoted: dict[str, str] = {}
+    def key(c: market.Candidate) -> float:
+        pen = _track_penalty(tr[c.name]) if c.name in tr else 0.0
+        if pen > 0:
+            demoted[c.name] = c.name_zh or c.name
+        return (c.verified_ratio or c.skinpan_ratio or 9) * (1 + pen)
+    keyed = [(key(c), i, c) for i, c in enumerate(good)]
+    keyed.sort(key=lambda x: (x[0], x[1]))
+    return [c for _, _, c in keyed], demoted
+
+
+def drift_stats() -> dict[str, Any]:
+    """交易保护期损耗：已卖出的部分，计划到手 vs 实际到手。按批次和总计各给一份。"""
+    con = _con()
+    per = []
+    tot_plan = tot_net = 0.0
+    for b in con.execute("SELECT id FROM batches WHERE status='done' ORDER BY id").fetchall():
+        plan = net = 0.0
+        for l in ledger.batch_lines(con, b["id"]):
+            sold = l["sold_qty"] or 0
+            if sold and l["net_total"] and l["plan_net_each"]:
+                plan += l["plan_net_each"] * sold
+                net += l["net_total"]
+        if plan:
+            per.append({"batch": b["id"], "plan_net": round(plan, 2), "net": round(net, 2),
+                        "loss": round(plan - net, 2), "drift": round(net / plan - 1, 4)})
+            tot_plan += plan
+            tot_net += net
+    return {"batches": per, "plan_net": round(tot_plan, 2), "net": round(tot_net, 2),
+            "loss": round(tot_plan - tot_net, 2), "drift": round(tot_net / tot_plan - 1, 4) if tot_plan else None}
+
+
 # ======================= 总览 / 账本 =======================
 
 def dashboard() -> dict[str, Any]:
@@ -810,8 +961,14 @@ def dashboard() -> dict[str, Any]:
             cash += (l["buy_each"] or 0) * (l["bought_qty"] or 0)
             net += l["net_total"] or 0
             cost += (l["buy_each"] or 0) * (l["sold_qty"] or 0)
-    idx = [_row(r) for r in con.execute(
-        "SELECT * FROM market_index WHERE median IS NOT NULL AND best IS NOT NULL ORDER BY ts DESC LIMIT 30").fetchall()][::-1]
+    def last30(cond: str) -> list[dict[str, Any]]:
+        return [_row(r) for r in con.execute(
+            f"SELECT * FROM market_index WHERE {cond} AND median IS NOT NULL AND best IS NOT NULL "
+            "ORDER BY ts DESC LIMIT 30").fetchall()][::-1]
+    idx = last30("COALESCE(source,'')='basket'")
+    idx_src = "basket"
+    if len(idx) < 2:  # 基准还没攒够点时，先显示自己的扫描记录
+        idx, idx_src = last30("COALESCE(source,'')!='basket'"), "scan"
     aid = active_batch_id()
     cfg = load_config()
     return {
@@ -819,6 +976,7 @@ def dashboard() -> dict[str, Any]:
         "totals": {"batches": len(done), "cash": round(cash, 2), "net": round(net, 2),
                    "ratio": round(cost / net, 4) if net else None, "saved": round(net - cost, 2) if net else None},
         "index": idx,
+        "index_src": idx_src,
         "setup_done": sum(1 for v in (cfg.get("setup") or {}).values() if v),
         "has_profile": bool(cfg.get("steamid64")),
     }
@@ -834,7 +992,8 @@ def ledger_data() -> dict[str, Any]:
         d["summary"] = ledger.batch_summary(con, b["id"])
         d["lines"] = [_row(l) for l in ledger.batch_lines(con, b["id"])]
         batches.append(d)
-    return {"batches": batches}
+    tr = sorted(track_record().values(), key=lambda t: (-_track_penalty(t), -(t["sold"] or 0)))
+    return {"batches": batches, "drift": drift_stats(), "track": tr}
 
 
 def export() -> dict[str, Any]:

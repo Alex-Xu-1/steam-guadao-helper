@@ -14,7 +14,7 @@ struct LaunchConfig: Decodable {
     let root: String
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
     var window: NSWindow!
     var webView: WKWebView!
     var server: Process?
@@ -35,7 +35,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // 关掉窗口不退出：后台服务继续跑，到点提醒解锁、挂单成交、愿望单降价。⌘Q 才是真正退出。
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // 第一次关窗口时说明一下，之后不再提示
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let key = "GuadaoCloseHintShown"
+        if !UserDefaults.standard.bool(forKey: key) {
+            UserDefaults.standard.set(true, forKey: key)
+            let alert = NSAlert()
+            alert.messageText = "挂刀助手会继续在后台运行"
+            alert.informativeText = "关掉窗口后，程序仍会按时提醒交易保护解锁、挂单成交和愿望单降价。点程序坞里的图标可以重新打开窗口；要完全退出，请按 ⌘Q。"
+            alert.addButton(withTitle: "知道了")
+            alert.runModal()
+        }
+        return true
+    }
+
+    @objc func showMainWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         quitting = true
@@ -66,6 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.minSize = NSSize(width: 760, height: 520)
         window.center()
         window.setFrameAutosaveName("GuadaoMainWindow")  // 记住窗口位置和大小
+        window.isReleasedWhenClosed = false  // 关闭只是隐藏，之后还能重新显示同一个窗口
+        window.delegate = self
 
         let container = NSView()
         statusLabel.alignment = .center
@@ -138,6 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let win = NSMenu(title: "窗口")
         win.addItem(withTitle: "最小化", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
         win.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        win.addItem(.separator())
+        win.addItem(withTitle: "显示主窗口", action: #selector(showMainWindow), keyEquivalent: "0")
         winItem.submenu = win
         main.addItem(winItem)
         NSApp.windowsMenu = win

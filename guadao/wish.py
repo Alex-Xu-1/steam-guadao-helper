@@ -332,7 +332,9 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
     lead = prot + BUFFER_DAYS
     sales = [s for s in list_sales() if s["status"] in ("upcoming", "ongoing")]
     sale = sales[0] if sales else None
-    idx = flow.index_data(30)["stats"]
+    idx_all = flow.index_data(30)
+    # 优先用固定样本的市场基准：不随你的筛选条件变化，和 30 天平均比才有意义
+    idx = idx_all["basket"]["stats"] if idx_all["basket"]["stats"].get("count", 0) >= 3 else idx_all["stats"]
     view = view or wishlist_view(with_advice=False)
     active = flow.active_batch_id()
     out: dict[str, Any] = {"sale": sale, "lead_days": lead, "protection_days": prot, "buffer_days": BUFFER_DAYS,
@@ -369,9 +371,97 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             L.append(f"挂刀比例现在比 30 天平均高 {idx['vs_avg']:.3f}；时间宽裕的话可以再等等。")
     if view["need_sale"] > 0:
         L.append(f"按史低估算，大促前还需要倒约 ¥{view['need_sale']:.0f}（按现价算是 ¥{view['need']:.0f}）。")
+    target_sale = out.get("next_sale") if (sale and sale["status"] == "ongoing") else sale
     if active:
-        L.append(f"第 {active} 批正在进行中，到账后再看是否需要再开一批。")
+        arr = batch_arrival(active, prot)
+        out["arrival"] = arr
+        if target_sale:
+            start = date.fromisoformat(target_sale["start"])
+            arr["sale"] = target_sale["name"]
+            arr["in_time"] = date.fromisoformat(arr["eta"]) <= start
+            if arr["in_time"]:
+                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}，赶得上{target_sale['name']}。")
+                if view["need_sale"] > 0:
+                    rest = view["need_sale"] - arr["net"]
+                    L.append("算上这批到账，大促前的余额已经够了，不用再开新批次。" if rest <= 0
+                             else f"算上这批到账，大促前还差约 ¥{rest:.0f}，这批结束后可以再开一批。")
+            else:
+                if out["level"] == "info":
+                    out["level"] = "warn"
+                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 才到账，赶不上{target_sale['name']}（{target_sale['start']} 开始）。"
+                         "想在大促里用，可以提前结束这批，或者大促期间先用钱包里已有的余额。")
+        else:
+            L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}。")
+    out["order"] = purchase_order(view, out.get("arrival"), target_sale)
     return out
+
+
+def batch_arrival(bid: int, prot: int) -> dict[str, Any]:
+    """估算进行中的一批什么时候能把余额全部到手、大约多少。
+
+    买入/收货阶段：还要等完整保护期；保护期中：解锁日 + 1 天（上架到成交）；已解锁：大约明天。
+    金额 = 已卖出的实际到手 + 未卖出部分按计划到手额估算。
+    """
+    b = flow.get_batch(bid)
+    today = date.today()
+    st = b["status"]
+    if st == "buy":
+        eta = today + timedelta(days=prot + BUFFER_DAYS)
+    elif st == "receive":
+        eta = today + timedelta(days=prot + 1)
+    elif st == "wait" and b.get("unlock_at"):
+        eta = max(today, datetime.fromisoformat(b["unlock_at"]).date()) + timedelta(days=1)
+    else:
+        eta = today + timedelta(days=1)
+    net = 0.0
+    for l in b["lines"]:
+        sold = l.get("sold_qty") or 0
+        have = (l.get("received_qty") or l.get("bought_qty") or (l.get("qty") if st == "buy" else 0)) or 0
+        net += l.get("net_total") or 0
+        net += max(0, have - sold) * (l.get("plan_net_each") or 0)
+    return {"batch": bid, "status": st, "eta": eta.isoformat(), "net": round(net, 2)}
+
+
+NEAR_LOW = 1.05  # 现价不高于史低的 105% 就算“接近史低”，不必等大促
+
+
+def purchase_order(view: dict[str, Any], arrival: dict[str, Any] | None,
+                   sale: dict[str, Any] | None) -> dict[str, Any]:
+    """大促购买顺序：已在（或接近）史低的现在就买；其余等大促，按“大促能省多少”从多到少排。
+
+    预算 = 钱包余额 + 赶得上大促的那批的预计到账。按顺序累加，超出预算的标记出来。
+    """
+    wallet = float(view.get("wallet") or 0)
+    budget = wallet + (arrival["net"] if arrival and arrival.get("in_time") else 0.0)
+    now, later = [], []
+    for g in view.get("items") or []:
+        p = g.get("price")
+        if not p:
+            continue
+        low = g.get("low_price")
+        row = {"appid": g["appid"], "name": g["name"], "price": p, "low": low, "est": g["sale_est"]}
+        if low is not None and p <= low * NEAR_LOW:
+            row["when"] = "now"
+            row["why"] = "已是史低" if g.get("at_low") else f"离史低只差 ¥{p - low:.0f}"
+            now.append(row)
+        else:
+            row["when"] = "sale"
+            row["save"] = round(p - row["est"], 2)
+            row["why"] = f"大促预计 ¥{row['est']:.0f}，省 ¥{row['save']:.0f}" if row["save"] > 0 else "没有史低数据，按现价算"
+            later.append(row)
+    now.sort(key=lambda r: r["price"])
+    later.sort(key=lambda r: -(r.get("save") or 0))
+    left = budget
+    rows = now + later
+    for r in rows:
+        cost = r["price"] if r["when"] == "now" else r["est"]
+        r["cost"] = round(cost, 2)
+        r["fits"] = left >= cost - 0.001
+        if r["fits"]:
+            left -= cost
+    short = round(sum(r["cost"] for r in rows if not r["fits"]), 2)
+    return {"rows": rows, "budget": round(budget, 2), "left": round(left, 2), "short": short,
+            "counts_arrival": bool(arrival and arrival.get("in_time")), "sale": sale["name"] if sale else None}
 
 
 # ======================= C2/C3 愿望单视图、已购买 =======================

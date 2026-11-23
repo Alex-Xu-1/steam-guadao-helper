@@ -48,13 +48,56 @@ class BuffQuoteTests(unittest.TestCase):
         lines = [dict(l) for l in PLAN_LINES]
         quotes = {PLAN_LINES[0]["name"]: {"price": 70.0, "sell_num": 5, "buy_max": None, "goods_id": 1}}
         market.buff_quote = lambda name, fresh=False: quotes.get(name)  # isolate() 负责测试后恢复
-        notes = flow.apply_buff_quotes(lines, cfg)
-        self.assertTrue(lines[0]["buff_live"])
+        notes = flow.apply_live_quotes(lines, cfg)
+        self.assertTrue(lines[0]["live"])
+        self.assertEqual(lines[0]["live_src"], "BUFF")
         self.assertEqual(lines[0]["buy_each"], 70.0)
         self.assertEqual(lines[0]["buy_est"], 62.0)
         self.assertAlmostEqual(lines[0]["ratio"], 70.0 / 80.0, places=3)
-        self.assertFalse(lines[1]["buff_live"])
+        self.assertFalse(lines[1]["live"])
         self.assertTrue(any("1/2" in n for n in notes))
+
+
+class YoupinQuoteTests(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+        market.marketplace_ids = lambda block=True: {"AK": {"buff163_goods_id": 1, "youpin_id": 1414}}
+
+    def test_parse_quote(self):
+        seen = {}
+        def fake_post(url, payload, **kw):
+            seen.update(payload=payload, headers=kw.get("headers"))
+            return {"Code": 0, "Data": {"TemplateInfo": {"MinPrice": "143", "OnSaleCount": 11797}}}
+        market.post_json = fake_post
+        q = market.youpin_quote("AK")
+        self.assertEqual((q["price"], q["sell_num"], q["goods_id"]), (143.0, 11797, 1414))
+        self.assertEqual(seen["payload"]["templateId"], "1414")
+        self.assertNotIn("Authorization", seen["headers"])  # 不带任何登录信息
+
+    def test_unknown_or_error(self):
+        self.assertIsNone(market.youpin_quote("不存在"))
+        market.post_json = lambda url, payload, **kw: {"Code": 84101, "Msg": "请登录"}
+        self.assertIsNone(market.youpin_quote("AK"))
+        market.post_json = lambda url, payload, **kw: {"Code": 0, "Data": {"TemplateInfo": {"MinPrice": "0"}}}
+        self.assertIsNone(market.youpin_quote("AK"))
+
+    def test_live_quote_follows_buy_market(self):
+        market.buff_quote = lambda name, fresh=False: {"price": 1.0, "sell_num": 1}
+        market.youpin_quote = lambda name, fresh=False: {"price": 2.0, "sell_num": 2}
+        self.assertEqual(market.live_quote("AK", "buff163")["src"], "BUFF")
+        self.assertEqual(market.live_quote("AK", "youpin")["price"], 2.0)
+        self.assertIsNone(market.live_quote("AK", "c5game"))  # C5 没有公开接口
+
+    def test_plan_with_youpin(self):
+        flow.update_config({"buy_market": "youpin"})
+        market.youpin_quote = lambda name, fresh=False: {"price": 70.0, "sell_num": 3}
+        lines = [dict(l) for l in PLAN_LINES]
+        notes = flow.apply_live_quotes(lines, flow.get_config())
+        self.assertEqual(lines[0]["live_src"], "悠悠")
+        self.assertTrue(any("悠悠" in n for n in notes))
+        b = flow.create_batch(300, PLAN_LINES)
+        r = flow.live_quotes_for_batch(b["id"])
+        self.assertEqual((r["src"], r["supported"], len(r["quotes"])), ("悠悠", True, 2))
 
 
 class ReviewFixTests(unittest.TestCase):
@@ -94,7 +137,7 @@ class ReviewFixTests(unittest.TestCase):
         seen = []
         market.buff_quote = lambda name, fresh=False: seen.append(fresh) or {"price": 1.0, "sell_num": 1, "buy_max": None, "goods_id": 1}
         b = flow.create_batch(300, PLAN_LINES)
-        flow.buff_quotes_for_batch(b["id"])
+        flow.live_quotes_for_batch(b["id"])
         self.assertEqual(seen, [True, True])
 
     def test_watch_state_survives_restart(self):

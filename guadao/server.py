@@ -14,7 +14,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, flow, market, ui, wish
+from . import __version__, backup, flow, market, ui, wish
 from .net import FetchError
 from .paths import WEB, load_config
 
@@ -63,6 +63,10 @@ class Jobs:
         threading.Thread(target=run, daemon=True).start()
         return jid
 
+    def running(self) -> list[str]:
+        with self._lock:
+            return [j["kind"] for j in self._jobs.values() if j["state"] == "running"]
+
     def get(self, jid: str) -> dict[str, Any] | None:
         job = self._jobs.get(jid)
         return {k: v for k, v in job.items()} if job else None
@@ -80,6 +84,8 @@ class App:
         self.notices: list[dict[str, Any]] = []
         self._notices_lock = threading.Lock()
         self._last_auto_scan = 0.0
+        self._basket_retry_at = 0.0
+        self._last_backup_check = 0.0
         self._last_watch = 0.0
         self._last_wish = 0.0
 
@@ -182,6 +188,20 @@ class App:
             if sub == "delete":
                 return wish.delete_sale(int(body["id"]))
             return wish.list_sales(include_past=True)
+        if head == "backup":
+            sub = parts[1] if len(parts) > 1 else ""
+            if method == "POST" and sub == "create":
+                return {"created": backup.create("manual"), "backups": backup.list_backups()}
+            if method == "POST" and sub == "restore":
+                busy = self.jobs.running()
+                if busy:
+                    raise flow.FlowError("还有后台任务在运行（" + "、".join(busy) + "），等它结束再恢复")
+                out = backup.restore(str(body.get("name", "")))
+                return {**out, "backups": backup.list_backups()}
+            if method == "POST" and sub == "reveal":
+                ui.open_file(backup.backup_dir())
+                return {"ok": True}
+            return {"backups": backup.list_backups(), "keep_auto": backup.KEEP_AUTO}
         if head == "advice":
             return wish.advice()
         if head == "batch":
@@ -206,7 +226,7 @@ class App:
             return flow.record_buy(bid, int(body["line_id"]), int(body.get("qty") or 0),
                                    float(body.get("price") or 0), bool(body.get("skipped")))
         if action == "buff":
-            return {"job": self.jobs.start(f"buff:{bid}", lambda p: flow.buff_quotes_for_batch(bid))}
+            return {"job": self.jobs.start(f"buff:{bid}", lambda p: flow.live_quotes_for_batch(bid))}
         if action == "watch":
             # 手动检查时用户已经在看结果表，不再发系统通知，但同样保存状态，避免之后重复提醒
             return {"job": self.jobs.start(f"watch:{bid}", lambda p: flow.check_listings(bid)[0])}
@@ -259,7 +279,7 @@ class App:
         while True:
             time.sleep(30)
             # 每项任务单独处理异常：一项出错不影响其他几项
-            for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick):
+            for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick, self.basket_tick, self.backup_tick):
                 try:
                     task()
                 except Exception:
@@ -277,6 +297,27 @@ class App:
     def unlock_tick(self) -> None:
         for bid in flow.check_unlocks():
             self.notify("unlock", "挂刀助手", f"第 {bid} 批已过交易保护期，可以上架了", batch=bid)
+
+    BACKUP_CHECK = 60 * 60
+
+    def backup_tick(self) -> None:
+        """每小时看一眼：距上次自动备份满 24 小时就再备份一次。"""
+        if time.time() - self._last_backup_check < self.BACKUP_CHECK:
+            return
+        self._last_backup_check = time.time()
+        backup.auto_backup_if_due()
+
+    BASKET_RETRY = 15 * 60
+
+    def basket_tick(self) -> None:
+        """每小时记一个“市场基准”挂刀指数点（一次 SkinPan 请求）。失败后 15 分钟再试，不刷屏重试。"""
+        if time.time() < self._basket_retry_at:
+            return
+        try:
+            flow.record_basket()
+        except Exception:
+            self._basket_retry_at = time.time() + self.BASKET_RETRY
+            raise
 
     def auto_scan_tick(self) -> None:
         cfg = load_config()
