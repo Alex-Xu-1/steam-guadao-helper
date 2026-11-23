@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -771,8 +772,17 @@ def export() -> dict[str, Any]:
 
 # ======================= 设置 =======================
 
+def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """给界面看的设置：不包含 ITAD Key 本身，只告诉界面有没有设置、末尾 4 位是什么。"""
+    out = dict(cfg)
+    key = out.pop("itad_key", "") or ""
+    out["itad_key_set"] = bool(key)
+    out["itad_key_hint"] = key[-4:] if key else ""
+    return out
+
+
 def get_config() -> dict[str, Any]:
-    return load_config()
+    return public_config(load_config())
 
 
 NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_price_cny": float,
@@ -804,6 +814,11 @@ def update_config(patch: dict[str, Any]) -> dict[str, Any]:
             if not lo <= x <= hi:
                 raise FlowError(f"“{name}”要在 {lo:g} 到 {hi:g} 之间")
             cfg[k] = int(round(x)) if NUMERIC[k] is int else x
+        elif k == "itad_key":
+            key = str(v or "").strip()
+            if key and not re.fullmatch(r"[0-9a-fA-F]{16,64}", key):
+                raise FlowError("ITAD API Key 应该是一串 16–64 位的十六进制字符，请从 isthereanydeal.com/apps/my/ 复制")
+            cfg["itad_key"] = key
         elif k == "auto_scan":
             cfg[k] = bool(v)
         elif k == "buy_market":
@@ -817,7 +832,7 @@ def update_config(patch: dict[str, Any]) -> dict[str, Any]:
     if cfg["min_ratio"] > cfg["max_ratio"]:
         raise FlowError("最低比例不能高于最高比例，否则扫描永远没有结果")
     save_config(cfg)
-    return cfg
+    return public_config(cfg)
 
 
 def verify_profile(profile: str) -> dict[str, Any]:

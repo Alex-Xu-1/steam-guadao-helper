@@ -107,6 +107,10 @@ const S = {
   poor: null,          // 刚完成的批次里表现不好的饰品
   index: null, indexDays: 30,
   wish: null, wishResults: null,
+  wishDetail: null,    // 当前展开的游戏详情 {appid, data}
+  wishSort: "added",
+  sales: null, saleEdit: null,
+  advice: null,
   blacklist: null,
   planTarget: null,    // 从愿望单带过来的目标余额        // 下单页未保存的输入，按行 id 保存，重新渲染时填回
   busy: false,
@@ -130,11 +134,11 @@ async function route() {
   S.page = (location.hash || "#overview").slice(1).split("?")[0] || "overview";
   $$(".side a").forEach((a) => a.classList.toggle("on", a.dataset.nav === S.page));
   try {
-    if (S.page === "overview") await loadDash();
+    if (S.page === "overview") { await loadDash(); S.advice = await api("advice").catch(() => null); }
     if (S.page === "batch") await loadBatch();
     if (S.page === "ledger") S.ledger = await api("ledger");
     if (S.page === "market") S.index = await api("index", { days: S.indexDays });
-    if (S.page === "wishlist") S.wish = await api("wishlist");
+    if (S.page === "wishlist") { S.wish = await api("wishlist"); S.sales = await api("sales"); }
     if (S.page === "setup") S.blacklist = await api("blacklist");
     if (S.page === "setup" || !S.cfg) S.cfg = await api("config");
   } catch (e) { fail(e); }
@@ -181,6 +185,7 @@ function pOverview() {
       <div class="stat"><span>到手余额</span><b>${yuan(t.net)}</b></div>
       <div class="stat"><span>实际比例 · 省下</span><b>${r3(t.ratio)} · ${t.saved ? yuan(t.saved) : "—"}</b></div>
     </div>
+    ${S.advice ? adviceCard(S.advice, true) : ""}
     <div class="card"><div class="row between"><h2>市场比例记录</h2><span class="small muted">每次扫描自动记录；数值越低越划算</span></div>${spark(d.index)}</div>
   </div>`;
 }
@@ -550,26 +555,142 @@ function pMarket() {
 }
 
 // ---------------- 愿望单 ----------------
+function adviceCard(a, compact) {
+  const cls = a.level === "bad" ? "note bad" : a.level === "warn" ? "note" : "note ok";
+  const sale = a.sale;
+  return `<div class="card"><div class="row between"><h2>什么时候开始倒余额</h2>
+      ${sale ? `<span class="tag ${sale.status === "ongoing" ? "auto" : "manual"}">${esc(sale.name)} · ${sale.status === "ongoing" ? "进行中" : `还有 ${sale.days_to_start} 天`}</span>` : ""}</div>
+    ${sale && a.deadline && sale.status !== "ongoing" ? `<div class="grid g4">
+      <div class="stat"><span>${esc(sale.name)}开始</span><b>${esc(sale.start.slice(5))}</b></div>
+      <div class="stat"><span>最晚开始倒余额</span><b class="${a.days_to_deadline < 0 ? "ratio-bad" : a.days_to_deadline <= 14 ? "ratio-meh" : ""}">${esc(a.deadline.slice(5))}</b></div>
+      <div class="stat"><span>距离最晚日期</span><b>${a.days_to_deadline} 天</b></div>
+      <div class="stat"><span>大促前还需倒（按史低）</span><b>${yuan(a.need_sale)}</b></div></div>` : ""}
+    <div class="${cls}">${a.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
+    <p class="small muted">最晚日期 = 大促开始 − 交易保护期 ${a.lead_days - 2} 天 − 准备 2 天。${compact ? `<button class="btn link" data-go="wishlist">去愿望单</button>` : ""}</p></div>`;
+}
+
+function stepChart(itad, snaps, low, current) {
+  // 价格是跳变的：每个点表示“从这一刻起价格变成 X”，画成阶梯线
+  const pts = itad.map((p) => ({ t: new Date(p.ts.replace(" ", "T")).getTime(), v: p.price, cut: p.cut }));
+  const dots = snaps.map((p) => ({ t: new Date(p.ts.replace(" ", "T")).getTime(), v: p.price }));
+  const now = Date.now();
+  if (!pts.length && dots.length < 2) return `<p class="empty">价格记录还不够画曲线。${itad.length ? "" : "设置 ITAD Key 后可以看到完整历史；"}程序每天会自动记一次价格。</p>`;
+  const series = pts.length ? pts : dots.map((d) => ({ ...d, cut: 0 }));
+  const all = series.concat(dots);
+  const W = 760, H = 230, L = 52, R = 14, T = 14, B = 28;
+  const t0 = Math.min(...all.map((p) => p.t)), t1 = Math.max(now, ...all.map((p) => p.t));
+  const vals = all.map((p) => p.v).concat(low != null ? [low] : [], current ? [current] : []);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const pad = Math.max(1, (hi - lo) * 0.12); lo = Math.max(0, lo - pad); hi += pad;
+  const x = (t) => L + (t - t0) / Math.max(1, t1 - t0) * (W - L - R), y = (v) => T + (hi - v) / (hi - lo) * (H - T - B);
+  let d = "";
+  series.forEach((p, i) => { d += (i ? `H${x(p.t).toFixed(1)}V${y(p.v).toFixed(1)}` : `M${x(p.t).toFixed(1)} ${y(p.v).toFixed(1)}`); });
+  d += `H${x(now).toFixed(1)}`;
+  const grid = [0, 1, 2, 3].map((k) => { const v = lo + (hi - lo) * k / 3; return `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">¥${v.toFixed(0)}</text>`; }).join("");
+  const fmt = (t) => { const z = new Date(t); return `${z.getFullYear()}/${z.getMonth() + 1}`; };
+  const xt = [t0, (t0 + t1) / 2, t1].map((t, i) => `<text x="${x(t)}" y="${H - 8}" text-anchor="${["start", "middle", "end"][i]}" font-size="11" fill="var(--muted)">${fmt(t)}</text>`).join("");
+  const saleMarks = series.filter((p) => p.cut > 0).map((p) => `<circle cx="${x(p.t)}" cy="${y(p.v)}" r="3.5" fill="var(--accent)"><title>-${p.cut}% ¥${p.v}</title></circle>`).join("");
+  const lowLine = low != null ? `<line x1="${L}" x2="${W - R}" y1="${y(low)}" y2="${y(low)}" stroke="var(--ok)" stroke-dasharray="5 4"/><text x="${W - R}" y="${y(low) - 5}" text-anchor="end" font-size="11" fill="var(--ok)">史低 ¥${low}</text>` : "";
+  const snapDots = pts.length ? dots.map((p) => `<circle cx="${x(p.t)}" cy="${y(p.v)}" r="2.5" fill="var(--muted)"><title>程序记录 ¥${p.v}</title></circle>`).join("") : "";
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="价格历史">
+    ${grid}${lowLine}<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2"/>${saleMarks}${snapDots}${xt}</svg>
+    <p class="small muted">${pts.length ? `实线：Steam 国区价格变化（IsThereAnyDeal，共 ${pts.length} 次）　绿点：打折　灰点：程序自己记录的价格` : `程序自己记录的价格（共 ${dots.length} 次）`}${low != null ? "　虚线：史低" : ""}</p>`;
+}
+
+function sparkLine(rows) {
+  if (!rows || rows.length < 2) return `<span class="small muted">在线人数记录不足（App 开着时每小时记一次）</span>`;
+  const W = 300, H = 46, v = rows.map((r) => r.players), lo = Math.min(...v), hi = Math.max(...v) || 1;
+  const d = rows.map((r, i) => `${i ? "L" : "M"}${(i / (rows.length - 1) * W).toFixed(1)} ${(H - 4 - (r.players - lo) / Math.max(1, hi - lo) * (H - 8)).toFixed(1)}`).join(" ");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:300px;max-width:100%;height:46px"><path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.6"/></svg>
+    <span class="small muted">近 30 天：最低 ${lo.toLocaleString()}，最高 ${hi.toLocaleString()}</span>`;
+}
+
+function wishDetailCard() {
+  const D = S.wishDetail;
+  if (!D) return "";
+  if (!D.data) return `<div class="card"><p class="muted">正在读取 ${esc(D.name || "")} 的价格历史、在线人数和评测…</p></div>`;
+  const { game: g, itad, snapshots, players_history: ph } = D.data;
+  const rv = g.reviews_total ? (g.reviews_pct != null ? `${esc(g.reviews_desc || "")} ${g.reviews_pct}%（${g.reviews_total.toLocaleString()} 篇）` : `${g.reviews_total.toLocaleString()} 篇评测`) : "—";
+  const ratio = S.wish.default_ratio;
+  return `<div class="card" id="wishDetail"><div class="row between"><h2>${esc(g.name)}</h2>
+      <div class="row"><button class="btn ghost sm" data-open="https://store.steampowered.com/app/${g.appid}/">商店页</button>
+      ${D.data.itad_url ? `<button class="btn ghost sm" data-open="${esc(D.data.itad_url)}">IsThereAnyDeal</button>` : ""}
+      <button class="btn ghost sm" data-act="wish-detail-close">收起</button></div></div>
+    <div class="grid g4">
+      <div class="stat"><span>现价</span><b>${g.price ? yuan(g.price) : "免费/未定价"}</b></div>
+      <div class="stat"><span>史低</span><b class="ratio-good">${g.low_price != null ? yuan(g.low_price) : "—"}</b>${g.low_ts ? `<span>${esc(g.low_ts.slice(0, 10))}${g.low_cut ? ` · -${g.low_cut}%` : ""}</span>` : ""}</div>
+      <div class="stat"><span>当前在线</span><b>${g.players != null ? g.players.toLocaleString() : "—"}</b></div>
+      <div class="stat"><span>评测</span><b style="font-size:15px">${rv}</b></div>
+    </div>
+    ${D.data.itad_error ? `<p class="note">${esc(D.data.itad_error)}</p>` : ""}
+    ${!D.data.has_key ? `<p class="small muted">没有设置 IsThereAnyDeal API Key，只能显示程序自己记录的价格。<button class="btn link" data-go="setup">去设置</button></p>` : ""}
+    ${stepChart(itad, snapshots, g.low_price, g.price)}
+    <div>${sparkLine(ph)}</div>
+    <div class="grid g2">
+      <div class="card flat"><h3>到价提醒</h3>
+        <div class="row"><label class="field">低于这个价格提醒我（元）<input type="number" min="0" step="1" id="wishTarget" value="${g.target_price ?? ""}" placeholder="不设置"></label></div>
+        <label class="chk"><input type="checkbox" id="wishAlertLow" ${g.alert_on_low ? "checked" : ""}><span>回到史低时提醒我${g.low_price == null ? "（需要 ITAD Key 和史低数据）" : ""}</span></label>
+        <div class="row"><button class="btn sm primary" data-act="wish-alerts" data-appid="${g.appid}">保存提醒</button><span class="small muted">打折开始时也会自动提醒一次</span></div></div>
+      <div class="card flat"><h3>已经买了？</h3>
+        <div class="row"><label class="field">实际支付（元）<input type="number" min="0" step="0.01" id="buyPrice" value="${g.price || ""}"></label>
+          <label class="field">当时的挂刀比例<input type="number" min="0.1" max="1.2" step="0.001" id="buyRatio" value="${ratio ? ratio.toFixed(3) : ""}" placeholder="可留空"></label></div>
+        <div class="row"><button class="btn sm" data-act="wish-purchase" data-appid="${g.appid}">记为已购买</button>
+          <span class="small muted">折算现金 = 支付 × 比例${ratio ? `，默认用最近一批的实际比例 ${ratio.toFixed(3)}` : ""}</span></div></div>
+    </div></div>`;
+}
+
+function salesCard() {
+  const rows = S.sales || [];
+  const e = S.saleEdit || {};
+  return `<div class="card"><div class="row between"><h2>Steam 大促日历</h2><span class="small muted">Valve 没有公开接口，日期可以自己修改</span></div>
+    ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>活动</th><th>开始</th><th>结束</th><th>状态</th><th>备注</th><th></th></tr></thead><tbody>
+      ${rows.map((r) => `<tr class="${r.status === "past" ? "skip" : ""}"><td>${esc(r.name)}</td><td class="num">${esc(r.start)}</td><td class="num">${esc(r.end)}</td>
+        <td>${r.status === "ongoing" ? `<span class="tag auto">进行中</span>` : r.status === "past" ? `<span class="tag grey">已结束</span>` : `<span class="tag manual">还有 ${r.days_to_start} 天</span>`}</td>
+        <td class="small muted">${esc(r.note || "")}</td>
+        <td><div class="row"><button class="btn ghost sm" data-sale-edit="${r.id}">编辑</button><button class="btn ghost sm" data-sale-del="${r.id}">删除</button></div></td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">还没有活动。</p>`}
+    <div class="row">
+      <label class="field">活动名称<input type="text" id="saleName" value="${esc(e.name || "")}" placeholder="例如：秋季特卖"></label>
+      <label class="field">开始日期<input type="text" id="saleStart" value="${esc(e.start || "")}" placeholder="2027-09-30" style="width:120px"></label>
+      <label class="field">结束日期<input type="text" id="saleEnd" value="${esc(e.end || "")}" placeholder="2027-10-07" style="width:120px"></label>
+      <button class="btn" data-act="sale-save" style="align-self:flex-end">${e.id ? "保存修改" : "添加"}</button>
+      ${e.id ? `<button class="btn ghost" data-act="sale-cancel" style="align-self:flex-end">取消</button>` : ""}
+    </div></div>`;
+}
+
+function sortedWish(items) {
+  const a = items.slice();
+  const k = S.wishSort;
+  if (k === "to_low") a.sort((x, y) => (x.to_low ?? 1e9) - (y.to_low ?? 1e9));
+  if (k === "discount") a.sort((x, y) => (y.discount || 0) - (x.discount || 0));
+  if (k === "price") a.sort((x, y) => (x.price || 0) - (y.price || 0));
+  return a;
+}
+
 function pWishlist() {
   const w = S.wish;
   if (!w) return `<div class="page"><p class="muted">加载中…</p></div>`;
   const res = S.wishResults;
+  const key = w.has_key;
+  const ps = w.purchased_summary;
   return `<div class="page">
-    <div class="page-head"><div><h1>愿望单</h1><p class="sub">列出想买的游戏，按 Steam 国区当前价格算出还要倒多少余额，一键开一批。</p></div>
+    <div class="page-head"><div><h1>愿望单</h1><p class="sub">国区现价、史低、价格曲线和到价提醒；结合大促日历算出什么时候开始倒余额、要倒多少。</p></div>
       <div class="row"><button class="btn" data-act="wish-import" ${S.busy ? "disabled" : ""}>从 Steam 愿望单导入</button>
-        <button class="btn" data-act="wish-refresh" ${S.busy ? "disabled" : ""}>刷新价格</button></div></div>
+        <button class="btn" data-act="wish-refresh" ${S.busy ? "disabled" : ""}>刷新价格${key ? "和史低" : ""}</button></div></div>
     ${S.busy ? progressBar(S.busy) : ""}
+    ${w.advice ? adviceCard(w.advice, false) : ""}
     <div class="grid g4">
-      <div class="stat"><span>愿望单合计（现价）</span><b>${yuan(w.total)}</b></div>
-      <div class="stat"><span>原价合计</span><b>${yuan(w.full_total)}</b></div>
+      <div class="stat"><span>愿望单现价合计</span><b>${yuan(w.total)}</b></div>
+      <div class="stat"><span>大促预估（按史低）</span><b class="ratio-good">${yuan(w.sale_total)}</b></div>
       <div class="stat"><span>钱包现有余额</span><b>${yuan(w.wallet)}</b></div>
-      <div class="stat"><span>还需要倒</span><b class="${w.need ? "" : "ratio-good"}">${yuan(w.need)}</b></div>
+      <div class="stat"><span>现在还需 / 大促前还需</span><b style="font-size:17px">${yuan(w.need)} / ${yuan(w.need_sale)}</b></div>
     </div>
     <div class="card"><div class="row between">
       <div class="row"><label class="field">钱包现有余额（元）<input type="number" min="0" step="1" id="wallet" value="${w.wallet}"></label>
         <button class="btn" data-act="wish-wallet" style="align-self:flex-end">保存</button></div>
-      <button class="btn primary" data-act="wish-plan" ${w.need > 0 ? "" : "disabled"}>按 ${yuan(w.need)} 开新批次 →</button></div>
-      <p class="small muted">在 Steam 客户端右上角可以看到钱包余额。开新批次时，程序会再自动加 ${S.cfg ? S.cfg.pad_percent : 8}% 余量。</p></div>
+      <div class="row"><button class="btn" data-act="wish-plan" data-amount="${w.need}" ${w.need > 0 ? "" : "disabled"}>按现价 ${yuan(w.need)} 开新批次</button>
+        <button class="btn primary" data-act="wish-plan" data-amount="${w.need_sale}" ${w.need_sale > 0 ? "" : "disabled"}>按大促预估 ${yuan(w.need_sale)} 开新批次 →</button></div></div>
+      <p class="small muted">大促预估：有史低的游戏按史低算，其余按现价算。开新批次时程序会再加 ${S.cfg ? S.cfg.pad_percent : 8}% 余量。</p></div>
+    ${!key ? `<div class="note">设置 IsThereAnyDeal API Key 后可以看到史低和完整价格曲线（免费注册）。<button class="btn link" data-go="setup">去设置</button></div>` : ""}
     <div class="card"><h2>添加游戏</h2>
       <div class="row"><input type="text" id="wishTerm" placeholder="输入游戏名，例如：黑神话" style="flex:1;min-width:220px"><button class="btn" data-act="wish-search">搜索</button></div>
       ${res ? (res.length ? `<div class="tablewrap"><table><tbody>${res.map((g) => `<tr><td class="name">${esc(g.name)}</td>
@@ -577,12 +698,27 @@ function pWishlist() {
         <td>${g.added ? `<span class="tag grey">已在愿望单</span>` : `<button class="btn sm" data-wish-add='${esc(JSON.stringify({ appid: g.appid, name: g.name, price: g.price, initial: g.initial }))}'>添加</button>`}</td></tr>`).join("")}</tbody></table></div>`
         : `<p class="muted">没有搜到。换个关键词试试，中英文都可以。</p>`) : ""}
     </div>
-    ${w.items.length ? `<div class="tablewrap"><table><thead><tr><th>游戏</th><th class="r">现价</th><th class="r">原价</th><th class="r">折扣</th><th>更新时间</th><th></th></tr></thead><tbody>
-      ${w.items.map((g) => `<tr><td class="name">${esc(g.name)}</td><td class="r num">${g.price ? yuan(g.price) : "免费/未定价"}</td>
-        <td class="r num">${g.initial ? yuan(g.initial) : "—"}</td><td class="r num">${g.discount ? `<span class="ratio-good">-${g.discount}%</span>` : "—"}</td>
-        <td class="small muted num">${esc((g.updated_at || "").slice(5, 16))}</td>
-        <td><div class="row"><button class="btn ghost sm" data-open="https://store.steampowered.com/app/${g.appid}/">商店页</button><button class="btn ghost sm" data-wish-remove="${g.appid}">移除</button></div></td></tr>`).join("")}
+    ${wishDetailCard()}
+    ${w.items.length ? `<div class="row between"><h2>${w.items.length} 个游戏</h2>
+        <label class="row small muted">排序 <select id="wishSort">${[["added", "添加顺序"], ["to_low", "离史低最近"], ["discount", "折扣最大"], ["price", "现价最低"]].map(([v, t]) => `<option value="${v}" ${S.wishSort === v ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
+      <div class="tablewrap"><table><thead><tr><th>游戏</th><th class="r">现价</th>${key ? `<th class="r">史低</th><th class="r">距史低</th>` : ""}<th class="r">目标价</th><th class="r">在线</th><th></th></tr></thead><tbody>
+      ${sortedWish(w.items).map((g) => `<tr><td class="name">${esc(g.name)}
+          ${g.at_low ? ` <span class="tag auto">史低</span>` : ""}${g.below_target ? ` <span class="tag auto">到目标价</span>` : ""}${g.discount ? ` <span class="tag manual">-${g.discount}%</span>` : ""}</td>
+        <td class="r num">${g.price ? yuan(g.price) : "免费/未定价"}${g.discount ? `<small class="muted" style="display:block"><s>${yuan(g.initial)}</s></small>` : ""}</td>
+        ${key ? `<td class="r num">${g.low_price != null ? yuan(g.low_price) : "—"}${g.low_cut ? `<small class="muted" style="display:block">-${g.low_cut}%</small>` : ""}</td>
+          <td class="r num ${g.to_low === 0 ? "ratio-good" : ""}">${g.to_low != null ? (g.to_low > 0 ? "+" + yuan(g.to_low) : "已是史低") : "—"}</td>` : ""}
+        <td class="r num">${g.target_price ? yuan(g.target_price) : "—"}${g.alert_on_low ? `<small class="muted" style="display:block">史低提醒</small>` : ""}</td>
+        <td class="r num">${g.players != null ? g.players.toLocaleString() : "—"}</td>
+        <td><div class="row"><button class="btn sm" data-wish-detail="${g.appid}" data-wish-name="${esc(g.name)}">详情</button><button class="btn ghost sm" data-wish-remove="${g.appid}">移除</button></div></td></tr>`).join("")}
       </tbody></table></div>` : `<div class="card flat empty">愿望单是空的。搜索添加，或者从 Steam 愿望单导入（需要 Steam 隐私设置里“游戏详情”为公开）。</div>`}
+    ${w.purchased.length ? `<div class="card"><div class="row between"><h2>已购买</h2>
+        <span class="small muted">共 ${ps.count} 个，支付 ${yuan(ps.paid)}${ps.cash ? `，折算现金 ${yuan(ps.cash)}，挂刀省下 ${yuan(ps.saved)}` : ""}</span></div>
+      <div class="tablewrap"><table><thead><tr><th>游戏</th><th>购买时间</th><th class="r">支付</th><th class="r">挂刀比例</th><th class="r">折算现金</th><th class="r">省下</th><th></th></tr></thead><tbody>
+      ${w.purchased.map((b) => `<tr><td class="name">${esc(b.name)}</td><td class="num small">${esc((b.purchased_at || "").slice(0, 10))}</td><td class="r num">${yuan(b.purchase_price)}</td>
+        <td class="r num">${r3(b.purchase_ratio)}</td><td class="r num">${yuan(b.purchase_cash)}</td>
+        <td class="r num ratio-good">${b.purchase_cash != null ? yuan(b.purchase_price - b.purchase_cash) : "—"}</td>
+        <td><button class="btn ghost sm" data-wish-unbuy="${b.appid}">撤销</button></td></tr>`).join("")}</tbody></table></div></div>` : ""}
+    ${salesCard()}
   </div>`;
 }
 
@@ -641,6 +777,12 @@ function pSetup() {
         ${num("min_steam_volume_24h", "Steam 24h 成交至少", 1, 1, 10000)}${num("kinds_per_batch", "每批分散几种", 1, 1, 8)}
         ${num("pad_percent", "余量（%）", 1, 0, 30)}${num("protection_days", "交易保护期（天）", 1, 1, 15)}</div>
       <p class="small muted">最低比例用来排除“比例低得可疑”的饰品，通常是 Steam 挂单价卖不掉的冷门货。</p></div>
+    <div class="card"><div class="row between"><h2>IsThereAnyDeal API Key（可选）</h2>
+        <span class="tag ${c.itad_key_set ? "auto" : "grey"}">${c.itad_key_set ? `已设置 · …${esc(c.itad_key_hint)}` : "未设置"}</span></div>
+      <p class="small muted">用来查愿望单游戏的 Steam 国区史低和完整价格历史。免费注册：登录 isthereanydeal.com，在“My Apps”里新建应用，复制 API Key。Key 只保存在本机，只发给 api.isthereanydeal.com，页面上不会再显示完整的 Key。</p>
+      <div class="row"><input type="password" id="itadKey" placeholder="${c.itad_key_set ? "已设置；要更换就粘贴新的 Key" : "粘贴 API Key"}" style="flex:1;min-width:260px" autocomplete="off">
+        <button class="btn primary" data-act="itad-save">保存</button>${c.itad_key_set ? `<button class="btn ghost" data-act="itad-clear">清除</button>` : ""}
+        <button class="btn ghost" data-open="https://isthereanydeal.com/apps/my/">打开 My Apps</button></div></div>
     <div class="card"><h2>比例到价提醒</h2>
       <label class="chk"><input type="checkbox" data-cfg-bool="auto_scan" ${c.auto_scan ? "checked" : ""}><span>App 开着时自动扫描，最好的比例低于阈值就发系统通知</span></label>
       <div class="row">${num("auto_scan_hours", "每隔几小时", 0.5, 0.5, 48)}${num("alert_below", "比例阈值", 0.01, 0.5, 1)}</div></div>
@@ -661,13 +803,26 @@ function pSetup() {
 
 // ---------------- 事件 ----------------
 document.addEventListener("click", async (ev) => {
-  const t = ev.target.closest("[data-go],[data-open],[data-act],[data-plan-del],[data-ban],[data-unban],[data-wish-add],[data-wish-remove],[data-index-days]");
+  const t = ev.target.closest("[data-go],[data-open],[data-act],[data-plan-del],[data-ban],[data-unban],[data-wish-add],[data-wish-remove],[data-wish-detail],[data-wish-unbuy],[data-sale-edit],[data-sale-del],[data-index-days]");
   if (!t) return;
   try {
     if (t.dataset.ban) return await banItem(t);
     if (t.dataset.unban) { S.blacklist = await api("blacklist/remove", { name: t.dataset.unban }); toast("已从黑名单移除"); return render(); }
     if (t.dataset.wishAdd) { S.wish = await api("wishlist/add", JSON.parse(t.dataset.wishAdd)); S.wishResults = (S.wishResults || []).map((g) => g.appid === JSON.parse(t.dataset.wishAdd).appid ? { ...g, added: true } : g); return render(); }
-    if (t.dataset.wishRemove) { S.wish = await api("wishlist/remove", { appid: Number(t.dataset.wishRemove) }); return render(); }
+    if (t.dataset.wishRemove) {
+      const id = Number(t.dataset.wishRemove);
+      S.wish = await api("wishlist/remove", { appid: id });
+      if (S.wishDetail && S.wishDetail.appid === id) S.wishDetail = null;
+      return render();
+    }
+    if (t.dataset.wishDetail) return await openWishDetail(Number(t.dataset.wishDetail), t.dataset.wishName);
+    if (t.dataset.wishUnbuy) { S.wish = await api("wishlist/unpurchase", { appid: Number(t.dataset.wishUnbuy) }); toast("已撤销，游戏回到愿望单"); return render(); }
+    if (t.dataset.saleEdit) { S.saleEdit = (S.sales || []).find((r) => r.id === Number(t.dataset.saleEdit)) || null; return render(); }
+    if (t.dataset.saleDel) {
+      const r = (S.sales || []).find((x) => x.id === Number(t.dataset.saleDel));
+      if (!(await ask(`删除“${r ? r.name : ""}”？`, "删除后，倒余额建议不再参考这个活动。", "删除"))) return;
+      S.sales = await api("sales/delete", { id: Number(t.dataset.saleDel) }); S.wish = await api("wishlist"); return render();
+    }
     if (t.dataset.indexDays !== undefined) { S.indexDays = Number(t.dataset.indexDays); S.index = await api("index", { days: S.indexDays }); return render(); }
   } catch (e) { return fail(e); }
   if (t.dataset.go) return go(t.dataset.go);
@@ -725,10 +880,21 @@ document.addEventListener("change", async (ev) => {
     const b = $('[data-act="plan-from-scan"]');
     if (b) b.textContent = (S.scan.selected.size ? `用选中的 ${S.scan.selected.size} 种开新批次` : "用这些结果开新批次") + " →";
   }
+  if (el.id === "wishSort") { S.wishSort = el.value; return render(); }
   if (el.matches("[data-setup]")) {
     try { S.cfg = await api("config", { setup: { [el.dataset.setup]: el.checked } }); render(); } catch (e) { fail(e); }
   }
 });
+
+async function openWishDetail(appid, name) {
+  S.wishDetail = { appid, name, data: null }; render();
+  const el = $("#wishDetail") || $(".card:has(> p.muted)");
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const data = await runJob(api("wishlist/detail", { appid }));
+    if (S.wishDetail && S.wishDetail.appid === appid) { S.wishDetail.data = data; render(); const d = $("#wishDetail"); if (d) d.scrollIntoView({ block: "start" }); }
+  } catch (e) { S.wishDetail = null; render(); throw e; }
+}
 
 async function banItem(t) {
   const name = t.dataset.ban, zh = t.dataset.banZh || name;
@@ -829,17 +995,18 @@ const ACTIONS = {
     const i = $("#wishTerm"); if (i) { i.value = term; }
   },
   async "wish-refresh"() {
-    S.busy = { label: "查询 Steam 商店价格" }; render();
-    try { S.wish = await runJob(api("wishlist/refresh", {})); toast("价格已更新"); }
-    finally { S.busy = false; render(); }
+    S.busy = { label: "查询 Steam 商店价格", progress: 0, total: 0 }; render();
+    try {
+      S.wish = await runJob(api("wishlist/refresh", {}), (j) => { S.busy = { ...jobPhase(j, "查询 Steam 商店价格"), progress: j.progress, total: j.total }; paintProgress(S.busy); });
+      const n = (S.wish.alerts || []).length;
+      toast(S.wish.has_key ? `价格和史低已更新${n ? `，有 ${n} 条新提醒` : ""}` : "价格已更新");
+      if (S.wishDetail) openWishDetail(S.wishDetail.appid, S.wishDetail.name).catch(fail);
+    } finally { S.busy = false; render(); }
   },
   async "wish-import"() {
     S.busy = { label: "读取 Steam 愿望单", progress: 0, total: 0 }; render();
     try {
-      S.wish = await runJob(api("wishlist/import", {}), (j) => {
-        const bar = $(".progress i"); if (bar && j.total) bar.style.width = Math.round(j.progress / j.total * 100) + "%";
-        const lab = bar && bar.closest("div").nextElementSibling; if (lab && j.total) lab.textContent = `导入中　${j.progress}/${j.total}　${j.current || ""}`;
-      });
+      S.wish = await runJob(api("wishlist/import", {}), (j) => { S.busy = { ...jobPhase(j, "导入中"), progress: j.progress, total: j.total }; paintProgress(S.busy); });
       toast(`导入了 ${S.wish.imported} 个游戏` + (S.wish.skipped ? `，还有 ${S.wish.skipped} 个超出单次上限，可以再点一次` : ""));
     } finally { S.busy = false; render(); }
   },
@@ -847,11 +1014,41 @@ const ACTIONS = {
     S.cfg = await api("config", { wallet_cny: $("#wallet").value });
     S.wish = await api("wishlist"); render(); toast("已保存钱包余额");
   },
-  async "wish-plan"() {
+  async "wish-plan"(btn) {
     if (S.batch) throw new Error(`第 ${S.batch.id} 批还没完成，先完成或取消它再开新批次`);
-    S.planTarget = Math.ceil(S.wish.need);
+    S.planTarget = Math.ceil(Number(btn.dataset.amount) || S.wish.need);
     S.plan = null; go("batch");
     setTimeout(() => toast(`目标余额已填为 ¥${S.planTarget}，点“生成购物清单”`), 300);
+  },
+  "wish-detail-close"() { S.wishDetail = null; render(); },
+  async "wish-alerts"(btn) {
+    const v = $("#wishTarget").value;
+    S.wish = await api("wishlist/alerts", { appid: Number(btn.dataset.appid), target_price: v === "" ? null : Number(v), alert_on_low: $("#wishAlertLow").checked });
+    toast("提醒已保存，App 开着时每天检查一次价格");
+    if (S.wishDetail) openWishDetail(S.wishDetail.appid, S.wishDetail.name).catch(fail);
+  },
+  async "wish-purchase"(btn) {
+    const price = Number($("#buyPrice").value), rv = $("#buyRatio").value;
+    if (!(price >= 0)) throw new Error("请填写实际支付的价格");
+    const name = S.wishDetail && S.wishDetail.data ? S.wishDetail.data.game.name : "这个游戏";
+    if (!(await ask(`把“${name}”记为已购买？`, `支付 ¥${price.toFixed(2)}${rv ? `，按挂刀比例 ${rv} 折算现金 ¥${(price * Number(rv)).toFixed(2)}` : ""}。之后它会移到“已购买”，不再计入愿望单合计。可以撤销。`, "记为已购买", false))) return;
+    S.wish = await api("wishlist/purchase", { appid: Number(btn.dataset.appid), price, ratio: rv === "" ? null : Number(rv) });
+    S.wishDetail = null; toast("已记为已购买"); render();
+  },
+  async "sale-save"() {
+    const e = S.saleEdit || {};
+    S.sales = await api("sales/save", { id: e.id || null, name: $("#saleName").value, start: $("#saleStart").value, end: $("#saleEnd").value, note: e.note || "" });
+    S.saleEdit = null; S.wish = await api("wishlist"); toast("大促日历已更新"); render();
+  },
+  "sale-cancel"() { S.saleEdit = null; render(); },
+  async "itad-save"() {
+    const v = $("#itadKey").value.trim();
+    if (!v) throw new Error("请先粘贴 API Key");
+    S.cfg = await api("config", { itad_key: v }); render(); toast("ITAD Key 已保存。到愿望单点“刷新价格和史低”试试");
+  },
+  async "itad-clear"() {
+    if (!(await ask("清除 ITAD Key？", "清除后，愿望单不再显示史低和完整价格曲线；程序自己记录的价格不受影响。", "清除"))) return;
+    S.cfg = await api("config", { itad_key: "" }); render(); toast("已清除");
   },
   async "snapshot-retry"() {
     S.busy = { label: "读取库存" }; render();
@@ -983,6 +1180,7 @@ async function ping() {
     const r = await api("ping");
     for (const n of r.notices || []) {
       toast(n.message);
+      if (n.kind === "wish" && S.page === "wishlist") api("wishlist").then((w) => { S.wish = w; render(); }).catch(() => {});
       if (n.kind === "unlock") { if (S.page === "batch") loadBatch().then(() => refreshBatch(S.batch)); else loadDash().then(render); }
     }
   } catch (e) { /* setConn 已标记 */ }

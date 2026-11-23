@@ -85,6 +85,28 @@ CREATE TABLE IF NOT EXISTS watch_state (
   in_inventory INTEGER DEFAULT 0,
   checked_at TEXT
 );
+CREATE TABLE IF NOT EXISTS price_history (
+  appid INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  price REAL,
+  initial REAL,
+  discount INTEGER,
+  source TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_price_history ON price_history(appid, ts);
+CREATE TABLE IF NOT EXISTS player_history (
+  appid INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  players INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_player_history ON player_history(appid, ts);
+CREATE TABLE IF NOT EXISTS sale_calendar (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  start TEXT NOT NULL,
+  end TEXT NOT NULL,
+  note TEXT DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS wishlist (
   appid INTEGER PRIMARY KEY,
   name TEXT NOT NULL,
@@ -110,7 +132,18 @@ def connect() -> sqlite3.Connection:
     return con
 
 
-MIGRATIONS = {"lines": {"sold_price_each": "REAL"}}
+MIGRATIONS = {
+    "lines": {"sold_price_each": "REAL"},
+    # 愿望单 v0.4：史低（ITAD）、提醒、评测、在线人数、已购买
+    "wishlist": {
+        "itad_id": "TEXT", "low_price": "REAL", "low_regular": "REAL", "low_cut": "INTEGER", "low_ts": "TEXT",
+        "low_updated": "TEXT", "target_price": "REAL", "alert_on_low": "INTEGER DEFAULT 0",
+        "notified_discount": "INTEGER DEFAULT 0", "notified_target": "INTEGER DEFAULT 0", "notified_low": "INTEGER DEFAULT 0",
+        "reviews_desc": "TEXT", "reviews_pct": "INTEGER", "reviews_total": "INTEGER", "reviews_updated": "TEXT",
+        "players": "INTEGER", "players_ts": "TEXT",
+        "purchased_at": "TEXT", "purchase_price": "REAL", "purchase_ratio": "REAL", "purchase_cash": "REAL",
+    },
+}
 
 
 def _migrate(con: sqlite3.Connection) -> None:

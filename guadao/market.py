@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import fees
-from .net import FetchError, get_json, get_text
+from .net import FetchError, get_json, get_text, post_json
 
 SKINPAN_API = "https://skinpan.com/api/steam-balance"
 STEAM_OVERVIEW = "https://steamcommunity.com/market/priceoverview/"
@@ -370,6 +370,108 @@ def steam_wishlist(steamid: str) -> list[int]:
         raise FetchError("读取不到愿望单。请确认 Steam 隐私设置里“游戏详情”为公开，或者愿望单不是空的。")
     items = sorted(items, key=lambda x: x.get("priority", 0))
     return [int(x["appid"]) for x in items if x.get("appid")]
+
+
+# ---------- IsThereAnyDeal（史低、价格历史） ----------
+#
+# Key 放在请求头 ITAD-API-Key 里，不放进网址：网址会出现在报错信息和缓存文件名里。
+# 2026-11-23 实测：country=CN + shops=61（Steam）返回人民币国区价格。
+
+ITAD_BASE = "https://api.isthereanydeal.com"
+ITAD_STEAM_SHOP = 61
+ITAD_INTERVAL = 0.4  # 官方限额 1000 次 / 5 分钟，这里远低于上限
+
+
+def _itad_headers(key: str) -> dict[str, str]:
+    if not key:
+        raise FetchError("没有设置 IsThereAnyDeal API Key")
+    return {"ITAD-API-Key": key}
+
+
+def itad_lookup(appid: int, key: str) -> str | None:
+    """Steam appid → ITAD 游戏 ID。游戏 ID 不会变，缓存 30 天。"""
+    url = f"{ITAD_BASE}/games/lookup/v1?" + urllib.parse.urlencode({"appid": appid})
+    data = get_json(url, cache_seconds=30 * 86400, min_interval=ITAD_INTERVAL, retries=1, headers=_itad_headers(key))
+    if isinstance(data, dict) and data.get("found"):
+        return (data.get("game") or {}).get("id")
+    return None
+
+
+def _itad_ts(ts: str) -> str:
+    """ITAD 的时间带时区（如 +02:00），转成本机时间、去掉时区，和账本里其他时间格式一致。"""
+    from datetime import datetime
+    return datetime.fromisoformat(ts).astimezone().replace(tzinfo=None, microsecond=0).isoformat(sep=" ")
+
+
+def itad_store_lows(ids: list[str], key: str, refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """批量查 Steam 国区史低。返回 {ITAD 游戏 ID: {price, regular, cut, ts}}，没有记录的游戏不在结果里。"""
+    out: dict[str, dict[str, Any]] = {}
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        url = f"{ITAD_BASE}/games/storelow/v2?" + urllib.parse.urlencode({"country": "CN", "shops": ITAD_STEAM_SHOP})
+        data = post_json(url, chunk, cache_seconds=86400, refresh=refresh, min_interval=ITAD_INTERVAL,
+                         retries=1, headers=_itad_headers(key))
+        for g in data or []:
+            for low in g.get("lows") or []:
+                if (low.get("shop") or {}).get("id") == ITAD_STEAM_SHOP and (low.get("price") or {}).get("currency") == "CNY":
+                    out[g["id"]] = {"price": low["price"]["amount"], "regular": (low.get("regular") or {}).get("amount"),
+                                    "cut": low.get("cut") or 0, "ts": _itad_ts(low["timestamp"]) if low.get("timestamp") else None}
+    return out
+
+
+def itad_history(itad_id: str, key: str, since: str = "2014-01-01T00:00:00Z") -> list[dict[str, Any]]:
+    """Steam 国区的价格变动记录，按时间从早到晚。每条是一次价格变化（适合画阶梯图）。缓存 1 天。"""
+    url = f"{ITAD_BASE}/games/history/v2?" + urllib.parse.urlencode(
+        {"id": itad_id, "country": "CN", "shops": ITAD_STEAM_SHOP, "since": since})
+    data = get_json(url, cache_seconds=86400, min_interval=ITAD_INTERVAL, retries=1, headers=_itad_headers(key))
+    pts = []
+    for e in data or []:
+        d = e.get("deal") or {}
+        if (d.get("price") or {}).get("currency") != "CNY":
+            continue
+        pts.append({"ts": _itad_ts(e["timestamp"]), "price": d["price"]["amount"],
+                    "regular": (d.get("regular") or {}).get("amount"), "cut": d.get("cut") or 0})
+    pts.sort(key=lambda p: p["ts"])
+    return pts
+
+
+# ---------- Steam 在线人数、评测 ----------
+
+def steam_players(appid: int) -> int | None:
+    """当前在线人数（公开接口，不需要 Key）。"""
+    url = "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?" + urllib.parse.urlencode({"appid": appid})
+    try:
+        data = get_json(url, min_interval=1.0, retries=1)
+    except FetchError:
+        return None
+    r = (data or {}).get("response") or {}
+    return int(r["player_count"]) if r.get("result") == 1 and "player_count" in r else None
+
+
+def steam_reviews(appid: int) -> dict[str, Any] | None:
+    """评测摘要。优先用 appreviews 拿好评率；那个接口在部分网络下会跳回商店首页，
+    这时退回商店 appdetails 里的评测总数（没有好评率）。"""
+    url = f"https://store.steampowered.com/appreviews/{appid}?" + urllib.parse.urlencode(
+        {"json": 1, "language": "all", "purchase_type": "all", "num_per_page": 0})
+    try:
+        data = get_json(url, cache_seconds=86400, min_interval=1.0, retries=0)
+        s = (data or {}).get("query_summary") if isinstance(data, dict) and data.get("success") == 1 else None
+        if s and s.get("total_reviews"):
+            total = int(s["total_reviews"])
+            pct = round(int(s.get("total_positive") or 0) * 100 / total) if total else None
+            return {"desc": s.get("review_score_desc") or "", "pct": pct, "total": total}
+    except (FetchError, ValueError):
+        pass  # 返回的是网页（被跳转）或请求失败
+    url = APP_DETAILS + "?" + urllib.parse.urlencode({"appids": appid, "filters": "recommendations"})
+    try:
+        data = get_json(url, cache_seconds=86400, min_interval=1.5) or {}
+    except (FetchError, ValueError):
+        return None
+    entry = data.get(str(appid)) or {}
+    rec = (entry.get("data") or {}).get("recommendations") if entry.get("success") else None
+    if isinstance(rec, dict) and rec.get("total"):
+        return {"desc": "", "pct": None, "total": int(rec["total"])}
+    return None
 
 
 # ---------- 公开库存 ----------

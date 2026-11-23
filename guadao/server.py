@@ -14,14 +14,14 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, flow, ui
+from . import __version__, flow, ui, wish
 from .net import FetchError
 from .paths import WEB, load_config
 
 ALLOWED_OPEN_HOSTS = (
     "steamcommunity.com", "store.steampowered.com", "help.steampowered.com",
     "buff.163.com", "www.youpin898.com", "youpin898.com", "skinpan.com",
-    "github.com", "raw.githubusercontent.com", "claude.ai",
+    "github.com", "raw.githubusercontent.com", "claude.ai", "isthereanydeal.com",
 )
 
 
@@ -75,6 +75,7 @@ class App:
         self.notices: list[dict[str, Any]] = []
         self._last_auto_scan = 0.0
         self._last_watch = 0.0
+        self._last_wish = 0.0
 
     # ---------- 路由 ----------
 
@@ -133,14 +134,44 @@ class App:
             if sub == "search":
                 return flow.wishlist_search(body.get("term", ""))
             if sub == "add":
-                return flow.wishlist_add(int(body["appid"]), body.get("name", ""), body.get("price"), body.get("initial"))
+                flow.wishlist_add(int(body["appid"]), body.get("name", ""), body.get("price"), body.get("initial"))
+                return wish.wishlist_view()
             if sub == "remove":
-                return flow.wishlist_remove(int(body["appid"]))
+                flow.wishlist_remove(int(body["appid"]))
+                return wish.wishlist_view()
             if sub == "refresh":
-                return {"job": self.jobs.start("wishlist", lambda p: flow.wishlist_refresh(p))}
+                return {"job": self.jobs.start("wishlist", lambda p: self._notify_all(wish.refresh_all(True, p)))}
             if sub == "import":
-                return {"job": self.jobs.start("wishimport", lambda p: flow.wishlist_import(p))}
-            return flow.wishlist_data()
+                def run_import(p):
+                    r = flow.wishlist_import(p)
+                    v = wish.refresh_all(True, p)
+                    v["imported"], v["skipped"] = r["imported"], r["skipped"]
+                    return self._notify_all(v)
+                return {"job": self.jobs.start("wishimport", run_import)}
+            if sub == "detail":
+                appid = int(body.get("appid") or query.get("appid") or 0)
+                return {"job": self.jobs.start("wishdetail", lambda p: wish.game_detail(appid))}
+            if sub == "alerts":
+                tp = body.get("target_price")
+                return wish.set_alerts(int(body["appid"]), float(tp) if tp not in (None, "") else None,
+                                       bool(body.get("alert_on_low")))
+            if sub == "purchase":
+                r = body.get("ratio")
+                return wish.mark_purchased(int(body["appid"]), float(body.get("price") or 0),
+                                           float(r) if r not in (None, "") else None)
+            if sub == "unpurchase":
+                return wish.unmark_purchased(int(body["appid"]))
+            return wish.wishlist_view()
+        if head == "sales":
+            sub = parts[1] if len(parts) > 1 else ""
+            if sub == "save":
+                return wish.save_sale(body.get("name", ""), body.get("start", ""), body.get("end", ""),
+                                      body.get("id"), body.get("note", ""))
+            if sub == "delete":
+                return wish.delete_sale(int(body["id"]))
+            return wish.list_sales(include_past=True)
+        if head == "advice":
+            return wish.advice()
         if head == "batch":
             return self.route_batch(method, parts[1:], body, query)
         raise flow.FlowError(f"未知接口：{path}")
@@ -219,6 +250,7 @@ class App:
                     ui.notify("挂刀助手", msg)
                     self.notices.append({"kind": "unlock", "batch": bid, "message": msg})
                 self.watch_tick()
+                self.wish_tick()
                 cfg = load_config()
                 hours = float(cfg.get("auto_scan_hours") or 2)
                 if cfg.get("auto_scan") and time.time() - self._last_auto_scan > hours * 3600:
@@ -237,6 +269,26 @@ class App:
                 return
 
     WATCH_INTERVAL = 30 * 60
+    WISH_INTERVAL = 30 * 60  # 每 30 分钟看一眼；价格快照和史低内部按“每天一次”节流，在线人数按“每小时一次”
+
+    def _notify_all(self, view: dict[str, Any]) -> dict[str, Any]:
+        for m in view.get("alerts") or []:
+            ui.notify("挂刀助手：愿望单", m)
+            self.notices.append({"kind": "wish", "message": m})
+        return view
+
+    def wish_tick(self, force: bool = False) -> list[str]:
+        """愿望单后台任务：每天记一次价格、更新一次史低，每小时记一次在线人数；新出现的提醒发通知。"""
+        if not force and time.time() - self._last_wish < self.WISH_INTERVAL:
+            return []
+        self._last_wish = time.time()
+        msgs: list[str] = []
+        msgs += wish.snapshot_prices(force=False).get("alerts") or []
+        msgs += wish.sync_itad(force=False).get("alerts") or []
+        wish.record_players(force=False)
+        msgs = list(dict.fromkeys(msgs))
+        self._notify_all({"alerts": msgs})
+        return msgs
 
     def watch_tick(self, force: bool = False) -> list[str]:
         """挂单监控：等待成交的批次每 30 分钟检查一次，新出现被压价或回到库存时发通知。"""

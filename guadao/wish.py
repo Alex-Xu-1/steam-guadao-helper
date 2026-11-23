@@ -1,0 +1,391 @@
+"""愿望单进阶功能（v0.4）：价格快照、史低（ITAD）、价格曲线、提醒、大促日历、倒余额时机、在线人数、评测、已购买。
+
+和 flow.py 一样只返回可以转成 JSON 的数据，不做界面交互。所有外部数据都是公开接口；
+ITAD Key 由用户在设置页填写，只保存在本机 data/config.json，只发给 api.isthereanydeal.com。
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any, Callable
+
+from . import flow, ledger, market
+from .net import FetchError
+from .paths import load_config, save_config
+
+Progress = Callable[[int, int, str], None] | None
+
+
+def _con():
+    return ledger.connect()
+
+
+def _items(include_purchased: bool = False) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM wishlist" + ("" if include_purchased else " WHERE purchased_at IS NULL") + " ORDER BY added_at"
+    return [dict(r) for r in _con().execute(sql)]
+
+
+def _today() -> str:
+    return date.today().isoformat()
+
+
+def itad_key() -> str:
+    return (load_config().get("itad_key") or "").strip()
+
+
+# ======================= A1 价格快照 + A6/A5 提醒 =======================
+
+def snapshot_prices(force: bool = False, progress: Progress = None) -> dict[str, Any]:
+    """给愿望单里没买的游戏记一次国区价格。每天自动一次；force=True（手动刷新）时总会记。返回新出现的提醒。"""
+    items = _items()
+    if not items:
+        return {"snapshotted": 0, "alerts": []}
+    con = _con()
+    if not force:
+        done = con.execute("SELECT COUNT(*) FROM price_history WHERE source='steam' AND substr(ts,1,10)=?",
+                           (_today(),)).fetchone()[0]
+        if done:
+            return {"snapshotted": 0, "alerts": [], "skipped": "今天已经记过"}
+    if progress:
+        progress(0, 1, "查询 Steam 商店价格")
+    prices = market.store_prices([i["appid"] for i in items])
+    now = ledger.now()
+    with flow._db_lock:
+        con = _con()
+        for a, p in prices.items():
+            con.execute("UPDATE wishlist SET price=?, initial=?, discount=?, updated_at=? WHERE appid=?",
+                        (p["price"], p["initial"], p["discount"], now, a))
+            con.execute("INSERT INTO price_history(appid,ts,price,initial,discount,source) VALUES (?,?,?,?,?,'steam')",
+                        (a, now, p["price"], p["initial"], p["discount"]))
+        con.commit()
+    return {"snapshotted": len(prices), "alerts": check_alerts()}
+
+
+def check_alerts() -> list[str]:
+    """打折、到目标价、到史低三类提醒。状态存在 wishlist 表里，同一次折扣只提醒一次，价格回升后重置。"""
+    msgs: list[str] = []
+    with flow._db_lock:
+        con = _con()
+        for g in _items():
+            price, upd = g["price"] or 0, {}
+            if not price:  # 免费或未上架
+                continue
+            disc = g["discount"] or 0
+            if disc > 0 and disc != (g["notified_discount"] or 0):
+                msgs.append(f"{g['name']} 正在打折：-{disc}%，现价 ¥{price:.2f}")
+                upd["notified_discount"] = disc
+            elif disc == 0 and g["notified_discount"]:
+                upd["notified_discount"] = 0
+            tp = g["target_price"]
+            if tp and price <= tp + 0.001:
+                if not g["notified_target"]:
+                    msgs.append(f"{g['name']} 降到了你的目标价：现价 ¥{price:.2f}（目标 ¥{tp:.2f}）")
+                    upd["notified_target"] = 1
+            elif g["notified_target"]:
+                upd["notified_target"] = 0
+            low = g["low_price"]
+            if g["alert_on_low"] and low and price <= low + 0.001:
+                if not g["notified_low"]:
+                    msgs.append(f"{g['name']} 回到了史低：¥{price:.2f}")
+                    upd["notified_low"] = 1
+            elif g["notified_low"] and (not low or price > low + 0.001):
+                upd["notified_low"] = 0
+            if upd:
+                sets = ", ".join(f"{k}=?" for k in upd)
+                con.execute(f"UPDATE wishlist SET {sets} WHERE appid=?", (*upd.values(), g["appid"]))
+        con.commit()
+    return msgs
+
+
+def set_alerts(appid: int, target_price: float | None, alert_on_low: bool) -> dict[str, Any]:
+    if target_price is not None and target_price < 0:
+        raise flow.FlowError("目标价不能是负数")
+    with flow._db_lock:
+        con = _con()
+        con.execute("UPDATE wishlist SET target_price=?, alert_on_low=?, notified_target=0, notified_low=0 WHERE appid=?",
+                    (target_price or None, int(bool(alert_on_low)), int(appid)))
+        con.commit()
+    return wishlist_view()
+
+
+# ======================= A2 史低（ITAD） =======================
+
+def sync_itad(force: bool = False, progress: Progress = None) -> dict[str, Any]:
+    """查 ITAD 游戏 ID 和 Steam 国区史低。每天一次；force=True 时绕过缓存。没有 Key 时什么都不做。"""
+    key = itad_key()
+    if not key:
+        return {"skipped": "没有设置 ITAD Key", "updated": 0}
+    items = [g for g in _items(include_purchased=True) if force or g["low_updated"] is None or g["low_updated"][:10] != _today()]
+    if not items:
+        return {"updated": 0, "skipped": "今天已经更新过"}
+    ids: dict[int, str] = {}
+    for n, g in enumerate(items, 1):
+        if progress:
+            progress(n, len(items), f"查询史低{flow.PHASE_SEP}{g['name']}")
+        gid = g["itad_id"] or market.itad_lookup(g["appid"], key)
+        if gid:
+            ids[g["appid"]] = gid
+    lows = market.itad_store_lows(sorted(set(ids.values())), key, refresh=force) if ids else {}
+    now = ledger.now()
+    with flow._db_lock:
+        con = _con()
+        for g in items:
+            gid = ids.get(g["appid"])
+            low = lows.get(gid) if gid else None
+            con.execute("UPDATE wishlist SET itad_id=?, low_price=?, low_regular=?, low_cut=?, low_ts=?, low_updated=? WHERE appid=?",
+                        (gid, low and low["price"], low and low["regular"], low and low["cut"], low and low["ts"], now, g["appid"]))
+        con.commit()
+    return {"updated": len(items), "found": len(lows), "alerts": check_alerts()}
+
+
+# ======================= A4 / B2 / B3 单个游戏详情 =======================
+
+def game_detail(appid: int) -> dict[str, Any]:
+    row = _con().execute("SELECT * FROM wishlist WHERE appid=?", (int(appid),)).fetchone()
+    if row is None:
+        raise flow.FlowError("愿望单里没有这个游戏")
+    g = dict(row)
+    out: dict[str, Any] = {"game": g, "itad": [], "itad_error": "", "has_key": bool(itad_key())}
+    out["snapshots"] = [dict(r) for r in _con().execute(
+        "SELECT ts, price, initial, discount FROM price_history WHERE appid=? ORDER BY ts", (g["appid"],))]
+    if out["has_key"] and g["itad_id"]:
+        try:
+            out["itad"] = market.itad_history(g["itad_id"], itad_key())
+        except FetchError as exc:
+            out["itad_error"] = str(exc)
+    since = (datetime.now() - timedelta(days=30)).replace(microsecond=0).isoformat(sep=" ")
+    out["players_history"] = [dict(r) for r in _con().execute(
+        "SELECT ts, players FROM player_history WHERE appid=? AND ts>=? ORDER BY ts", (g["appid"], since))]
+    # 评测每天最多查一次，结果存在 wishlist 表里
+    if not g["reviews_updated"] or g["reviews_updated"][:10] != _today():
+        rv = market.steam_reviews(g["appid"])
+        if rv:
+            with flow._db_lock:
+                con = _con()
+                con.execute("UPDATE wishlist SET reviews_desc=?, reviews_pct=?, reviews_total=?, reviews_updated=? WHERE appid=?",
+                            (rv["desc"], rv["pct"], rv["total"], ledger.now(), g["appid"]))
+                con.commit()
+            g.update(reviews_desc=rv["desc"], reviews_pct=rv["pct"], reviews_total=rv["total"])
+    # 当前在线人数：实时查一次
+    players = market.steam_players(g["appid"])
+    if players is not None:
+        g["players"], g["players_ts"] = players, ledger.now()
+    out["itad_url"] = f"https://isthereanydeal.com/game/id:{g['itad_id']}/" if g["itad_id"] else None
+    return out
+
+
+def record_players(force: bool = False, progress: Progress = None) -> int:
+    """给愿望单里没买的游戏记一次在线人数。App 开着时每小时一次。"""
+    con = _con()
+    if not force:
+        last = con.execute("SELECT MAX(ts) FROM player_history").fetchone()[0]
+        if last and datetime.now() - datetime.fromisoformat(last) < timedelta(minutes=55):
+            return 0
+    items = _items()
+    now, n = ledger.now(), 0
+    for i, g in enumerate(items, 1):
+        if progress:
+            progress(i, len(items), g["name"])
+        p = market.steam_players(g["appid"])
+        if p is None:
+            continue
+        with flow._db_lock:
+            c = _con()
+            c.execute("INSERT INTO player_history(appid,ts,players) VALUES (?,?,?)", (g["appid"], now, p))
+            c.execute("UPDATE wishlist SET players=?, players_ts=? WHERE appid=?", (p, now, g["appid"]))
+            c.commit()
+        n += 1
+    return n
+
+
+# ======================= B1 大促日历 =======================
+
+# Valve 已公布的日期（太平洋时间上午 10 点开始 = 北京时间次日凌晨 2 点；这里存本机日期，按开始当天算）。
+# 来源：gamerant.com/steam-sale-events-2026、pcgamer.com/steam-sale-dates（2026-11-23 查询）。秋促 2027 还没公布。
+DEFAULT_SALES = [
+    ("冬季特卖", "2026-12-17", "2027-01-04", "Valve 已公布"),
+    ("春季特卖", "2027-03-18", "2027-03-25", "Valve 已公布"),
+    ("夏季特卖", "2027-06-24", "2027-07-08", "Valve 已公布"),
+]
+
+
+def ensure_sales_seeded() -> None:
+    cfg = load_config()
+    if cfg.get("sales_seeded"):
+        return
+    with flow._db_lock:
+        con = _con()
+        if not con.execute("SELECT COUNT(*) FROM sale_calendar").fetchone()[0]:
+            con.executemany("INSERT INTO sale_calendar(name,start,end,note) VALUES (?,?,?,?)", DEFAULT_SALES)
+            con.commit()
+    cfg["sales_seeded"] = True
+    save_config(cfg)
+
+
+def list_sales(include_past: bool = False) -> list[dict[str, Any]]:
+    ensure_sales_seeded()
+    rows = [dict(r) for r in _con().execute("SELECT * FROM sale_calendar ORDER BY start")]
+    today = _today()
+    for r in rows:
+        r["status"] = "past" if r["end"] < today else ("ongoing" if r["start"] <= today else "upcoming")
+        r["days_to_start"] = (date.fromisoformat(r["start"]) - date.today()).days
+    return rows if include_past else [r for r in rows if r["status"] != "past"]
+
+
+def _valid_date(s: str, label: str) -> str:
+    try:
+        return date.fromisoformat((s or "").strip()).isoformat()
+    except ValueError:
+        raise flow.FlowError(f"{label}要写成 2026-12-17 这样的日期")
+
+
+def save_sale(name: str, start: str, end: str, sale_id: int | None = None, note: str = "") -> list[dict[str, Any]]:
+    name = (name or "").strip()
+    if not name:
+        raise flow.FlowError("请填写活动名称")
+    start, end = _valid_date(start, "开始日期"), _valid_date(end, "结束日期")
+    if end < start:
+        raise flow.FlowError("结束日期不能早于开始日期")
+    ensure_sales_seeded()
+    with flow._db_lock:
+        con = _con()
+        if sale_id:
+            con.execute("UPDATE sale_calendar SET name=?, start=?, end=?, note=? WHERE id=?", (name, start, end, note, int(sale_id)))
+        else:
+            con.execute("INSERT INTO sale_calendar(name,start,end,note) VALUES (?,?,?,?)", (name, start, end, note or "手动添加"))
+        con.commit()
+    return list_sales(include_past=True)
+
+
+def delete_sale(sale_id: int) -> list[dict[str, Any]]:
+    with flow._db_lock:
+        con = _con()
+        con.execute("DELETE FROM sale_calendar WHERE id=?", (int(sale_id),))
+        con.commit()
+    return list_sales(include_past=True)
+
+
+# ======================= C1 什么时候开始倒余额 =======================
+
+BUFFER_DAYS = 2  # 下单、收货、上架、等成交大约要 1–2 天，加在保护期之外
+
+
+def advice() -> dict[str, Any]:
+    """结合下一个大促、交易保护期、挂刀指数、当前批次和愿望单缺口，给出倒余额的建议。"""
+    cfg = load_config()
+    prot = int(cfg.get("protection_days") or 7)
+    lead = prot + BUFFER_DAYS
+    sales = [s for s in list_sales() if s["status"] in ("upcoming", "ongoing")]
+    sale = sales[0] if sales else None
+    idx = flow.index_data(30)["stats"]
+    view = wishlist_view(with_advice=False)
+    active = flow.active_batch_id()
+    out: dict[str, Any] = {"sale": sale, "lead_days": lead, "index": idx, "need_now": view["need"],
+                           "need_sale": view["need_sale"], "active_batch": active, "level": "info", "lines": []}
+    L = out["lines"]
+    if sale:
+        start = date.fromisoformat(sale["start"])
+        deadline = start - timedelta(days=lead)
+        out["deadline"] = deadline.isoformat()
+        days_left = (deadline - date.today()).days
+        out["days_to_deadline"] = days_left
+        if sale["status"] == "ongoing":
+            L.append(f"{sale['name']}正在进行（到 {sale['end']}）。现在开始倒余额要 {lead} 天左右才到账，赶不上这次了，适合为下一次准备。")
+        elif days_left > 14:
+            L.append(f"离{sale['name']}（{sale['start']} 开始）还有 {sale['days_to_start']} 天。最晚 {deadline:%m-%d} 前开始倒余额就来得及，现在不急。")
+        elif days_left >= 0:
+            out["level"] = "warn"
+            L.append(f"离{sale['name']}还有 {sale['days_to_start']} 天，最晚 {deadline:%m-%d} 前要开始倒余额（保护期 {prot} 天 + 准备 {BUFFER_DAYS} 天）。")
+        else:
+            out["level"] = "bad"
+            L.append(f"离{sale['name']}只剩 {sale['days_to_start']} 天，现在开始倒余额很可能赶不上。要么直接充值，要么等下一次活动。")
+    else:
+        L.append("大促日历里没有即将到来的活动。可以在下方手动添加。")
+    if idx.get("count", 0) >= 3 and idx.get("vs_avg") is not None:
+        if idx["vs_avg"] < -0.005:
+            L.append(f"挂刀比例现在比 30 天平均低 {abs(idx['vs_avg']):.3f}，是倒余额的好时机。")
+        elif idx["vs_avg"] > 0.005:
+            L.append(f"挂刀比例现在比 30 天平均高 {idx['vs_avg']:.3f}；时间宽裕的话可以再等等。")
+    if view["need_sale"] > 0:
+        L.append(f"按史低估算，大促前还需要倒约 ¥{view['need_sale']:.0f}（按现价算是 ¥{view['need']:.0f}）。")
+    if active:
+        L.append(f"第 {active} 批正在进行中，到账后再看是否需要再开一批。")
+    return out
+
+
+# ======================= C2/C3 愿望单视图、已购买 =======================
+
+def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
+    cfg = load_config()
+    wallet = float(cfg.get("wallet_cny") or 0)
+    items = _items()
+    for g in items:
+        p, low = g["price"] or 0, g["low_price"]
+        g["to_low"] = round(p - low, 2) if (low is not None and p) else None
+        g["at_low"] = bool(low is not None and p and p <= low + 0.001)
+        g["below_target"] = bool(g["target_price"] and p and p <= g["target_price"] + 0.001)
+        g["sale_est"] = round(min(p, low) if (low is not None and p) else p, 2)
+    total = round(sum(g["price"] or 0 for g in items), 2)
+    sale_total = round(sum(g["sale_est"] for g in items), 2)
+    bought = [dict(r) for r in _con().execute("SELECT * FROM wishlist WHERE purchased_at IS NOT NULL ORDER BY purchased_at DESC")]
+    paid = round(sum(b["purchase_price"] or 0 for b in bought), 2)
+    cash = round(sum(b["purchase_cash"] or 0 for b in bought if b["purchase_cash"] is not None), 2)
+    out = {
+        "items": items, "purchased": bought, "wallet": wallet, "has_key": bool(itad_key()),
+        "total": total, "full_total": round(sum((g["initial"] or g["price"] or 0) for g in items), 2),
+        "need": round(max(0.0, total - wallet), 2),
+        "sale_total": sale_total, "need_sale": round(max(0.0, sale_total - wallet), 2),
+        "purchased_summary": {"count": len(bought), "paid": paid, "cash": cash,
+                              "saved": round(paid - cash, 2) if cash else None},
+        "default_ratio": default_ratio(),
+    }
+    if with_advice:
+        out["advice"] = advice()
+    return out
+
+
+def default_ratio() -> float | None:
+    """记“已购买”时默认用的挂刀比例：最近一批完成批次的实际比例，没有就用累计比例。"""
+    con = _con()
+    r = con.execute("SELECT id FROM batches WHERE status='done' ORDER BY done_at DESC LIMIT 1").fetchone()
+    if r:
+        s = ledger.batch_summary(con, r["id"])
+        if s["ratio"]:
+            return s["ratio"]
+    return flow.dashboard()["totals"]["ratio"]
+
+
+def mark_purchased(appid: int, price: float, ratio: float | None) -> dict[str, Any]:
+    if price < 0:
+        raise flow.FlowError("价格不能是负数")
+    if ratio is not None and not 0.1 <= ratio <= 1.2:
+        raise flow.FlowError("挂刀比例要在 0.1 到 1.2 之间；不是用挂刀余额买的可以留空")
+    cash = round(price * ratio, 2) if ratio else None
+    with flow._db_lock:
+        con = _con()
+        con.execute("UPDATE wishlist SET purchased_at=?, purchase_price=?, purchase_ratio=?, purchase_cash=? WHERE appid=?",
+                    (ledger.now(), price, ratio, cash, int(appid)))
+        con.commit()
+    return wishlist_view()
+
+
+def unmark_purchased(appid: int) -> dict[str, Any]:
+    with flow._db_lock:
+        con = _con()
+        con.execute("UPDATE wishlist SET purchased_at=NULL, purchase_price=NULL, purchase_ratio=NULL, purchase_cash=NULL WHERE appid=?",
+                    (int(appid),))
+        con.commit()
+    return wishlist_view()
+
+
+# ======================= 刷新（手动 / 后台） =======================
+
+def refresh_all(force: bool = True, progress: Progress = None) -> dict[str, Any]:
+    """价格快照 + 史低。手动刷新时 force=True。"""
+    a = snapshot_prices(force=force, progress=progress)
+    b = sync_itad(force=force, progress=progress)
+    alerts = list(dict.fromkeys((a.get("alerts") or []) + (b.get("alerts") or [])))
+    v = wishlist_view()
+    v["alerts"] = alerts
+    v["itad_found"] = b.get("found")
+    return v

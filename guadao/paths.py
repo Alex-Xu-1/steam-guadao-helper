@@ -36,6 +36,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "alert_below": 0.78,
     # 愿望单：钱包里已有的余额，算“还需要倒多少”时扣掉
     "wallet_cny": 0.0,
+    # IsThereAnyDeal API Key（可选，用于史低和价格曲线）。只存在本机，不会提交到 git
+    "itad_key": "",
+    "sales_seeded": False,
 }
 
 WEB = Path(__file__).resolve().parent / "web"
