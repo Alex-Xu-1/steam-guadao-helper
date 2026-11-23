@@ -1,31 +1,58 @@
-"""极简 HTTP 工具：只发 GET，只访问公开接口，带缓存和限速。"""
+"""极简 HTTP 工具：只访问公开接口，带缓存、限速和统一的错误类型。"""
 
 from __future__ import annotations
 
 import gzip
 import hashlib
 import json
+import os
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 from .paths import CACHE, ensure_dirs
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
+# 这些请求头里放着 Key：重定向到别的主机时一律去掉，不把 Key 转发给第三方
+SENSITIVE_HEADERS = {"itad-api-key", "authorization", "cookie"}
+
 _next_slot: dict[str, float] = {}
 _throttle_lock = threading.Lock()
 
 
 class FetchError(RuntimeError):
-    """网络请求失败。status 是 HTTP 状态码（拿不到时为 None），调用方可以据此区分限流、无权限等情况。"""
+    """网络请求失败。
 
-    def __init__(self, msg: str, status: int | None = None) -> None:
+    status：HTTP 状态码（拿不到时为 None）。
+    kind：network（断网、超时、DNS）/ ratelimit（429）/ forbidden（401、403）/ http（其他状态码）/
+          badjson（返回的不是 JSON，比如空内容或网页）。调用方据此给出准确的提示。
+    """
+
+    def __init__(self, msg: str, status: int | None = None, kind: str | None = None) -> None:
         super().__init__(msg)
         self.status = status
+        if kind is None:
+            kind = ("network" if status is None else "ratelimit" if status == 429
+                    else "forbidden" if status in (401, 403) else "http")
+        self.kind = kind
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlparse(newurl).netloc != urllib.parse.urlparse(req.full_url).netloc:
+            for h in list(new.headers):
+                if h.lower() in SENSITIVE_HEADERS:
+                    del new.headers[h]
+        return new
+
+
+_opener = urllib.request.build_opener(_SafeRedirect)
 
 
 def _throttle(host: str, min_interval: float) -> None:
@@ -60,7 +87,7 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
         _throttle(host, min_interval)
         try:
             req = urllib.request.Request(url, headers=hdrs, data=data, method="POST" if data is not None else "GET")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _opener.open(req, timeout=timeout) as resp:
                 body = resp.read()
                 if resp.headers.get("Content-Encoding") == "gzip":
                     body = gzip.decompress(body)
@@ -68,59 +95,96 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
         except urllib.error.HTTPError as exc:
             last_err = exc
             if exc.code == 429:
-                time.sleep(15 * (attempt + 1))
+                if attempt < retries:
+                    time.sleep(15 * (attempt + 1))
                 continue
             if exc.code >= 500:
-                time.sleep(3 * (attempt + 1))
+                if attempt < retries:
+                    time.sleep(3 * (attempt + 1))
                 continue
             break
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            # ValueError：gzip 内容损坏等
             last_err = exc
-            time.sleep(2 * (attempt + 1))
+            if attempt < retries:
+                time.sleep(2 * (attempt + 1))
     status = last_err.code if isinstance(last_err, urllib.error.HTTPError) else None
     raise FetchError(f"请求失败：{_safe(url)}（{last_err}）", status=status)
 
 
+def cache_path(key_material: bytes) -> Path:
+    return CACHE / f"{hashlib.sha1(key_material).hexdigest()[:20]}.json"
+
+
+def drop_cache(url: str) -> None:
+    """删掉某个 GET 请求的缓存（例如不想长期缓存“没找到”这种结果）。"""
+    try:
+        cache_path(url.encode()).unlink()
+    except OSError:
+        pass
+
+
+def _read_cache(path: Path, max_age: float | None) -> tuple[bool, Any]:
+    if not path.exists():
+        return False, None
+    if max_age is not None and time.time() - path.stat().st_mtime >= max_age:
+        return False, None
+    try:
+        return True, json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+
+
+def _write_cache(path: Path, data: Any) -> None:
+    """先写临时文件再替换，别的线程不会读到写了一半的缓存。"""
+    try:
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _parse(raw: bytes, url: str) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise FetchError(f"返回的不是 JSON 数据：{_safe(url)}（可能被限流或拦截，请稍后再试）", status=200, kind="badjson")
+
+
+def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: bool, stale_ok: bool) -> Any:
+    ensure_dirs()
+    if not refresh and cache_seconds > 0:
+        hit, data = _read_cache(path, cache_seconds)
+        if hit:
+            return data
+    try:
+        data = _parse(fetch(), url)
+    except FetchError:
+        if stale_ok:
+            hit, data = _read_cache(path, None)  # 请求失败时用过期缓存，总比没有强
+            if hit:
+                return data
+        raise
+    if cache_seconds > 0:
+        _write_cache(path, data)
+    return data
+
+
 def get_json(url: str, *, cache_seconds: float = 0, min_interval: float = 0.0, refresh: bool = False,
-             **kw: Any) -> Any:
-    """refresh=True：不读缓存、直接请求，但仍把新结果写进缓存，后面的调用能拿到最新值。"""
-    ensure_dirs()
-    key = hashlib.sha1(url.encode()).hexdigest()[:20]
-    path = CACHE / f"{key}.json"
-    if (not refresh and cache_seconds > 0 and path.exists()
-            and time.time() - path.stat().st_mtime < cache_seconds):
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-    data = json.loads(get(url, min_interval=min_interval, **kw).decode("utf-8"))
-    if cache_seconds > 0:
-        try:
-            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
-    return data
+             stale_ok: bool = False, **kw: Any) -> Any:
+    """GET 并解析 JSON。refresh=True：不读缓存、直接请求，但仍把新结果写进缓存。
+    stale_ok=True：请求失败时退回过期的缓存。返回的不是 JSON 时抛 FetchError(kind="badjson")。"""
+    return _cached_request(cache_path(url.encode()), url, lambda: get(url, min_interval=min_interval, **kw),
+                           cache_seconds, refresh, stale_ok)
 
 
-def post_json(url: str, payload: Any, *, cache_seconds: float = 0, refresh: bool = False, **kw: Any) -> Any:
+def post_json(url: str, payload: Any, *, cache_seconds: float = 0, refresh: bool = False,
+              stale_ok: bool = False, **kw: Any) -> Any:
     """POST 一段 JSON 并解析返回的 JSON。缓存按“网址 + 请求体”区分。请求头不参与缓存键，所以 Key 不会出现在文件名里。"""
-    ensure_dirs()
     body = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    key = hashlib.sha1(url.encode() + b"\n" + body).hexdigest()[:20]
-    path = CACHE / f"{key}.json"
-    if (not refresh and cache_seconds > 0 and path.exists()
-            and time.time() - path.stat().st_mtime < cache_seconds):
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-    data = json.loads(get(url, data=body, **kw).decode("utf-8"))
-    if cache_seconds > 0:
-        try:
-            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
-    return data
+    return _cached_request(cache_path(url.encode() + b"\n" + body), url, lambda: get(url, data=body, **kw),
+                           cache_seconds, refresh, stale_ok)
 
 
 def get_text(url: str, **kw: Any) -> str:

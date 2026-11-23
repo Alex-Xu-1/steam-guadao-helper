@@ -15,11 +15,14 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
+import time
 import sys
 import urllib.request
 import webbrowser
 from pathlib import Path
 
+from . import __version__
 from .paths import DATA, LOCK_PATH, ensure_dirs
 from .server import App, serve_forever
 
@@ -62,19 +65,54 @@ def open_window(url: str) -> None:
         webbrowser.open(url)
 
 
+def code_fingerprint() -> str:
+    """当前代码的指纹（版本号 + 源码文件的最新修改时间）。更新代码后指纹会变。"""
+    pkg = Path(__file__).resolve().parent
+    newest = max((f.stat().st_mtime for f in list(pkg.glob("*.py")) + list((pkg / "web").glob("*")) if f.is_file()),
+                 default=0)
+    return f"{__version__}-{int(newest)}"
+
+
+def _api(info: dict, path: str, data: bytes | None = None) -> int:
+    req = urllib.request.Request(info["base"] + path, data=data, headers={"X-Guadao-Token": info["token"]},
+                                 method="POST" if data is not None else "GET")
+    with urllib.request.urlopen(req, timeout=2) as r:
+        return r.status
+
+
 def existing_instance() -> str | None:
-    """已有实例在运行就返回它的地址。"""
+    """已有实例在运行、并且是同一份代码时返回它的地址。
+
+    代码更新过的旧实例不复用：先请它退出，再由调用方启动新服务。否则更新代码后打开 App，连上的还是旧版本。"""
     if not LOCK_PATH.exists():
         return None
     try:
         info = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
-        req = urllib.request.Request(info["base"] + "/api/ping", headers={"X-Guadao-Token": info["token"]})
-        with urllib.request.urlopen(req, timeout=2) as r:
-            if r.status == 200:
-                return info["url"]
+        if _api(info, "/api/ping") != 200:
+            return None
+    except Exception:
+        return None
+    if info.get("code") == code_fingerprint():
+        return info["url"]
+    try:
+        _api(info, "/api/shutdown", b"{}")
+        print("发现旧版本的服务，已请它退出。", flush=True)
+        time.sleep(1)
     except Exception:
         pass
     return None
+
+
+def _watch_parent(app: App) -> None:
+    """--no-window 模式由原生 Mac App 启动：如果 App 被强制退出（父进程没了），服务也退出，不留孤儿进程。"""
+    parent = os.getppid()
+    while True:
+        time.sleep(5)
+        if os.getppid() != parent:
+            print("父进程已退出，服务随之退出。", flush=True)
+            if app.httpd:
+                app.httpd.shutdown()
+            return
 
 
 def _on_sigterm(signum, frame) -> None:
@@ -101,8 +139,10 @@ def main(argv: list[str] | None = None) -> int:
         url = app.url()
         host, port = app.httpd.server_address[:2]
         LOCK_PATH.write_text(json.dumps({"url": url, "base": f"http://{host}:{port}", "token": app.token,
-                                         "pid": os.getpid()}), encoding="utf-8")
+                                         "pid": os.getpid(), "code": code_fingerprint()}), encoding="utf-8")
         print("挂刀助手已启动：", url, flush=True)
+        if args.no_window:
+            threading.Thread(target=_watch_parent, args=(app,), daemon=True).start()
         if not args.no_window:
             open_window(url)
 

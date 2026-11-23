@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import sqlite3
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -123,12 +124,25 @@ def now() -> str:
     return datetime.now().replace(microsecond=0).isoformat(sep=" ")
 
 
+_initialized: set[str] = set()
+_init_lock = threading.Lock()
+
+
 def connect() -> sqlite3.Connection:
+    """打开账本。建表、迁移、开启 WAL 每个数据库文件只做一次（不是每次连接都做）。
+    WAL + busy timeout：后台线程写入时，界面的读写不容易遇到 database is locked。"""
     ensure_dirs()
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=15)
     con.row_factory = sqlite3.Row
-    con.executescript(SCHEMA)
-    _migrate(con)
+    key = str(DB_PATH)
+    if key not in _initialized:
+        with _init_lock:
+            if key not in _initialized:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.executescript(SCHEMA)
+                _migrate(con)
+                _initialized.add(key)
+    con.execute("PRAGMA busy_timeout=15000")
     return con
 
 

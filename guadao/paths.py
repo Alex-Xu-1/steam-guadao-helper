@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import copy
 import json
+import os
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -50,17 +54,45 @@ def ensure_dirs() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
 
+# 配置的读-改-写都在这把锁里做，避免两个请求（或后台线程）互相覆盖对方的修改
+CONFIG_LOCK = threading.RLock()
+config_warning = ""  # 配置文件损坏时的提示，界面会显示
+
+
 def load_config() -> dict[str, Any]:
+    global config_warning
     ensure_dirs()
-    cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        try:
-            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            pass
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    with CONFIG_LOCK:
+        if CONFIG_PATH.exists():
+            try:
+                cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+            except ValueError:
+                # 文件损坏：先备份，再用默认值继续，并在界面上提示，而不是悄悄覆盖掉用户的设置
+                backup = CONFIG_PATH.with_name(f"config.broken-{time.strftime('%Y%m%d-%H%M%S')}.json")
+                try:
+                    os.replace(CONFIG_PATH, backup)
+                except OSError:
+                    pass
+                config_warning = f"设置文件损坏，已备份为 {backup.name} 并恢复默认设置，请重新检查设置（包括 ITAD Key）。"
+            except OSError:
+                pass
     return cfg
 
 
 def save_config(cfg: dict[str, Any]) -> None:
+    """先写临时文件再原子替换：任何时候读到的都是完整的旧文件或新文件，不会读到写了一半的内容。"""
     ensure_dirs()
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    with CONFIG_LOCK:
+        tmp = CONFIG_PATH.with_name(f".config.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, CONFIG_PATH)
+
+
+def update_config(fn: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+    """在锁里读取最新配置、交给 fn 修改、再保存。fn 抛出的异常会原样传出，配置不会被保存。"""
+    with CONFIG_LOCK:
+        cfg = load_config()
+        fn(cfg)
+        save_config(cfg)
+        return cfg

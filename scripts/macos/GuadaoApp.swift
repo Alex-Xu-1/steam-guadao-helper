@@ -20,8 +20,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var server: Process?
     var appURL: URL?
     var logHandle: FileHandle?
-    var outputBuffer = ""
+    var outputBuffer = Data()          // 按字节累积，汉字被切在两块之间也不会丢
+    var config: LaunchConfig?
+    var quitting = false
     let statusLabel = NSTextField(labelWithString: "正在启动挂刀助手…")
+    let restartButton = NSButton(title: "重新启动服务", target: nil, action: nil)
 
     // ---------- 生命周期 ----------
 
@@ -35,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
     func applicationWillTerminate(_ notification: Notification) {
+        quitting = true
         // 只结束自己启动的服务；如果连上的是已经在运行的实例，就不去动它
         if let p = server, p.isRunning { p.terminate() }
     }
@@ -70,8 +74,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.isHidden = true
+        restartButton.target = self
+        restartButton.action = #selector(restartServer)
+        restartButton.bezelStyle = .rounded
+        restartButton.isHidden = true
+        restartButton.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(webView)
         container.addSubview(statusLabel)
+        container.addSubview(restartButton)
         NSLayoutConstraint.activate([
             webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
@@ -80,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             statusLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             statusLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
             statusLabel.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -80),
+            restartButton.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            restartButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 16),
         ])
         window.contentView = container
         window.makeKeyAndOrderFront(nil)
@@ -114,6 +126,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let viewItem = NSMenuItem()
         let view = NSMenu(title: "显示")
         view.addItem(withTitle: "重新载入", action: #selector(reloadPage), keyEquivalent: "r")
+        let restart = NSMenuItem(title: "重新启动后台服务", action: #selector(restartServer), keyEquivalent: "R")
+        view.addItem(restart)
+        view.addItem(.separator())
+        view.addItem(withTitle: "打开数据文件夹", action: #selector(openDataFolder), keyEquivalent: "")
+        view.addItem(withTitle: "查看日志", action: #selector(openLog), keyEquivalent: "")
         viewItem.submenu = view
         main.addItem(viewItem)
 
@@ -132,10 +149,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if let u = appURL { webView.load(URLRequest(url: u)) }
     }
 
-    func showError(_ message: String) {
+    func showError(_ message: String, canRestart: Bool = true) {
         statusLabel.stringValue = message
         statusLabel.isHidden = false
+        restartButton.isHidden = !canRestart
         webView.isHidden = true
+    }
+
+    @objc func openDataFolder() {
+        if let root = config?.root { NSWorkspace.shared.open(URL(fileURLWithPath: root + "/data")) }
+    }
+
+    @objc func openLog() {
+        if let root = config?.root { NSWorkspace.shared.open(URL(fileURLWithPath: root + "/data/app.log")) }
+    }
+
+    // 服务退出或连不上时，从头再启动一次（会自动请旧版本的服务退出）
+    @objc func restartServer() {
+        if let p = server, p.isRunning { p.terminate() }
+        server = nil
+        appURL = nil
+        outputBuffer = Data()
+        statusLabel.stringValue = "正在重新启动后台服务…"
+        statusLabel.isHidden = false
+        restartButton.isHidden = true
+        webView.isHidden = true
+        startServer()
     }
 
     // ---------- 启动 Python 服务 ----------
@@ -148,11 +187,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func startServer() {
         guard let cfg = loadConfig() else {
-            showError("找不到启动配置。请在项目目录运行：bash scripts/build_mac_app.sh")
+            showError("找不到启动配置。请在项目目录运行：bash scripts/build_mac_app.sh", canRestart: false)
             return
         }
+        config = cfg
         guard FileManager.default.fileExists(atPath: cfg.root + "/guadao/app.py") else {
-            showError("找不到项目文件夹：\(cfg.root)\n项目移动过的话，请在新位置重新运行 bash scripts/build_mac_app.sh")
+            showError("找不到项目文件夹：\(cfg.root)\n项目移动过的话，请在新位置重新运行 bash scripts/build_mac_app.sh",
+                      canRestart: false)
             return
         }
         let dataDir = cfg.root + "/data"
@@ -176,18 +217,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         p.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
-            guard !d.isEmpty else { return }
-            self?.logHandle?.write(d)
-            if let s = String(data: d, encoding: .utf8) {
-                DispatchQueue.main.async { self?.handleOutput(s) }
+            if d.isEmpty {
+                h.readabilityHandler = nil  // 管道已关闭：必须摘掉回调，否则会被反复调用、空转占满 CPU
+                return
             }
+            self?.logHandle?.write(d)
+            DispatchQueue.main.async { self?.handleOutput(d) }
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                guard let self = self else { return }
-                // 连上已有实例时，子进程打印地址后会正常退出，这不是错误
+                guard let self = self, !self.quitting, self.server === proc else { return }
                 if self.appURL == nil {
                     self.showError("后台服务没能启动（退出码 \(proc.terminationStatus)）。\n详细信息见 \(logPath)")
+                } else if !self.connectedToExisting {
+                    // 自己启动的服务中途退出了：提示并提供重启按钮，而不是停在“连接中断”
+                    self.showError("后台服务意外退出了（退出码 \(proc.terminationStatus)）。\n可以点下面的按钮重新启动，详细信息见 \(logPath)")
                 }
             }
         }
@@ -199,15 +243,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
-    func handleOutput(_ text: String) {
+    var connectedToExisting = false
+
+    func handleOutput(_ data: Data) {
         guard appURL == nil else { return }
-        outputBuffer += text
+        outputBuffer.append(data)
+        // 地址只含 ASCII，整体按 UTF-8 宽松解码（坏字节变成替换符，不会让整块丢失）
+        let text = String(decoding: outputBuffer, as: UTF8.self)
+        connectedToExisting = text.contains("已经在运行")
         // app.py 会打印“挂刀助手已启动： http://127.0.0.1:端口/?t=令牌”或“已经在运行，打开窗口： …”
         let pattern = "http://127\\.0\\.0\\.1:[0-9]+/\\?t=[A-Za-z0-9_\\-]+"
-        if let r = outputBuffer.range(of: pattern, options: .regularExpression),
-           let url = URL(string: String(outputBuffer[r])) {
+        if let r = text.range(of: pattern, options: .regularExpression),
+           let url = URL(string: String(text[r])) {
             appURL = url
             statusLabel.isHidden = true
+            restartButton.isHidden = true
             webView.isHidden = false
             webView.load(URLRequest(url: url))
         }

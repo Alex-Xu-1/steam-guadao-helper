@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import math
 import json
+import threading
+import time
 import re
 import urllib.parse
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import fees
-from .net import FetchError, get_json, get_text, post_json
+from .net import FetchError, drop_cache, get_json, get_text, post_json
 
 SKINPAN_API = "https://skinpan.com/api/steam-balance"
 STEAM_OVERVIEW = "https://steamcommunity.com/market/priceoverview/"
@@ -78,28 +80,58 @@ def parse_cny(text: str | None) -> float | None:
 
 
 _ids_cache: dict[str, dict[str, Any]] | None = None
+_ids_failed_at = 0.0
+_ids_lock = threading.Lock()
+_ids_loading = False
+IDS_RETRY_SECONDS = 5 * 60
 
 
-def marketplace_ids() -> dict[str, dict[str, Any]]:
-    global _ids_cache
-    if _ids_cache is None:
-        try:
-            data = get_json(IDS_URL, cache_seconds=7 * 86400, timeout=60)
-            _ids_cache = data.get("items", {}) if isinstance(data, dict) else {}
-        except FetchError:
-            _ids_cache = {}
-    return _ids_cache
+def _load_ids() -> None:
+    global _ids_cache, _ids_failed_at, _ids_loading
+    try:
+        # 8.6MB，放在 raw.githubusercontent.com（国内网络常连不上）：超时调短、只试一次，失败时用过期缓存
+        data = get_json(IDS_URL, cache_seconds=7 * 86400, timeout=20, retries=0, stale_ok=True)
+        items = data.get("items", {}) if isinstance(data, dict) else {}
+        if items:
+            _ids_cache = items
+        else:
+            _ids_failed_at = time.time()
+    except FetchError:
+        _ids_failed_at = time.time()  # 几分钟后再试，而不是到重启为止都不再尝试
+    finally:
+        _ids_loading = False
+
+
+def marketplace_ids(block: bool = True) -> dict[str, dict[str, Any]]:
+    """饰品名 → BUFF / 悠悠商品 ID。block=False 时不等待下载：还没加载好就先返回空表，在后台加载。"""
+    global _ids_loading
+    if _ids_cache:
+        return _ids_cache
+    if time.time() - _ids_failed_at < IDS_RETRY_SECONDS:
+        return {}
+    if not block:
+        with _ids_lock:
+            if not _ids_loading and not _ids_cache:
+                _ids_loading = True
+                threading.Thread(target=_load_ids, daemon=True).start()
+        return {}
+    with _ids_lock:
+        if not _ids_cache and time.time() - _ids_failed_at >= IDS_RETRY_SECONDS:
+            _ids_loading = True
+            _load_ids()
+    return _ids_cache or {}
 
 
 def buff_url(name: str) -> str:
-    gid = (marketplace_ids().get(name) or {}).get("buff163_goods_id")
+    # 打开页面时不能等 8.6MB 的表下载：没加载好就先给 BUFF 搜索链接
+    gid = (marketplace_ids(block=False).get(name) or {}).get("buff163_goods_id")
     if gid:
         return f"https://buff.163.com/goods/{gid}"
     return "https://buff.163.com/market/csgo#game=csgo&page_num=1&search=" + urllib.parse.quote(name)
 
 
 def youpin_url(name: str) -> str | None:
-    yid = (marketplace_ids().get(name) or {}).get("youpin_id")
+    yid = (marketplace_ids(block=False).get(name) or {}).get("youpin_id")
     return f"https://www.youpin898.com/goodInfo?id={yid}" if yid else None
 
 
@@ -338,7 +370,10 @@ def store_search(term: str) -> list[dict[str, Any]]:
 
 
 def store_prices(appids: list[int]) -> dict[int, dict[str, Any]]:
-    """批量查人民币价格。免费或未上架的游戏没有 price_overview。"""
+    """批量查人民币价格。
+
+    success=true 但没有 price_overview：免费游戏，价格记 0（free=True）。
+    success=false：这次没查到（临时故障、下架、锁区），价格为 None（unavailable=True），调用方不能把它当成 0。"""
     out: dict[int, dict[str, Any]] = {}
     for i in range(0, len(appids), 50):
         chunk = appids[i:i + 50]
@@ -351,8 +386,10 @@ def store_prices(appids: list[int]) -> dict[int, dict[str, Any]]:
             if isinstance(po, dict):
                 out[a] = {"price": po.get("final", 0) / 100, "initial": po.get("initial", 0) / 100,
                           "discount": po.get("discount_percent", 0)}
+            elif entry.get("success"):
+                out[a] = {"price": 0.0, "initial": 0.0, "discount": 0, "free": True}
             else:
-                out[a] = {"price": 0.0, "initial": 0.0, "discount": 0, "free_or_unavailable": True}
+                out[a] = {"price": None, "initial": None, "discount": 0, "unavailable": True}
     return out
 
 
@@ -389,18 +426,22 @@ def _itad_headers(key: str) -> dict[str, str]:
     return {"ITAD-API-Key": key}
 
 
-def itad_lookup(appid: int, key: str) -> str | None:
-    """Steam appid → ITAD 游戏 ID。游戏 ID 不会变，缓存 30 天。"""
+def itad_lookup(appid: int, key: str, refresh: bool = False) -> str | None:
+    """Steam appid → ITAD 游戏 ID。游戏 ID 不会变，缓存 30 天；refresh=True 时绕过缓存（用来验证 Key）。"""
     url = f"{ITAD_BASE}/games/lookup/v1?" + urllib.parse.urlencode({"appid": appid})
-    data = get_json(url, cache_seconds=30 * 86400, min_interval=ITAD_INTERVAL, retries=1, headers=_itad_headers(key))
+    data = get_json(url, cache_seconds=30 * 86400, refresh=refresh, min_interval=ITAD_INTERVAL, retries=1,
+                    headers=_itad_headers(key))
     if isinstance(data, dict) and data.get("found"):
         return (data.get("game") or {}).get("id")
+    drop_cache(url)  # “没找到”不缓存：ITAD 之后收录了，下次就能查到
     return None
 
 
 def _itad_ts(ts: str) -> str:
     """ITAD 的时间带时区（如 +02:00），转成本机时间、去掉时区，和账本里其他时间格式一致。"""
     from datetime import datetime
+    if ts.endswith("Z"):
+        ts = ts[:-1] + "+00:00"  # Python 3.10 的 fromisoformat 不认 Z
     return datetime.fromisoformat(ts).astimezone().replace(tzinfo=None, microsecond=0).isoformat(sep=" ")
 
 
@@ -496,44 +537,37 @@ def resolve_steamid(profile: str) -> str:
 RATE_LIMITED = "Steam 暂时限制了库存查询（请求太频繁），请过几分钟再试。"
 
 
+NETWORK_ERROR = "连不上 Steam（网络问题或超时），请检查网络后再试。"
+INVENTORY_PAGES = 5  # 每页 2000 件，最多读 1 万件
+
+
+def _inventory_error(exc: FetchError) -> FetchError:
+    if exc.kind == "ratelimit":
+        return FetchError(RATE_LIMITED, status=429, kind="ratelimit")
+    if exc.kind in ("network", "badjson") or (exc.status or 0) >= 500:
+        return FetchError(NETWORK_ERROR, status=exc.status, kind="network")
+    return exc
+
+
 def inventory_public(steamid: str) -> bool:
     """库存是否公开：读 Steam 社区物品库存（appid 753）。能读到就说明库存公开。
 
-    用 JSON 接口而不是库存网页：Steam 会对程序发出的网页请求返回空内容。"""
+    用 JSON 接口而不是库存网页：Steam 会对程序发出的网页请求返回空内容。
+    断网、超时、限流时抛 FetchError，不能误报成“库存不公开”。"""
     url = f"https://steamcommunity.com/inventory/{steamid}/753/6?count=1"
     try:
         data = get_json(url, min_interval=6, retries=0)
     except FetchError as exc:
-        if exc.status == 429:
-            raise FetchError(RATE_LIMITED, status=429) from exc
-        return False
+        if exc.kind == "forbidden":
+            return False
+        raise _inventory_error(exc) from exc
     return isinstance(data, dict) and data.get("success") == 1
 
 
-def inventory(steamid: str) -> list[dict[str, Any]]:
-    url = f"https://steamcommunity.com/inventory/{steamid}/730/2?l=schinese&count=2000"
-    try:
-        data = get_json(url, min_interval=6, retries=1)
-    except FetchError as exc:
-        if exc.status == 429:
-            raise FetchError(RATE_LIMITED, status=429) from exc
-        data = None
-    # 只有 Steam 明确返回成功时才相信结果；null 或 success≠1 一律当失败，不能直接当成空库存。
-    # 但 Steam 对“库存公开、只是还没有 CS2 物品”的账号也返回 401 + null，和“库存不公开”一模一样，
-    # 所以失败时再读一下 Steam 社区物品库存来区分（2026-11-23 实测）。
-    if not isinstance(data, dict) or data.get("success") != 1:
-        if inventory_public(steamid):
-            return []  # 库存公开，只是还没有任何 CS2 物品
-        raise FetchError("读取库存失败：Steam 不允许查看这个库存。请确认 Steam 隐私设置里“库存”为“公开”（不是“仅好友”），保存后过几分钟再试。")
-    if "assets" not in data:
-        if int(data.get("total_inventory_count") or 0) == 0:
-            return []
-        raise FetchError("Steam 返回的库存数据不完整，请稍后再试。")
-    if data.get("more_items"):
-        raise FetchError("库存超过 2000 件，程序暂时无法完整读取，请改为手动核对。")
+def _parse_assets(data: dict[str, Any], context: int) -> list[dict[str, Any]]:
     desc = {(d["classid"], d.get("instanceid", "0")): d for d in data.get("descriptions", [])}
     items = []
-    for a in data["assets"]:
+    for a in data.get("assets") or []:
         d = desc.get((a["classid"], a.get("instanceid", "0")), {})
         hint = ""
         for od in (d.get("owner_descriptions") or []) + (d.get("descriptions") or []):
@@ -542,14 +576,68 @@ def inventory(steamid: str) -> list[dict[str, Any]]:
                 hint = re.sub(r"<[^>]+>", "", v).strip()
                 break
         items.append({
-            "assetid": a["assetid"],
+            # context 16 的资产 ID 加前缀，避免和 context 2 混淆；context 2 保持原样，兼容以前的库存快照
+            "assetid": a["assetid"] if context == 2 else f"{context}:{a['assetid']}",
             "name": d.get("market_hash_name", ""),
             "name_zh": d.get("name", ""),
-            "marketable": bool(d.get("marketable")),
+            "marketable": bool(d.get("marketable")) and context == 2,
             "tradable": bool(d.get("tradable")),
+            "protected": context != 2,
             "hint": hint,
         })
     return items
+
+
+def _read_context(steamid: str, context: int) -> list[dict[str, Any]] | None:
+    """读一个库存分区，自动翻页。成功返回物品列表；Steam 返回失败（401/403、null、success≠1）时返回 None；
+    限流、断网时抛 FetchError。"""
+    items: list[dict[str, Any]] = []
+    start = None
+    for _ in range(INVENTORY_PAGES):
+        q = {"l": "schinese", "count": 2000}
+        if start:
+            q["start_assetid"] = start
+        url = f"https://steamcommunity.com/inventory/{steamid}/730/{context}?" + urllib.parse.urlencode(q)
+        try:
+            data = get_json(url, min_interval=6, retries=1)
+        except FetchError as exc:
+            if exc.kind == "forbidden":
+                return None
+            raise _inventory_error(exc) from exc
+        if not isinstance(data, dict) or data.get("success") != 1:
+            return None
+        if "assets" not in data and int(data.get("total_inventory_count") or 0) > 0 and not items:
+            raise FetchError("Steam 返回的库存数据不完整，请稍后再试。", kind="badjson")
+        items += _parse_assets(data, context)
+        if not data.get("more_items"):
+            return items
+        start = data.get("last_assetid")
+        if not start:
+            break
+    raise FetchError(f"库存超过 {INVENTORY_PAGES * 2000} 件，程序无法完整读取，请改为手动核对。")
+
+
+def inventory(steamid: str) -> list[dict[str, Any]]:
+    """CS2 公开库存，包括交易保护中的物品。
+
+    2025 年 7 月 Steam 上线交易保护后，保护期内的 CS2 物品放在库存 context 16，不在常规的 context 2
+    （社区开发者反馈；2026-11-23 实测 context 16 接口可用）。挂刀买来的饰品正好都在保护期内，所以两个都读。
+    """
+    c2 = _read_context(steamid, 2)
+    # Steam 对“库存公开、只是 context 2 没有 CS2 物品”的账号也返回 401 + null，和“库存不公开”一模一样，
+    # 所以失败时再读一下 Steam 社区物品库存来区分（2026-11-23 实测）。
+    if c2 is None:
+        if not inventory_public(steamid):
+            raise FetchError("读取库存失败：Steam 不允许查看这个库存。请确认 Steam 隐私设置里“库存”为“公开”"
+                             "（不是“仅好友”），保存后过几分钟再试。", kind="forbidden")
+        c2 = []
+    try:
+        c16 = _read_context(steamid, 16) or []
+    except FetchError as exc:
+        if exc.kind == "ratelimit":
+            raise
+        c16 = []  # 保护分区读不到时不影响常规库存
+    return c2 + c16
 
 
 def inventory_url(steamid: str) -> str:

@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from guadao import ledger, market, net, paths, ui  # noqa: E402
 
 # 导入时保存的真实函数，测试想用真实实现（只替换更底层的请求）时从这里取
-ORIGINAL = {name: getattr(market, name) for name in ("steam_reviews", "steam_players", "store_prices", "buff_quote")}
+ORIGINAL = {name: getattr(market, name) for name in ("steam_reviews", "steam_players", "store_prices", "buff_quote", "itad_lookup")}
+ORIGINAL_NET_GET = net.get
 
 
 class FakeSteam:
@@ -51,6 +52,9 @@ def isolate(test_case, steamid="76561190000000000"):
         (market, "store_prices"): market.store_prices, (market, "steam_players"): market.steam_players,
         (market, "steam_reviews"): market.steam_reviews, (market, "itad_lookup"): market.itad_lookup,
         (market, "itad_store_lows"): market.itad_store_lows, (market, "itad_history"): market.itad_history,
+        (net, "get"): net.get, (market, "get_text"): market.get_text,
+        (paths, "DATA"): paths.DATA, (paths, "CACHE"): paths.CACHE, (paths, "EXPORTS"): paths.EXPORTS,
+        (paths, "REMINDERS"): paths.REMINDERS, (paths, "config_warning"): paths.config_warning,
     }
     for (mod, name), val in saved.items():
         test_case.addCleanup(setattr, mod, name, val)
@@ -62,7 +66,16 @@ def isolate(test_case, steamid="76561190000000000"):
     ui.open_file = lambda p: None
     market.steam_overview = fake.overview
     market.inventory = fake.inventory
-    market.marketplace_ids = lambda: {}
+    market.marketplace_ids = lambda block=True: {}
+    # 兜底：测试里任何漏替换的网络请求都直接失败，绝不会真的连外网
+    def no_network(url, **kw):
+        raise net.FetchError(f"测试里禁止真实网络请求：{url}", kind="network")
+    net.get = no_network
+    market.get_text = lambda url, **kw: no_network(url)
+    market.itad_lookup = lambda appid, key, refresh=False: None
+    # ensure_dirs() 建的目录也放进临时目录，测试不会在真实位置创建 data/
+    paths.DATA, paths.CACHE, paths.EXPORTS, paths.REMINDERS = d, d / "cache", d, d
+    paths.config_warning = ""
     # 新的网络函数默认都是“查不到”，需要数据的测试自己替换
     market.steam_players = lambda appid: None
     market.steam_reviews = lambda appid: None

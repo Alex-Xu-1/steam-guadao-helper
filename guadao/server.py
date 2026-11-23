@@ -14,7 +14,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, flow, ui, wish
+from . import __version__, flow, market, ui, wish
 from .net import FetchError
 from .paths import WEB, load_config
 
@@ -33,10 +33,15 @@ class Jobs:
         self._lock = threading.Lock()
 
     def start(self, kind: str, fn: Callable[[Callable[[int, int, str], None]], Any]) -> str:
+        """kind 相同的任务正在运行时直接返回那个任务的 id（避免重复点击开出两个同样的任务）。
+        需要区分对象时把对象写进 kind，例如 "receive:3"。"""
         jid = uuid.uuid4().hex[:12]
         job = {"id": jid, "kind": kind, "state": "running", "progress": 0, "total": 0, "current": "",
                "result": None, "error": None, "started": time.time()}
         with self._lock:
+            for other in self._jobs.values():
+                if other["kind"] == kind and other["state"] == "running":
+                    return other["id"]
             self._jobs[jid] = job
             # 只保留最近 30 个
             for old in sorted(self._jobs.values(), key=lambda j: j["started"])[:-30]:
@@ -73,6 +78,7 @@ class App:
         self.idle_timeout = idle_timeout
         self.httpd: ThreadingHTTPServer | None = None
         self.notices: list[dict[str, Any]] = []
+        self._notices_lock = threading.Lock()
         self._last_auto_scan = 0.0
         self._last_watch = 0.0
         self._last_wish = 0.0
@@ -85,8 +91,14 @@ class App:
 
         if head == "ping":
             self.last_ping = time.time()
-            notices, self.notices = self.notices, []
+            with self._notices_lock:
+                notices, self.notices = self.notices, []
             return {"ok": True, "version": __version__, "notices": notices}
+        if head == "shutdown" and method == "POST":
+            # 新版本启动时请旧版本退出（只接受带令牌的请求）
+            if self.httpd:
+                threading.Thread(target=self.httpd.shutdown, daemon=True).start()
+            return {"ok": True}
         if head == "state":
             return flow.dashboard()
         if head == "config":
@@ -100,12 +112,12 @@ class App:
             return job
         if head == "scan":
             limit = int(body.get("limit") or 25)
-            return {"job": self.jobs.start("scan", lambda p: flow.scan(limit=limit, progress=p))}
+            return {"job": self.jobs.start(f"scan:{limit}", lambda p: flow.scan(limit=limit, progress=p))}
         if head == "plan":
             target = float(body.get("target") or 0)
             engine = body.get("engine") or "default"
             cands = body.get("candidates")
-            return {"job": self.jobs.start("plan", lambda p: flow.make_plan(target, engine, cands, p))}
+            return {"job": self.jobs.start(f"plan:{target}:{engine}:{bool(cands)}", lambda p: flow.make_plan(target, engine, cands, p))}
         if head == "totals":
             return flow.totals(body.get("lines") or [])
         if head == "net":
@@ -150,7 +162,7 @@ class App:
                 return {"job": self.jobs.start("wishimport", run_import)}
             if sub == "detail":
                 appid = int(body.get("appid") or query.get("appid") or 0)
-                return {"job": self.jobs.start("wishdetail", lambda p: wish.game_detail(appid))}
+                return {"job": self.jobs.start(f"wishdetail:{appid}", lambda p: wish.game_detail(appid))}
             if sub == "alerts":
                 tp = body.get("target_price")
                 return wish.set_alerts(int(body["appid"]), float(tp) if tp not in (None, "") else None,
@@ -188,24 +200,26 @@ class App:
             return flow.get_batch(bid)
         if action == "cancel":
             return flow.cancel_batch(bid)
+        if action == "end":
+            return flow.end_batch_early(bid, body.get("reason", ""))
         if action == "buy":
             return flow.record_buy(bid, int(body["line_id"]), int(body.get("qty") or 0),
                                    float(body.get("price") or 0), bool(body.get("skipped")))
         if action == "buff":
-            return {"job": self.jobs.start("buff", lambda p: flow.buff_quotes_for_batch(bid))}
+            return {"job": self.jobs.start(f"buff:{bid}", lambda p: flow.buff_quotes_for_batch(bid))}
         if action == "watch":
             # 手动检查时用户已经在看结果表，不再发系统通知，但同样保存状态，避免之后重复提醒
-            return {"job": self.jobs.start("watch", lambda p: flow.check_listings(bid)[0])}
+            return {"job": self.jobs.start(f"watch:{bid}", lambda p: flow.check_listings(bid)[0])}
         if action == "list/update":
             return flow.update_list_price(bid, int(body["line_id"]), float(body.get("price") or 0))
         if action == "poor":
             return flow.poor_lines(bid)
         if action == "snapshot":
-            return {"job": self.jobs.start("snapshot", lambda p: flow.retry_snapshot(bid))}
+            return {"job": self.jobs.start(f"snapshot:{bid}", lambda p: flow.retry_snapshot(bid))}
         if action == "buy/done":
             return flow.finish_buying(bid)
         if action == "receive/check":
-            return {"job": self.jobs.start("receive", lambda p: flow.check_receipt(bid))}
+            return {"job": self.jobs.start(f"receive:{bid}", lambda p: flow.check_receipt(bid))}
         if action == "receive/done":
             rec = {int(k): int(v) for k, v in (body.get("received") or {}).items()}
             return flow.mark_received(bid, rec or None)
@@ -214,19 +228,19 @@ class App:
         if action == "wait":
             check = bool(body.get("check_inventory"))
             if check:
-                return {"job": self.jobs.start("wait", lambda p: flow.wait_state(bid, True))}
+                return {"job": self.jobs.start(f"wait:{bid}", lambda p: flow.wait_state(bid, True))}
             return flow.wait_state(bid, False)
         if action == "list/start":
             return flow.start_listing(bid)
         if action == "list/suggest":
-            return {"job": self.jobs.start("suggest", lambda p: flow.list_suggestions(bid, p))}
+            return {"job": self.jobs.start(f"suggest:{bid}", lambda p: flow.list_suggestions(bid, p))}
         if action == "list/save":
             prices = {int(k): float(v) for k, v in (body.get("prices") or {}).items() if v not in (None, "")}
             return flow.save_listing(bid, prices)
         if action == "confirm":
             return flow.confirm_listing(bid)
         if action == "sell/guess":
-            return {"job": self.jobs.start("sellguess", lambda p: flow.sell_guess(bid))}
+            return {"job": self.jobs.start(f"sellguess:{bid}", lambda p: flow.sell_guess(bid))}
         if action == "sell/save":
             entries = {int(k): v for k, v in (body.get("entries") or {}).items()}
             return flow.record_sales(bid, entries, bool(body.get("finish")))
@@ -244,37 +258,45 @@ class App:
     def background(self) -> None:
         while True:
             time.sleep(30)
-            try:
-                for bid in flow.check_unlocks():
-                    msg = f"第 {bid} 批已过交易保护期，可以上架了"
-                    ui.notify("挂刀助手", msg)
-                    self.notices.append({"kind": "unlock", "batch": bid, "message": msg})
-                self.watch_tick()
-                self.wish_tick()
-                cfg = load_config()
-                hours = float(cfg.get("auto_scan_hours") or 2)
-                if cfg.get("auto_scan") and time.time() - self._last_auto_scan > hours * 3600:
-                    self._last_auto_scan = time.time()
-                    good = flow.scan(cfg, limit=15)
-                    if good and good[0]["verified_ratio"] <= float(cfg.get("alert_below") or 0.78):
-                        g = good[0]
-                        msg = f"{g['name_zh']} 比例 {g['verified_ratio']:.3f}，低于你设的 {cfg['alert_below']}"
-                        ui.notify("挂刀助手：比例到价", msg)
-                        self.notices.append({"kind": "alert", "message": msg})
-            except Exception:
-                traceback.print_exc()
+            # 每项任务单独处理异常：一项出错不影响其他几项
+            for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick):
+                try:
+                    task()
+                except Exception:
+                    traceback.print_exc()
             if self.idle_timeout and time.time() - self.last_ping > self.idle_timeout and self.httpd:
                 print("窗口已关闭，退出。")
                 threading.Thread(target=self.httpd.shutdown, daemon=True).start()
                 return
+
+    def notify(self, kind: str, title: str, message: str, **extra: Any) -> None:
+        ui.notify(title, message)
+        with self._notices_lock:
+            self.notices.append({"kind": kind, "message": message, **extra})
+
+    def unlock_tick(self) -> None:
+        for bid in flow.check_unlocks():
+            self.notify("unlock", "挂刀助手", f"第 {bid} 批已过交易保护期，可以上架了", batch=bid)
+
+    def auto_scan_tick(self) -> None:
+        cfg = load_config()
+        hours = float(cfg.get("auto_scan_hours") or 2)
+        if not cfg.get("auto_scan") or time.time() - self._last_auto_scan <= hours * 3600:
+            return
+        self._last_auto_scan = time.time()
+        # 只看 Steam 实时复核过的结果：限流时降级的 SkinPan 数据偏乐观，不能拿来提醒“到价”
+        good = [g for g in flow.scan(cfg, limit=15) if not g.get("unverified")]
+        if good and good[0]["verified_ratio"] <= float(cfg.get("alert_below") or 0.78):
+            g = good[0]
+            self.notify("alert", "挂刀助手：比例到价",
+                        f"{g['name_zh']} 比例 {g['verified_ratio']:.3f}，低于你设的 {cfg['alert_below']}")
 
     WATCH_INTERVAL = 30 * 60
     WISH_INTERVAL = 30 * 60  # 每 30 分钟看一眼；价格快照和史低内部按“每天一次”节流，在线人数按“每小时一次”
 
     def _notify_all(self, view: dict[str, Any]) -> dict[str, Any]:
         for m in view.get("alerts") or []:
-            ui.notify("挂刀助手：愿望单", m)
-            self.notices.append({"kind": "wish", "message": m})
+            self.notify("wish", "挂刀助手：愿望单", m)
         return view
 
     def wish_tick(self, force: bool = False) -> list[str]:
@@ -283,9 +305,13 @@ class App:
             return []
         self._last_wish = time.time()
         msgs: list[str] = []
-        msgs += wish.snapshot_prices(force=False).get("alerts") or []
-        msgs += wish.sync_itad(force=False).get("alerts") or []
-        wish.record_players(force=False)
+        for step in (lambda: wish.snapshot_prices(force=False).get("alerts") or [],
+                     lambda: wish.sync_itad(force=False).get("alerts") or [],
+                     lambda: (wish.record_players(force=False), wish.prune_history(), [])[-1]):
+            try:
+                msgs += step()
+            except Exception:
+                traceback.print_exc()  # 一项失败不影响另外两项
         msgs = list(dict.fromkeys(msgs))
         self._notify_all({"alerts": msgs})
         return msgs
@@ -300,8 +326,7 @@ class App:
             return []
         _, msgs = flow.check_listings(bid)
         for m in msgs:
-            ui.notify("挂刀助手：挂单监控", m)
-            self.notices.append({"kind": "watch", "batch": bid, "message": m})
+            self.notify("watch", "挂刀助手：挂单监控", m, batch=bid)
         return msgs
 
     # ---------- 启动 ----------
@@ -388,6 +413,8 @@ def serve_forever(port: int = 0, idle_timeout: float | None = None, on_ready: Ca
     app = App(idle_timeout=idle_timeout)
     httpd = app.make_server(port=port)
     threading.Thread(target=app.background, daemon=True).start()
+    # 后台预热饰品商品 ID 表（8.6MB），打开批次页时就不用等它下载
+    threading.Thread(target=market.marketplace_ids, daemon=True).start()
     if on_ready:
         on_ready(app)
     try:

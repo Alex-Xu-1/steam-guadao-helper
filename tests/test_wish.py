@@ -38,7 +38,7 @@ class SnapshotAlertTests(unittest.TestCase):
         self.assertEqual(wish.snapshot_prices()["snapshotted"], 1)
 
     def test_unavailable_does_not_zero_price(self):
-        self.prices[1] = {"price": 0.0, "initial": 0.0, "discount": 0, "free_or_unavailable": True}
+        self.prices[1] = {"price": None, "initial": None, "discount": 0, "unavailable": True}
         r = wish.snapshot_prices(force=True)
         self.assertEqual(r["snapshotted"], 1)  # 只记了游戏乙
         v = wish.wishlist_view(with_advice=False)
@@ -157,6 +157,8 @@ class ItadTests(unittest.TestCase):
         ]
         h = market.itad_history("g1", "k")
         self.assertEqual([p["price"] for p in h], [187.6, 268])  # 按时间从早到晚
+        from helpers import ORIGINAL
+        market.itad_lookup = ORIGINAL["itad_lookup"]
         with self.assertRaises(market.FetchError):
             market.itad_lookup(1, "")
 
@@ -170,7 +172,8 @@ class ItadTests(unittest.TestCase):
             return b'{"found": true, "game": {"id": "x"}}'
         net.get = fake_get
         market.get_json = net.get_json
-        market.itad_lookup(2358720, "secretkey123")
+        from helpers import ORIGINAL
+        ORIGINAL["itad_lookup"](2358720, "secretkey123")
         self.assertNotIn("secretkey123", seen["url"])
         self.assertEqual(seen["headers"].get("ITAD-API-Key"), "secretkey123")
 

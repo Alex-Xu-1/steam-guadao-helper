@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
-from . import flow, ledger, market
+from . import flow, ledger, market, paths
 from .net import FetchError
 from .paths import load_config, save_config
 
@@ -53,8 +53,8 @@ def snapshot_prices(force: bool = False, progress: Progress = None) -> dict[str,
     with flow._db_lock:
         con = _con()
         for a, p in prices.items():
-            # 商店接口偶尔对某个游戏返回失败（临时故障、下架、锁区），这时不能把原来有价格的游戏记成 ¥0
-            if p.get("free_or_unavailable") and (old.get(a, {}).get("price") or 0) > 0:
+            # 商店接口偶尔对某个游戏返回失败（临时故障、下架、锁区），这时价格未知，不能记成 ¥0
+            if p.get("unavailable"):
                 continue
             con.execute("UPDATE wishlist SET price=?, initial=?, discount=?, updated_at=? WHERE appid=?",
                         (p["price"], p["initial"], p["discount"], now, a))
@@ -231,6 +231,26 @@ def record_players(force: bool = False, progress: Progress = None) -> int:
     return n
 
 
+PLAYER_KEEP_DAYS = 90
+
+
+def prune_history() -> int:
+    """在线人数每小时一条，60 个游戏一年约 50 万行：只保留最近 90 天的明细，更早的每天只留一条（当天最高）。"""
+    cutoff = (datetime.now() - timedelta(days=PLAYER_KEEP_DAYS)).replace(microsecond=0).isoformat(sep=" ")
+    with flow._db_lock:
+        con = _con()
+        old = con.execute("SELECT COUNT(*) FROM player_history WHERE ts<?", (cutoff,)).fetchone()[0]
+        if not old:
+            return 0
+        con.execute(
+            "DELETE FROM player_history WHERE ts<? AND rowid NOT IN ("
+            " SELECT rowid FROM player_history p WHERE ts<? AND players = ("
+            "  SELECT MAX(players) FROM player_history q WHERE q.appid=p.appid AND substr(q.ts,1,10)=substr(p.ts,1,10))"
+            " GROUP BY appid, substr(ts,1,10))", (cutoff, cutoff))
+        con.commit()
+        return old - con.execute("SELECT COUNT(*) FROM player_history WHERE ts<?", (cutoff,)).fetchone()[0]
+
+
 # ======================= B1 大促日历 =======================
 
 # Valve 已公布的日期（太平洋时间上午 10 点开始 = 北京时间次日凌晨 2 点；这里存本机日期，按开始当天算）。
@@ -243,16 +263,14 @@ DEFAULT_SALES = [
 
 
 def ensure_sales_seeded() -> None:
-    cfg = load_config()
-    if cfg.get("sales_seeded"):
+    if load_config().get("sales_seeded"):
         return
     with flow._db_lock:
         con = _con()
         if not con.execute("SELECT COUNT(*) FROM sale_calendar").fetchone()[0]:
             con.executemany("INSERT INTO sale_calendar(name,start,end,note) VALUES (?,?,?,?)", DEFAULT_SALES)
             con.commit()
-    cfg["sales_seeded"] = True
-    save_config(cfg)
+    paths.update_config(lambda cfg: cfg.__setitem__("sales_seeded", True))  # 只改这一项，不覆盖别的设置
 
 
 def list_sales(include_past: bool = False) -> list[dict[str, Any]]:
@@ -329,6 +347,11 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
         out["days_to_deadline"] = days_left
         if sale["status"] == "ongoing":
             L.append(f"{sale['name']}正在进行（到 {sale['end']}）。现在开始倒余额要 {lead} 天左右才到账，赶不上这次了，适合为下一次准备。")
+            nxt = next((s for s in sales[1:] if s["status"] == "upcoming"), None)
+            if nxt:
+                nd = date.fromisoformat(nxt["start"]) - timedelta(days=lead)
+                out["next_sale"], out["next_deadline"] = nxt, nd.isoformat()
+                L.append(f"下一次是{nxt['name']}（{nxt['start']} 开始），最晚 {nd:%m-%d} 前开始倒余额。")
         elif days_left > 14:
             L.append(f"离{sale['name']}（{sale['start']} 开始）还有 {sale['days_to_start']} 天。最晚 {deadline:%m-%d} 前开始倒余额就来得及，现在不急。")
         elif days_left >= 0:
@@ -358,6 +381,7 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
     wallet = float(cfg.get("wallet_cny") or 0)
     items = _items()
     for g in items:
+        g["price_unknown"] = g["price"] is None  # 商店这次没查到，等每日快照补上
         p, low = g["price"] or 0, g["low_price"]
         g["to_low"] = round(p - low, 2) if (low is not None and p) else None
         g["at_low"] = bool(low is not None and p and p <= low + 0.001)
@@ -367,14 +391,18 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
     sale_total = round(sum(g["sale_est"] for g in items), 2)
     bought = [dict(r) for r in _con().execute("SELECT * FROM wishlist WHERE purchased_at IS NOT NULL ORDER BY purchased_at DESC")]
     paid = round(sum(b["purchase_price"] or 0 for b in bought), 2)
-    cash = round(sum(b["purchase_cash"] or 0 for b in bought if b["purchase_cash"] is not None), 2)
+    via = [b for b in bought if b["purchase_cash"] is not None]  # 用挂刀余额买的（填了挂刀比例）
+    paid_via = round(sum(b["purchase_price"] or 0 for b in via), 2)
+    cash = round(sum(b["purchase_cash"] for b in via), 2)
     out = {
         "items": items, "purchased": bought, "wallet": wallet, "has_key": bool(itad_key()),
+        "unknown_count": sum(1 for g in items if g["price_unknown"]),
         "total": total, "full_total": round(sum((g["initial"] or g["price"] or 0) for g in items), 2),
         "need": round(max(0.0, total - wallet), 2),
         "sale_total": sale_total, "need_sale": round(max(0.0, sale_total - wallet), 2),
         "purchased_summary": {"count": len(bought), "paid": paid, "cash": cash,
-                              "saved": round(paid - cash, 2) if cash else None},
+                              "paid_via": paid_via, "paid_other": round(paid - paid_via, 2),
+                              "saved": round(paid_via - cash, 2) if via else None},
         "default_ratio": default_ratio(),
     }
     if with_advice:

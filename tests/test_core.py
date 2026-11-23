@@ -146,12 +146,14 @@ class InventoryTests(unittest.TestCase):
 
     def test_fetch_error_carries_status(self):
         import urllib.error
-        orig = net.urllib.request.urlopen
+        orig = net._opener.open
 
         def boom(req, timeout=0):
             raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
-        net.urllib.request.urlopen = boom
-        self.addCleanup(setattr, net.urllib.request, "urlopen", orig)
+        net._opener.open = boom
+        self.addCleanup(setattr, net._opener, "open", orig)
+        from helpers import ORIGINAL_NET_GET
+        net.get = ORIGINAL_NET_GET  # isolate() 把 net.get 换成了“禁止联网”，这里要测真实实现
         with self.assertRaises(net.FetchError) as cm:
             net.get("https://example.com/x?key=secret", retries=0)
         self.assertEqual(cm.exception.status, 401)

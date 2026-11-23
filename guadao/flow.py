@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 from . import fees, ledger, market, ui
 from .net import FetchError
+from . import paths
 from .paths import load_config, save_config
 
 _db_lock = threading.RLock()
@@ -47,8 +48,12 @@ def scan(cfg: dict[str, Any] | None = None, limit: int = 25,
             progress(i, n, c.name_zh)
 
     good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names())
-    with _db_lock:
-        ledger.record_index(_con(), [c.verified_ratio for c in good if c.verified_ratio], "skinpan+steam")
+    # 挂刀指数只用 Steam 实时复核过的比例：限流时降级用的 SkinPan 数据偏乐观，会把“好时机”的判断带偏
+    verified = [c.verified_ratio for c in good if c.verified_ratio and "未复核" not in c.notes]
+    if len(verified) >= MIN_INDEX_SAMPLES:
+        with _db_lock:
+            ledger.record_index(_con(), verified, "skinpan+steam")
+    market.marketplace_ids()  # 扫描在后台任务里运行，可以等商品 ID 表加载，好给出商品页链接
     out = []
     for c in good:
         d = c.to_dict()
@@ -59,6 +64,9 @@ def scan(cfg: dict[str, Any] | None = None, limit: int = 25,
         d["steam_url"] = market.steam_listing_url(c.name)
         out.append(d)
     return out
+
+
+MIN_INDEX_SAMPLES = 3  # 复核成功的饰品少于这个数时，这次扫描不记进挂刀指数
 
 
 def _candidate_from_dict(d: dict[str, Any]) -> market.Candidate:
@@ -100,11 +108,19 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     if dropped:
         lines = [l for l in lines if l["name"] not in banned]
         notes.append("已跳过黑名单里的饰品：" + "、".join(dropped) + "。清单可能凑不满目标，可以调大件数或重新生成。")
+    market.marketplace_ids()  # 后台任务里，可以等商品 ID 表
     for l in lines:
         l["buff_url"] = market.buff_url(l["name"])
         l["youpin_url"] = market.youpin_url(l["name"])
-    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes,
-            "totals": totals(lines)}
+    t = totals(lines)
+    if lines and t["net"] < target * 0.95:
+        notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，凑不满目标 ¥{target:.0f}："
+                        "符合条件的饰品太少，或者每种饰品的件数受 Steam 日成交量限制（最多买日成交量的 1/4）。"
+                        "可以在设置里放宽价格或比例区间，或者分两批倒。")
+    elif lines and t["net"] > target * 1.3:
+        notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，比目标 ¥{target:.0f} 多出不少：符合条件的饰品单价都偏高。"
+                        "可以删掉一些件数，或者在设置里调低单件最高价。")
+    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t}
 
 
 def apply_buff_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
@@ -193,10 +209,27 @@ def get_batch(bid: int) -> dict[str, Any]:
     d["status_zh"] = ledger.STATUS_ZH.get(b["status"], b["status"])
     d["lines"] = lines
     d["summary"] = ledger.batch_summary(con, bid)
+    d["carryover"] = carryover(con, bid)
     if b["unlock_at"]:
         left = (datetime.fromisoformat(b["unlock_at"]) - datetime.now()).total_seconds()
         d["seconds_left"] = max(0, int(left))
     return d
+
+
+def carryover(con, bid: int) -> dict[str, int]:
+    """以前的批次里收到了但没卖出的同名饰品件数。它们可能还挂在市场上，下架后会换新的资产 ID 回到库存，
+    被当成本批“新收到”或“回到库存”，所以界面上要提示：库存推算可能多算。"""
+    names = {l["name"] for l in ledger.batch_lines(con, bid)}
+    if not names:
+        return {}
+    out: dict[str, int] = {}
+    q = ",".join("?" * len(names))
+    for r in con.execute(f"SELECT l.name, l.name_zh, SUM(COALESCE(l.received_qty,0) - COALESCE(l.sold_qty,0)) AS left "
+                         f"FROM lines l JOIN batches b ON b.id=l.batch_id WHERE l.batch_id<>? AND b.status<>'cancelled' "
+                         f"AND l.name IN ({q}) GROUP BY l.name", (bid, *names)):
+        if (r["left"] or 0) > 0:
+            out[r["name_zh"] or r["name"]] = int(r["left"])
+    return out
 
 
 def active_batch_id() -> int | None:
@@ -205,8 +238,25 @@ def active_batch_id() -> int | None:
 
 
 def cancel_batch(bid: int) -> dict[str, Any]:
+    """取消批次：只允许在下单阶段、还没有记录任何买入时取消（取消后不计入统计）。"""
     with _db_lock:
-        ledger.set_status(_con(), bid, "cancelled")
+        con, _ = _require(bid, "buy")
+        if any((l["bought_qty"] or 0) > 0 for l in ledger.batch_lines(con, bid)):
+            raise FlowError("这一批已经记录了买入，不能取消（否则这笔支出会从统计里消失）。"
+                            "可以先把件数改成 0 或点“跳过”，或者完成下单后在后面的步骤里“提前结束本批”。")
+        ledger.set_status(con, bid, "cancelled")
+    return get_batch(bid)
+
+
+def end_batch_early(bid: int, reason: str = "") -> dict[str, Any]:
+    """提前结束：钱已经花出去的批次（收货及以后）按已经记录的成交结算，买入支出照常计入统计。"""
+    with _db_lock:
+        con, _ = _require(bid, "receive", "wait", "list", "confirm", "sell")
+        ledger.set_status(con, bid, "done", done_at=ledger.now())
+        ledger.log(con, bid, "end_early", reason or "提前结束")
+        ledger.export_csv(con)
+        ledger.export_batches_csv(con)
+        ledger.export_xlsx(con)
     return get_batch(bid)
 
 
@@ -250,11 +300,15 @@ def retry_snapshot(bid: int) -> dict[str, Any]:
 def record_buy(bid: int, line_id: int, qty: int, price: float, skipped: bool = False) -> dict[str, Any]:
     with _db_lock:
         con, _ = _require(bid, "buy")
+        if int(line_id) not in {l["id"] for l in ledger.batch_lines(con, bid)}:
+            raise FlowError("这一行不属于这一批，请刷新页面")
         if skipped:
             ledger.update_line(con, line_id, bought_qty=0, buy_each=None, bought_at=ledger.now(), notes="跳过")
         else:
             if qty < 0 or price < 0:
                 raise FlowError("件数和单价不能是负数")
+            if qty > 0 and price <= 0:
+                raise FlowError("买了饰品就要填写实际单价")
             ledger.update_line(con, line_id, bought_qty=int(qty), buy_each=float(price) if qty else None,
                                bought_at=ledger.now(), notes="")
         ledger.log(con, bid, "buy", f"line {line_id} ×{qty} @ {price} {'跳过' if skipped else ''}")
@@ -354,8 +408,9 @@ def wait_state(bid: int, check_inventory: bool = False) -> dict[str, Any]:
 
 def start_listing(bid: int) -> dict[str, Any]:
     with _db_lock:
-        con, _ = _require(bid, "wait")
-        ledger.set_status(con, bid, "list")
+        con, b = _require(bid, "wait", "list")
+        if b["status"] == "wait":  # 后台可能刚把它推进到上架，这时直接返回成功
+            ledger.set_status(con, bid, "list")
     return get_batch(bid)
 
 
@@ -472,10 +527,14 @@ def record_sales(bid: int, entries: dict[int, dict[str, float]], finish: bool) -
             price = float(e.get("price") or 0)
             if sold and price <= 0:
                 raise FlowError(f"请填写 {l['name_zh']} 的成交单价")
+            # 卖出时间只在第一次记录或件数变化时更新，反复“先保存”不会把它改成当前时间
+            sold_at = None
+            if sold:
+                sold_at = l["sold_at"] if (l["sold_at"] and sold == (l["sold_qty"] or 0)) else ledger.now()
             ledger.update_line(con, l["id"], sold_qty=sold,
                                sold_price_each=price if sold else None,
                                net_total=ledger.net_for_sale(price, sold) if sold else None,
-                               sold_at=ledger.now() if sold else None)
+                               sold_at=sold_at)
         if finish:
             ledger.set_status(con, bid, "done", done_at=ledger.now())
             ledger.export_csv(con)
@@ -643,12 +702,16 @@ def wishlist_search(term: str) -> list[dict[str, Any]]:
     return [{**r, "added": r["appid"] in have} for r in market.store_search(term)]
 
 
-def wishlist_add(appid: int, name: str, price: float | None = None, initial: float | None = None) -> dict[str, Any]:
-    if price is None:
+def wishlist_add(appid: int, name: str, price: float | None = None, initial: float | None = None,
+                 fetch: bool = True) -> dict[str, Any]:
+    """加入愿望单。price 为 None 且 fetch=True 时去商店查价格；查不到（不是免费）时价格存为 NULL（未知），
+    不写 0 元的价格记录，等每日快照查到后再补上。"""
+    if price is None and fetch:
         p = market.store_prices([appid]).get(appid, {})
         price, initial = p.get("price"), p.get("initial")
-    price, initial = price or 0, initial or price or 0
-    discount = max(0, round((1 - price / initial) * 100)) if initial else 0
+    if price is not None:
+        initial = initial or price
+    discount = max(0, round((1 - price / initial) * 100)) if (price is not None and initial) else 0
     now = ledger.now()
     with _db_lock:
         con = _con()
@@ -656,7 +719,7 @@ def wishlist_add(appid: int, name: str, price: float | None = None, initial: flo
         cur = con.execute("INSERT OR IGNORE INTO wishlist(appid,name,price,initial,discount,notified_discount,updated_at,added_at) "
                           "VALUES (?,?,?,?,?,?,?,?)",
                           (int(appid), name, price, initial, discount, discount, now, now))
-        if cur.rowcount:
+        if cur.rowcount and price is not None:
             # 第一条价格记录，价格曲线从加入这天开始
             con.execute("INSERT INTO price_history(appid,ts,price,initial,discount,source) VALUES (?,?,?,?,?,'steam')",
                         (int(appid), now, price, initial, discount))
@@ -680,6 +743,8 @@ def wishlist_refresh(progress: Callable[[int, int, str], None] | None = None) ->
     with _db_lock:
         con = _con()
         for a, p in prices.items():
+            if p.get("unavailable"):
+                continue
             con.execute("UPDATE wishlist SET price=?, initial=?, discount=?, updated_at=? WHERE appid=?",
                         (p["price"], p["initial"], p["discount"], ledger.now(), a))
         con.commit()
@@ -699,7 +764,7 @@ def wishlist_import(progress: Callable[[int, int, str], None] | None = None, lim
         if progress:
             progress(i, len(todo), name)
         p = prices.get(a, {})
-        wishlist_add(a, name, p.get("price", 0), p.get("initial", 0))
+        wishlist_add(a, name, p.get("price"), p.get("initial"), fetch=False)
     d = wishlist_data()
     d["imported"] = len(todo)
     d["skipped"] = max(0, len([a for a in appids if a not in have]) - len(todo))
@@ -745,7 +810,8 @@ def dashboard() -> dict[str, Any]:
             cash += (l["buy_each"] or 0) * (l["bought_qty"] or 0)
             net += l["net_total"] or 0
             cost += (l["buy_each"] or 0) * (l["sold_qty"] or 0)
-    idx = [_row(r) for r in con.execute("SELECT * FROM market_index ORDER BY ts DESC LIMIT 30").fetchall()][::-1]
+    idx = [_row(r) for r in con.execute(
+        "SELECT * FROM market_index WHERE median IS NOT NULL AND best IS NOT NULL ORDER BY ts DESC LIMIT 30").fetchall()][::-1]
     aid = active_batch_id()
     cfg = load_config()
     return {
@@ -783,6 +849,8 @@ def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """给界面看的设置：不包含 ITAD Key 本身，只告诉界面有没有设置、末尾 4 位是什么。"""
     out = dict(cfg)
     key = out.pop("itad_key", "") or ""
+    if paths.config_warning:
+        out["config_warning"] = paths.config_warning
     out["itad_key_set"] = bool(key)
     out["itad_key_hint"] = key[-4:] if key else ""
     return out
@@ -808,8 +876,30 @@ LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.
 BUY_MARKETS = {"buff163", "youpin", "c5game"}
 
 
+def _check_itad_key(key: str) -> str:
+    """保存前用一次查询验证 ITAD Key：无效时直接报错；网络问题时照常保存，只给出提示。"""
+    try:
+        market.itad_lookup(730, key, refresh=True)
+    except FetchError as exc:
+        if exc.kind == "forbidden":
+            raise FlowError("IsThereAnyDeal 不认这个 API Key（401/403），请到 isthereanydeal.com/apps/my/ 重新复制")
+        return f"Key 已保存，但这次没能连上 IsThereAnyDeal 验证（{exc.kind}），稍后刷新愿望单时会再试。"
+    return ""
+
+
 def update_config(patch: dict[str, Any]) -> dict[str, Any]:
-    cfg = load_config()
+    warning = ""
+    key = str(patch.get("itad_key") or "").strip()
+    if key and re.fullmatch(r"[0-9a-fA-F]{16,64}", key):
+        warning = _check_itad_key(key)  # 网络请求放在锁外面，不挡住其他请求
+    cfg = paths.update_config(lambda c: _apply_config_patch(c, patch))
+    out = public_config(cfg)
+    if warning:
+        out["itad_warning"] = warning
+    return out
+
+
+def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
     for k, v in patch.items():
         if k in NUMERIC:
             name = FIELD_ZH.get(k, k)
@@ -838,20 +928,21 @@ def update_config(patch: dict[str, Any]) -> dict[str, Any]:
         raise FlowError("单件最低价不能高于最高价")
     if cfg["min_ratio"] > cfg["max_ratio"]:
         raise FlowError("最低比例不能高于最高比例，否则扫描永远没有结果")
-    save_config(cfg)
-    return public_config(cfg)
 
 
 def verify_profile(profile: str) -> dict[str, Any]:
     profile = (profile or "").strip()
-    cfg = load_config()
+
+    def set_profile(p: str, sid: str) -> None:
+        def fn(cfg: dict[str, Any]) -> None:
+            cfg["steam_profile"], cfg["steamid64"] = p, sid
+        paths.update_config(fn)  # 只改这两项；网络请求期间别处保存的设置不会被覆盖
+
     if not profile:
-        cfg["steam_profile"], cfg["steamid64"] = "", ""
-        save_config(cfg)
+        set_profile("", "")
         return {"ok": True, "cleared": True}
     sid = market.resolve_steamid(profile)
-    cfg["steam_profile"], cfg["steamid64"] = profile, sid
-    save_config(cfg)
+    set_profile(profile, sid)
     out: dict[str, Any] = {"ok": True, "steamid64": sid}
     try:
         out["inventory_count"] = len(market.inventory(sid))

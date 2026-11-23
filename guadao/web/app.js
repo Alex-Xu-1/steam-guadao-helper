@@ -76,8 +76,9 @@ function ask(title, body, okText = "确定", danger = true) {
 function openUrl(url) { if (url) api("open", { url }).catch(fail); }
 
 // Steam 手续费（分），与后端 fees.py 一致
-const MIN_FEE = 7;
-const priceFromNet = (n) => n + Math.max(MIN_FEE, Math.floor(n * 5 / 100)) + Math.max(MIN_FEE, Math.floor(n * 10 / 100));
+const MIN_FEE = 7;        // Steam 交易费最低值（和 fees.py 的 DEFAULT_MIN_FEE_FEN 一致）
+const GAME_FEE_MIN = 1;   // 游戏方费用最低值（和 fees.py 的 GAME_FEE_MIN_FEN 一致）
+const priceFromNet = (n) => n + Math.max(MIN_FEE, Math.floor(n * 5 / 100)) + Math.max(GAME_FEE_MIN, Math.floor(n * 10 / 100));
 function netFromPrice(p) {
   if (p <= 0) return 0;
   let n = Math.floor(p / 1.15) + 3;
@@ -228,8 +229,11 @@ function pBatch() {
   const b = S.batch;
   let html = `<div class="page"><div class="page-head"><div><h1>${b ? `第 ${b.id} 批 · 目标 ${yuan(b.target_cny)}` : "新的一批"}</h1>
     <p class="sub">${b ? "每一步完成后点底部按钮进入下一步。随时可以关掉窗口，进度会保存。" : "定一个目标余额，程序自动选饰品、生成购物清单。"}</p></div>
-    ${b && ["buy", "receive"].includes(b.status) ? `<button class="btn ghost sm" data-act="cancel-batch">取消本批</button>` : ""}</div>
-    ${stepper(b ? b.status : "plan")}`;
+    ${b && b.status === "buy" && !b.lines.some((l) => l.bought_qty > 0) ? `<button class="btn ghost sm" data-act="cancel-batch">取消本批</button>` : ""}
+    ${b && ["receive", "wait", "list", "confirm", "sell"].includes(b.status) ? `<button class="btn ghost sm" data-act="end-batch">提前结束本批</button>` : ""}</div>
+    ${stepper(b ? b.status : "plan")}
+    ${b && b.carryover && Object.keys(b.carryover).length && ["receive", "wait", "sell"].includes(b.status)
+      ? `<div class="note">以前的批次里还有同名饰品没卖出：${Object.entries(b.carryover).map(([k, v]) => `${esc(k)} ${v} 件`).join("、")}。它们如果被下架回到库存，会被算成本批的饰品，库存推算可能多算，请以 Steam 实际情况为准。</div>` : ""}`;
   if (!b) html += viewPlan();
   else html += ({ buy: viewBuy, receive: viewReceive, wait: viewWait, list: viewList, confirm: viewConfirm, sell: viewSell }[b.status] || (() => ""))(b);
   return html + "</div>";
@@ -617,7 +621,7 @@ function wishDetailCard() {
       ${D.data.itad_url ? `<button class="btn ghost sm" data-open="${esc(D.data.itad_url)}">IsThereAnyDeal</button>` : ""}
       <button class="btn ghost sm" data-act="wish-detail-close">收起</button></div></div>
     <div class="grid g4">
-      <div class="stat"><span>现价</span><b>${g.price ? yuan(g.price) : "免费/未定价"}</b></div>
+      <div class="stat"><span>现价</span><b>${g.price == null ? "未知" : g.price ? yuan(g.price) : "免费"}</b></div>
       <div class="stat"><span>史低</span><b class="ratio-good">${g.low_price != null ? yuan(g.low_price) : "—"}</b>${g.low_ts ? `<span>${esc(g.low_ts.slice(0, 10))}${g.low_cut ? ` · -${g.low_cut}%` : ""}</span>` : ""}</div>
       <div class="stat"><span>当前在线</span><b>${g.players != null ? g.players.toLocaleString() : "—"}</b></div>
       <div class="stat"><span>评测</span><b style="font-size:15px">${rv}</b></div>
@@ -690,6 +694,7 @@ function pWishlist() {
       <div class="row"><button class="btn" data-act="wish-plan" data-amount="${w.need}" ${w.need > 0 ? "" : "disabled"}>按现价 ${yuan(w.need)} 开新批次</button>
         <button class="btn primary" data-act="wish-plan" data-amount="${w.need_sale}" ${w.need_sale > 0 ? "" : "disabled"}>按大促预估 ${yuan(w.need_sale)} 开新批次 →</button></div></div>
       <p class="small muted">大促预估：有史低的游戏按史低算，其余按现价算。开新批次时程序会再加 ${S.cfg ? S.cfg.pad_percent : 8}% 余量。</p></div>
+    ${w.unknown_count ? `<div class="note">${w.unknown_count} 个游戏这次没查到国区价格（可能下架、锁区或接口临时故障），合计里暂时按 0 计算。点“刷新价格”或等每日自动更新。</div>` : ""}
     ${!key ? `<div class="note">设置 IsThereAnyDeal API Key 后可以看到史低和完整价格曲线（免费注册）。<button class="btn link" data-go="setup">去设置</button></div>` : ""}
     <div class="card"><h2>添加游戏</h2>
       <div class="row"><input type="text" id="wishTerm" placeholder="输入游戏名，例如：黑神话" style="flex:1;min-width:220px"><button class="btn" data-act="wish-search">搜索</button></div>
@@ -704,7 +709,7 @@ function pWishlist() {
       <div class="tablewrap"><table><thead><tr><th>游戏</th><th class="r">现价</th>${key ? `<th class="r">史低</th><th class="r">距史低</th>` : ""}<th class="r">目标价</th><th class="r">在线</th><th></th></tr></thead><tbody>
       ${sortedWish(w.items).map((g) => `<tr><td class="name">${esc(g.name)}
           ${g.at_low ? ` <span class="tag auto">史低</span>` : ""}${g.below_target ? ` <span class="tag auto">到目标价</span>` : ""}${g.discount ? ` <span class="tag manual">-${g.discount}%</span>` : ""}</td>
-        <td class="r num">${g.price ? yuan(g.price) : "免费/未定价"}${g.discount ? `<small class="muted" style="display:block"><s>${yuan(g.initial)}</s></small>` : ""}</td>
+        <td class="r num">${g.price_unknown ? `<span class="muted">价格未知</span>` : g.price ? yuan(g.price) : "免费"}${g.discount ? `<small class="muted" style="display:block"><s>${yuan(g.initial)}</s></small>` : ""}</td>
         ${key ? `<td class="r num">${g.low_price != null ? yuan(g.low_price) : "—"}${g.low_cut ? `<small class="muted" style="display:block">-${g.low_cut}%</small>` : ""}</td>
           <td class="r num ${g.to_low === 0 ? "ratio-good" : ""}">${g.to_low != null ? (g.to_low > 0 ? "+" + yuan(g.to_low) : "已是史低") : "—"}</td>` : ""}
         <td class="r num">${g.target_price ? yuan(g.target_price) : "—"}${g.alert_on_low ? `<small class="muted" style="display:block">史低提醒</small>` : ""}</td>
@@ -712,7 +717,7 @@ function pWishlist() {
         <td><div class="row"><button class="btn sm" data-wish-detail="${g.appid}" data-wish-name="${esc(g.name)}">详情</button><button class="btn ghost sm" data-wish-remove="${g.appid}">移除</button></div></td></tr>`).join("")}
       </tbody></table></div>` : `<div class="card flat empty">愿望单是空的。搜索添加，或者从 Steam 愿望单导入（需要 Steam 隐私设置里“游戏详情”为公开）。</div>`}
     ${w.purchased.length ? `<div class="card"><div class="row between"><h2>已购买</h2>
-        <span class="small muted">共 ${ps.count} 个，支付 ${yuan(ps.paid)}${ps.cash ? `，折算现金 ${yuan(ps.cash)}，挂刀省下 ${yuan(ps.saved)}` : ""}</span></div>
+        <span class="small muted">共 ${ps.count} 个，支付 ${yuan(ps.paid)}${ps.saved != null ? `；其中用挂刀余额 ${yuan(ps.paid_via)}，折算现金 ${yuan(ps.cash)}，挂刀省下 ${yuan(ps.saved)}` : ""}${ps.paid_other ? `；其他方式支付 ${yuan(ps.paid_other)}（不算挂刀省下）` : ""}</span></div>
       <div class="tablewrap"><table><thead><tr><th>游戏</th><th>购买时间</th><th class="r">支付</th><th class="r">挂刀比例</th><th class="r">折算现金</th><th class="r">省下</th><th></th></tr></thead><tbody>
       ${w.purchased.map((b) => `<tr><td class="name">${esc(b.name)}</td><td class="num small">${esc((b.purchased_at || "").slice(0, 10))}</td><td class="r num">${yuan(b.purchase_price)}</td>
         <td class="r num">${r3(b.purchase_ratio)}</td><td class="r num">${yuan(b.purchase_cash)}</td>
@@ -760,7 +765,8 @@ function pSetup() {
   const num = (k, label, step, min, max) => `<label class="field">${label}<input type="number" data-cfg="${k}" value="${c[k]}" step="${step}" min="${min}" max="${max}"></label>`;
   return `<div class="page">
     <div class="page-head"><div><h1>准备与设置</h1><p class="sub">程序不会向你索要密码、令牌文件、API Key 或 Cookie。</p></div></div>
-    <div class="card"><div class="row between"><h2>首次准备</h2><span class="tag ${n === SETUP.length ? "auto" : "manual"}">${n}/${SETUP.length}</span></div>
+    ${c.config_warning ? `<div class="note bad">${esc(c.config_warning)}</div>` : ""}
+    <div class="card"><div class="row between"><h2>首次准备</h2><span id="setupCount" class="tag ${n === SETUP.length ? "auto" : "manual"}">${n}/${SETUP.length}</span></div>
       ${SETUP.map(([k, t, d, url]) => `<div class="row between" style="align-items:flex-start;border-top:1px solid var(--line);padding-top:12px">
         <label class="chk" style="flex:1;min-width:260px"><input type="checkbox" data-setup="${k}" ${done[k] ? "checked" : ""}><span><b>${esc(t)}</b><br><span class="small muted">${esc(d)}</span></span></label>
         ${url ? `<button class="btn sm" data-open="${esc(url)}">打开</button>` : ""}</div>`).join("")}
@@ -882,7 +888,11 @@ document.addEventListener("change", async (ev) => {
   }
   if (el.id === "wishSort") { S.wishSort = el.value; return render(); }
   if (el.matches("[data-setup]")) {
-    try { S.cfg = await api("config", { setup: { [el.dataset.setup]: el.checked } }); render(); } catch (e) { fail(e); }
+    try {
+      S.cfg = await api("config", { setup: { [el.dataset.setup]: el.checked } });
+      const n = SETUP.filter((x) => (S.cfg.setup || {})[x[0]]).length, tag = $("#setupCount");
+      if (tag) { tag.textContent = `${n}/${SETUP.length}`; tag.className = "tag " + (n === SETUP.length ? "auto" : "manual"); }
+    } catch (e) { el.checked = !el.checked; fail(e); }
   }
 });
 
@@ -950,9 +960,14 @@ const ACTIONS = {
     if (data.snapshot && !data.snapshot.ok && S.cfg && S.cfg.steamid64) toast("没能记录下单前的库存：" + data.snapshot.reason, true);
   },
   async "cancel-batch"() {
-    if (!(await ask("取消这一批？", "已经下单的饰品不会受影响，只是这一批不再跟踪。这个操作不能撤销。", "取消本批"))) return;
+    if (!(await ask("取消这一批？", "这一批还没有记录任何买入，取消后不计入统计。这个操作不能撤销。", "取消本批"))) return;
     refreshBatch(await api(`batch/${S.batch.id}/cancel`, {}));
     toast("已取消");
+  },
+  async "end-batch"() {
+    if (!(await ask("提前结束这一批？", "买入的支出照常计入统计，到手金额只算已经记录的成交。没卖出的饰品留在你的库存里，以后自己处理。\n\n适合：饰品不想卖了、卖不动、或者不打算再跟踪。这个操作不能撤销。", "提前结束", false))) return;
+    refreshBatch(await api(`batch/${S.batch.id}/end`, {}));
+    toast("本批已结束，账本已导出");
   },
   async "buy-save"(btn) {
     const tr = btn.closest("tr");
@@ -1044,7 +1059,8 @@ const ACTIONS = {
   async "itad-save"() {
     const v = $("#itadKey").value.trim();
     if (!v) throw new Error("请先粘贴 API Key");
-    S.cfg = await api("config", { itad_key: v }); render(); toast("ITAD Key 已保存。到愿望单点“刷新价格和史低”试试");
+    S.cfg = await api("config", { itad_key: v }); render();
+    toast(S.cfg.itad_warning || "ITAD Key 已验证并保存。到愿望单点“刷新价格和史低”试试", !!S.cfg.itad_warning);
   },
   async "itad-clear"() {
     if (!(await ask("清除 ITAD Key？", "清除后，愿望单不再显示史低和完整价格曲线；程序自己记录的价格不受影响。", "清除"))) return;
@@ -1176,14 +1192,27 @@ async function saveSales(finish) {
   if (finish) refreshBatch(data); else { S.batch = data; render(); }
 }
 
+// 用户正在某个输入框里打字时，后台刷新不要重绘页面（会清掉还没保存的内容）
+function isEditing() {
+  const a = document.activeElement;
+  return !!a && ["INPUT", "TEXTAREA", "SELECT"].includes(a.tagName) && a.type !== "checkbox";
+}
+function safeRender() {
+  if (isEditing()) { toast("有新数据，输入完成后刷新页面即可看到"); return; }
+  render();
+}
+
 // ---------------- 心跳与倒计时 ----------------
 async function ping() {
   try {
     const r = await api("ping");
     for (const n of r.notices || []) {
       toast(n.message);
-      if (n.kind === "wish" && S.page === "wishlist") api("wishlist").then((w) => { S.wish = w; render(); }).catch(() => {});
-      if (n.kind === "unlock") { if (S.page === "batch") loadBatch().then(() => refreshBatch(S.batch)); else loadDash().then(render); }
+      if (n.kind === "wish" && S.page === "wishlist") api("wishlist").then((w) => { S.wish = w; safeRender(); }).catch(() => {});
+      if (n.kind === "unlock") {
+        if (S.page === "batch") loadBatch().then(() => { if (isEditing()) toast("批次状态有更新，保存当前输入后刷新页面即可看到"); else refreshBatch(S.batch); });
+        else loadDash().then(safeRender);
+      }
     }
   } catch (e) { /* setConn 已标记 */ }
 }

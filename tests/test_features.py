@@ -31,7 +31,7 @@ class BuffQuoteTests(unittest.TestCase):
     def setUp(self):
         isolate(self)
         self.addCleanup(setattr, market, "get_json", market.get_json)
-        market.marketplace_ids = lambda: {"AK": {"buff163_goods_id": 33960}}
+        market.marketplace_ids = lambda block=True: {"AK": {"buff163_goods_id": 33960}}
 
     def test_parse_quote(self):
         market.get_json = lambda url, **kw: {"code": "OK", "data": {"sell_min_price": "154.5", "sell_num": 9545, "buy_max_price": "153"}}
@@ -79,7 +79,7 @@ class ReviewFixTests(unittest.TestCase):
 
     def test_manual_refresh_bypasses_cache_but_updates_it(self):
         from guadao import net
-        market.marketplace_ids = lambda: {"AK": {"buff163_goods_id": 1}}
+        market.marketplace_ids = lambda block=True: {"AK": {"buff163_goods_id": 1}}
         prices = iter(["100", "120"])
         orig_get = net.get
         self.addCleanup(setattr, net, "get", orig_get)
@@ -238,7 +238,7 @@ class WishlistTests(unittest.TestCase):
         }
         p = market.store_prices([10, 20])
         self.assertEqual(p[10], {"price": 58.0, "initial": 98.0, "discount": 41})
-        self.assertTrue(p[20]["free_or_unavailable"])
+        self.assertTrue(p[20]["free"])  # success=true 但没有价格：免费游戏
 
     def test_import(self):
         orig = (market.steam_wishlist, market.store_prices, market.app_name)
