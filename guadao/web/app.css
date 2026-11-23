@@ -160,3 +160,4 @@ dialog p{color:var(--muted);margin-bottom:18px;white-space:pre-line}
 .rv{display:inline-block;font-weight:600;font-size:13.5px}
 .rv-pos{color:var(--rv-pos)}.rv-mix{color:var(--rv-mix)}.rv-neg{color:var(--rv-neg)}.rv-none{color:var(--muted)}
 .kdot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle}
+.stat .rv-pos{color:var(--rv-pos)}.stat .rv-mix{color:var(--rv-mix)}.stat .rv-neg{color:var(--rv-neg)}

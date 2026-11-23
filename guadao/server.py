@@ -22,7 +22,7 @@ from .paths import WEB, load_config
 from . import paths as _paths
 
 
-STEAM_STORE_RE = re.compile(r"steam://store/(\d{1,10})")
+STEAM_STORE_RE = re.compile(r"steam://store/([0-9]{1,10})")  # 只认 ASCII 数字
 
 
 def steam_client_installed() -> bool:
@@ -213,7 +213,11 @@ class App:
                 return wish.delete_sale(int(body["id"]))
             return events.list_events(include_past=True)
         if head == "events":
-            return events.plan(int(query.get("days", events.HORIZON)))
+            try:
+                days = int(query.get("days", events.HORIZON))
+            except ValueError:
+                days = events.HORIZON
+            return events.plan(max(30, min(365, days)))
         if head == "clientlog" and method == "POST":
             # 界面里的报错：只记文本，截断，防止刷爆日志
             msg = str(body.get("message", ""))[:1000]

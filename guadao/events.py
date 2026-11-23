@@ -64,10 +64,14 @@ def ensure_seeded() -> None:
     cfg = paths.load_config()
     if cfg.get("events_seeded") == 2:
         return
+    # 升级用户（v0.4–v0.6 已经写过三个大促）只补新类型；三个大促可能被改名或删掉，不能再补回来
+    upgrading = bool(cfg.get("sales_seeded"))
     with flow._db_lock:
         con = _con()
         have = {r["name"] for r in con.execute("SELECT name FROM sale_calendar")}
         for name, kind, start, end, note in SEED_EVENTS:
+            if upgrading and kind == "sale":
+                continue
             if name not in have:
                 b, a = KINDS[kind][1:3]
                 con.execute("INSERT INTO sale_calendar(name,start,end,note,kind,risk_before,risk_after) VALUES (?,?,?,?,?,?,?)",
@@ -85,6 +89,16 @@ def _instants(kind: str, start: str, end: str) -> tuple[datetime, datetime]:
         s = _local_midnight(date.fromisoformat(start))
         e = _local_midnight(date.fromisoformat(end), 23, 59)
     return s, e
+
+
+def pt_date_for_local(local_day: str) -> str:
+    """找出“太平洋时间这天 10:00”落在本机日期 local_day 的那个太平洋日期（相差最多一天）。"""
+    want = date.fromisoformat(local_day)
+    for off in (0, -1, 1):
+        d = want + timedelta(days=off)
+        if _to_local(datetime.combine(d, dtime(SALE_HOUR_PT), PT))[0].date() == want:
+            return d.isoformat()
+    return local_day
 
 
 def decorate(r: dict[str, Any], now: datetime | None = None) -> dict[str, Any]:
@@ -116,12 +130,14 @@ def list_events(include_past: bool = False, kinds: tuple[str, ...] | None = None
     ensure_seeded()
     rows = [dict(r) for r in _con().execute("SELECT * FROM sale_calendar ORDER BY start")]
     now = datetime.now(timezone.utc)
+    today_local = _to_local(now)[0].date().isoformat()
     out = []
     for r in rows:
         decorate(r, now)
         if kinds and r["kind"] not in kinds:
             continue
-        if not include_past and r["status"] == "past":
+        # 活动结束了但“结束后的风险期”还没过，也要留着（看板、当前批次的风险判断要用）
+        if not include_past and r["status"] == "past" and r["risk_to"] < today_local:
             continue
         out.append(r)
     return out
@@ -143,8 +159,14 @@ def save_event(name: str, start: str, end: str, event_id: int | None = None, not
     start, end = _valid_date(start, "开始日期"), _valid_date(end, "结束日期")
     if end < start:
         raise flow.FlowError("结束日期不能早于开始日期")
-    rb = KINDS[kind][1] if risk_before in (None, "") else int(risk_before)
-    ra = KINDS[kind][2] if risk_after in (None, "") else int(risk_after)
+    if kind == "sale":
+        # 界面上填的是你这里的日期；Steam 大促按太平洋时间 10:00 存，换回太平洋日期
+        start, end = pt_date_for_local(start), pt_date_for_local(end)
+    try:
+        rb = KINDS[kind][1] if risk_before in (None, "") else int(risk_before)
+        ra = KINDS[kind][2] if risk_after in (None, "") else int(risk_after)
+    except (TypeError, ValueError):
+        raise flow.FlowError("风险窗口的天数要填整数")
     if not (0 <= rb <= 30 and 0 <= ra <= 30):
         raise flow.FlowError("风险窗口的天数要在 0–30 之间")
     ensure_seeded()
@@ -212,27 +234,37 @@ def plan(horizon: int = HORIZON) -> dict[str, Any]:
     events = list_events()
     sales = [e for e in events if e["kind"] == "sale"]
     next_sale = next((s for s in sales if s["status"] == "upcoming"), None)
+    upcoming_sales = [s for s in sales if s["status"] == "upcoming"]
+
+    def catches(d: date) -> dict[str, Any] | None:
+        """这天开始一批，到账时还没开始的第一个大促（能赶上它）。"""
+        arrive = (d + timedelta(days=lead)).isoformat()
+        return next((s for s in upcoming_sales if arrive <= s["start_local"]), None)
+
     # 每天能不能开始一批
     days = []
     for i in range(horizon + 1):
         d = today + timedelta(days=i)
         c = check_start(d, prot, events)
+        cs = catches(d)
         days.append({"date": d.isoformat(), "ok": not c["risks"], "risks": [r["name"] for r in c["risks"]],
-                     "before_sale": bool(next_sale) and (d + timedelta(days=lead)).isoformat() <= next_sale["start_local"]})
-    # 合并成连续区间
-    ranges = []
+                     "catches": cs["name"] if cs else None,
+                     "before_sale": bool(next_sale) and bool(cs) and cs["id"] == next_sale["id"]})
+    # 合并成连续区间（同一个“能赶上的大促”才合并）
+    ranges: list[dict[str, Any]] = []
     for dd in days:
-        if dd["ok"]:
-            if ranges and ranges[-1]["to_next"] == dd["date"]:
-                ranges[-1]["to"] = dd["date"]
-            else:
-                ranges.append({"from": dd["date"], "to": dd["date"], "before_sale": dd["before_sale"]})
-            ranges[-1]["to_next"] = (date.fromisoformat(dd["date"]) + timedelta(days=1)).isoformat()
-            ranges[-1]["before_sale"] = ranges[-1]["before_sale"] or dd["before_sale"]
-    for r in ranges:
-        r.pop("to_next", None)
+        if not dd["ok"]:
+            continue
+        nxt_day = (date.fromisoformat(dd["date"]) - timedelta(days=1)).isoformat()
+        if ranges and ranges[-1]["to"] == nxt_day and ranges[-1]["catches"] == dd["catches"]:
+            ranges[-1]["to"] = dd["date"]
+        else:
+            ranges.append({"from": dd["date"], "to": dd["date"], "before_sale": dd["before_sale"], "catches": dd["catches"]})
     best = next((r for r in ranges if r["before_sale"]), None) or (ranges[0] if ranges else None)
     deadline = (date.fromisoformat(next_sale["start_local"]) - timedelta(days=lead)).isoformat() if next_sale else None
+    deadline_passed = bool(deadline) and deadline < today.isoformat()
+    ok_before_deadline = bool(deadline) and not deadline_passed and any(
+        dd["ok"] and dd["date"] <= deadline for dd in days)
     active = None
     aid = flow.active_batch_id()
     if aid:
@@ -253,17 +285,22 @@ def plan(horizon: int = HORIZON) -> dict[str, Any]:
     else:
         lines.append(f"今天开始一批，{today_check['sell_from'][5:]}–{today_check['sell_to'][5:]} 卖出，不碰任何已知的风险活动。")
     if best:
-        tail = f"，{next_sale['name']}前能到账" if (next_sale and best["before_sale"]) else ""
+        tail = f"，能赶上{best['catches']}" if best.get("catches") else ""
         lines.append(f"最近的合适开始日期：{best['from'][5:]}–{best['to'][5:]}{tail}。")
-    elif next_sale:
+    else:
         lines.append(f"未来 {horizon} 天内找不到能避开所有风险期的开始日期，只能挑影响小的（比如长假）时段。")
-    if deadline:
-        if best and best["before_sale"] is False:
-            lines.append(f"注意：要赶上{next_sale['name']}，最晚 {deadline[5:]} 开始，但那之前的日期都碰风险期，只能二选一。")
+    if next_sale and deadline_passed:
+        later = upcoming_sales[1] if len(upcoming_sales) > 1 else None
+        nd = (date.fromisoformat(later["start_local"]) - timedelta(days=lead)).isoformat() if later else None
+        lines.append(f"现在开始已经赶不上{next_sale['name']}了" + (f"，下一个是{later['name']}（最晚 {nd[5:]} 开始）。" if later else "。"))
+    elif next_sale and not ok_before_deadline:
+        lines.append(f"注意：要赶上{next_sale['name']}，最晚 {deadline[5:]} 开始，但在那之前开始的话卖出都会碰上风险期，"
+                     "只能在“赶上大促”和“避开风险期”之间选一个。")
     if active and active["risks"]:
-        lines.append(f"第 {active['id']} 批预计 {active['unlock'][5:]}–{active['sell_to'][5:]} 卖出，碰上{'、'.join(active['risks'])}。"
+        lines.append(f"第 {active['id']} 批预计 {active['unlock'][5:]}–{active['sell_to'][5:]} 卖出，碰上{'、'.join(active['risks'])}的风险期。"
                      "可以先挂高一点等一等，或者在风险期过后再上架。")
     return {"today": today.isoformat(), "end": end.isoformat(), "lead_days": lead, "protection_days": prot,
             "events": [e for e in events if e["risk_from"] <= end.isoformat()], "days": days, "ranges": ranges,
-            "best": best, "deadline": deadline, "next_sale": next_sale, "active": active,
+            "best": best, "deadline": deadline, "deadline_passed": deadline_passed,
+            "ok_before_deadline": ok_before_deadline, "next_sale": next_sale, "active": active,
             "today_check": today_check, "lines": lines, "tz": _time.strftime("%Z")}

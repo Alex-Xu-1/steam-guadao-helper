@@ -295,7 +295,7 @@ function viewPlan() {
   if (p) {
     const t = calcTotals(p.lines);
     html += stepCard(2, "确认购物清单", "auto", `
-      ${p.notes.map((n) => `<p class="small muted">· ${esc(n)}</p>`).join("")}
+      ${p.notes.map((n) => n.startsWith("⚠") ? `<div class="note">${esc(n)}</div>` : `<p class="small muted">· ${esc(n)}</p>`).join("")}
       ${p.lines.length ? `<div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r">24h 成交</th><th></th></tr></thead><tbody>
       ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small></td>
         <td class="r"><input type="number" min="0" step="1" value="${l.qty}" data-plan-qty="${i}" style="width:70px"></td>
@@ -591,7 +591,6 @@ function pMarket() {
       <div class="row"><select id="scanLimit">${[[15, "约 1 分钟"], [25, "约 1.5 分钟"], [40, "约 2.5 分钟"]].map(([v, t]) => `<option value="${v}" ${Number((S.cfg && S.cfg.scan_limit) || 25) === v ? "selected" : ""}>复核 ${v} 件（${t}）</option>`).join("")}</select>
       <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "扫描中…" : "扫描"}</button></div></div>
     ${indexCard()}
-    ${eventsBoard(S.events, false)}
     <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
     ${s.prog ? progressBar(s.prog) : ""}
     ${s.rows === null ? (s.running ? "" : `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>`) : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
@@ -606,6 +605,7 @@ function pMarket() {
     </tbody></table></div>
     <div class="row between"><p class="small muted">比例 = 第三方价 ÷ Steam 到手额；Steam 价取最低挂单价和 24h 成交中位价中较低的一个。</p>
       <button class="btn primary" data-act="plan-from-scan">${s.selected.size ? `用选中的 ${s.selected.size} 种开新批次` : "用这些结果开新批次"} →</button></div>`}
+    ${eventsBoard(S.events, false)}
   </div>`;
 }
 
@@ -616,7 +616,7 @@ function adviceCard(a, compact) {
   return `<div class="card"><div class="row between"><h2>什么时候开始倒余额</h2>
       ${sale ? `<span class="tag ${sale.status === "ongoing" ? "auto" : "manual"}">${esc(sale.name)} · ${sale.status === "ongoing" ? "进行中" : `还有 ${sale.days_to_start} 天`}</span>` : ""}</div>
     ${sale && a.deadline && sale.status !== "ongoing" ? `<div class="grid g4">
-      <div class="stat"><span>${esc(sale.name)}开始</span><b>${esc(sale.start.slice(5))}</b></div>
+      <div class="stat"><span>${esc(sale.name)}开始</span><b>${esc(sale.start_local_time || sale.start.slice(5))}</b></div>
       <div class="stat"><span>最晚开始倒余额</span><b class="${a.days_to_deadline < 0 ? "ratio-bad" : a.days_to_deadline <= 14 ? "ratio-meh" : ""}">${esc(a.deadline.slice(5))}</b></div>
       <div class="stat"><span>距离最晚日期</span><b>${a.days_to_deadline} 天</b></div>
       <div class="stat"><span>大促前还需倒（按史低）</span><b>${yuan(a.need_sale)}</b></div></div>` : ""}
@@ -643,6 +643,8 @@ function orderTable(o) {
 // ---- 价格历史图（愿望单详情）：参考 SteamDB——区间按钮、拖选放大、悬停浮窗、阶梯下降的史低线 ----
 const PC_RANGES = [["6m", 182], ["1y", 365], ["3y", 1096], ["6y", 2192], ["9y", 3288], ["全部", 0]];
 const PC = { W: 760, H: 260, L: 54, R: 14, T: 14, B: 30 };
+// 窄窗口用更窄的画布：SVG 按宽度等比缩放，画布窄一些，文字缩得就没那么小
+const chartW = () => (window.innerWidth < 900 ? 560 : 760);
 const tsMs = (s) => new Date(String(s).replace(" ", "T")).getTime();
 const fmtDay = (t) => { const d = new Date(t); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 
@@ -677,6 +679,7 @@ function priceChart(itad, snaps, current) {
   if (st.zoom) [a, b] = st.zoom;
   else { const days = (PC_RANGES.find((r) => r[0] === st.range) || PC_RANGES[5])[1]; a = days ? Math.max(first, now - days * 864e5) : first; }
   if (b - a < 864e5) b = a + 864e5;
+  PC.W = chartW();
   const { W, H, L, R, T, B } = PC;
   const i0 = Math.max(0, stepAt(pts, a));
   const vis = pts.slice(i0).filter((p) => p.t <= b);
@@ -702,12 +705,12 @@ function priceChart(itad, snaps, current) {
   const btns = PC_RANGES.map(([k]) => `<button class="btn sm ${!st.zoom && st.range === k ? "primary" : "ghost"}" data-pc-range="${k}">${k}</button>`).join("");
   const overall = pts[pts.length - 1].low;
   return `<div class="row between"><div class="row">${btns}${st.zoom ? `<button class="btn sm" data-act="pc-reset">重置缩放</button>` : ""}</div>
-      <span class="small muted">在图上按住拖动可以放大某一段</span></div>
-    <div class="pc-wrap"><svg id="priceSvg" viewBox="0 0 ${W} ${H}" role="img" aria-label="价格历史">
+      <span class="small muted">在图上按住拖动可以放大某一段，双击还原</span></div>
+    <div class="pc-wrap"><svg id="priceSvg" viewBox="0 0 ${W} ${H}" role="img" aria-label="价格历史" tabindex="-1">
       ${grid.join("")}
       <path d="${area}" fill="var(--pc-price-soft)"/>
-      <path d="${path("low")}" fill="none" stroke="var(--pc-low)" stroke-width="1.6" stroke-dasharray="6 4"/>
       <path d="${path("v")}" fill="none" stroke="var(--pc-price)" stroke-width="2"/>
+      <path d="${path("low")}" fill="none" stroke="var(--pc-low)" stroke-width="1.8" stroke-dasharray="6 4"/>
       ${xt}
       <line id="pcCross" x1="0" x2="0" y1="${T}" y2="${H - B}" stroke="var(--muted)" stroke-width="1" visibility="hidden"/>
       <circle id="pcDot" r="4" fill="var(--pc-price)" visibility="hidden"/>
@@ -715,6 +718,7 @@ function priceChart(itad, snaps, current) {
       <rect id="pcSel" y="${T}" height="${H - T - B}" fill="var(--accent-soft)" opacity=".55" visibility="hidden"/>
       <rect id="pcHit" x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent" style="cursor:crosshair"/>
     </svg><div id="pcTip" class="pc-tip" hidden></div></div>
+    ${vis.length <= 1 ? `<p class="small muted">这段时间价格没有变化。可以换一个更长的区间看看。</p>` : ""}
     <p class="small muted"><span class="lg" style="background:var(--pc-price)"></span>现价（${itad && itad.length ? `IsThereAnyDeal，Steam 国区，共 ${pts.length} 次变价` : `程序自己记录，共 ${pts.length} 次`}）
       <span class="lg dash" style="border-color:var(--pc-low)"></span>史低（每创一次新低降一级，当前 ${yuan(overall)}）</p>`;
 }
@@ -726,9 +730,13 @@ function bindPriceChart() {
   const hit = $("#pcHit", svg), tip = $("#pcTip"), cross = $("#pcCross", svg), dot = $("#pcDot", svg), ldot = $("#pcLowDot", svg), sel = $("#pcSel", svg);
   const tAt = (ev) => { const r = svg.getBoundingClientRect(); const px = (ev.clientX - r.left) / r.width * W; return V.a + Math.min(1, Math.max(0, (px - L) / (W - L - R))) * (V.b - V.a); };
   const xOf = (t) => L + (t - V.a) / (V.b - V.a) * (W - L - R), yOf = (v) => T + (V.hi - v) / (V.hi - V.lo) * (H - T - B);
+  // 拖选状态只挂在这张图自己的元素上（Pointer Events + 指针捕获），不再挂 window 级监听：
+  // 以前在页面别处点一下就会把 window 上的 mouseup 监听“用掉”，之后拖选就停不下来
   let drag = null;
   const overall = V.pts[V.pts.length - 1].low;
-  hit.addEventListener("mousemove", (ev) => {
+  const hideHover = () => { tip.hidden = true; [cross, dot, ldot].forEach((e) => e.setAttribute("visibility", "hidden")); };
+  const cancelDrag = () => { drag = null; sel.setAttribute("visibility", "hidden"); };
+  hit.addEventListener("pointermove", (ev) => {
     const t = tAt(ev), i = stepAt(V.pts, t);
     if (i < 0) return;
     const p = V.pts[i], xx = xOf(t);
@@ -739,18 +747,27 @@ function bindPriceChart() {
       <div style="color:var(--pc-low)">当时的史低 ${yuan(p.low)}</div>${p.low > overall + 0.001 ? `<div class="muted">现在的史低 ${yuan(overall)}</div>` : ""}`;
     tip.hidden = false;
     const r = svg.getBoundingClientRect(), left = (ev.clientX - r.left);
-    tip.style.left = Math.min(r.width - 190, left + 14) + "px";
+    tip.style.left = Math.max(0, Math.min(r.width - 190, left + 14)) + "px";
     tip.style.top = Math.max(0, (ev.clientY - r.top) - 70) + "px";
-    if (drag) { const x0 = xOf(drag), x1 = xx; sel.setAttribute("x", Math.min(x0, x1)); sel.setAttribute("width", Math.abs(x1 - x0)); sel.setAttribute("visibility", "visible"); }
+    if (drag != null) { const x0 = xOf(drag); sel.setAttribute("x", Math.min(x0, xx)); sel.setAttribute("width", Math.abs(xx - x0)); sel.setAttribute("visibility", "visible"); }
   });
-  hit.addEventListener("mouseleave", () => { tip.hidden = true; [cross, dot, ldot].forEach((e) => e.setAttribute("visibility", "hidden")); });
-  hit.addEventListener("mousedown", (ev) => { drag = tAt(ev); ev.preventDefault(); });
-  window.addEventListener("mouseup", function up(ev) {
-    window.removeEventListener("mouseup", up);
+  hit.addEventListener("pointerleave", () => { if (drag == null) hideHover(); });
+  hit.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    drag = tAt(ev);
+    hit.setPointerCapture(ev.pointerId);  // 拖出图外松开也能收到 pointerup
+    ev.preventDefault();
+  });
+  hit.addEventListener("pointerup", (ev) => {
     if (drag == null) return;
-    const t0 = drag, t1 = tAt(ev); drag = null; sel.setAttribute("visibility", "hidden");
+    const t0 = drag, t1 = tAt(ev);
+    cancelDrag();
     if (Math.abs(t1 - t0) > 2 * 864e5) { S.pc.zoom = [Math.min(t0, t1), Math.max(t0, t1)]; rerenderPriceChart(); }
   });
+  hit.addEventListener("pointercancel", cancelDrag);
+  hit.addEventListener("lostpointercapture", () => { if (drag != null) cancelDrag(); });
+  hit.addEventListener("dblclick", () => { if (S.pc.zoom) { S.pc.zoom = null; rerenderPriceChart(); } });
+  svg.addEventListener("keydown", (ev) => { if (ev.key === "Escape") cancelDrag(); });
 }
 
 function rerenderPriceChart() {
@@ -822,11 +839,19 @@ function wishDetailCard() {
 const KIND_ZH = { sale: "Steam 大促", major: "CS2 Major", update: "CS2 大更新", holiday: "长假", other: "其他" };
 const KIND_COLOR = { sale: "#E08A55", major: "#A66BD6", update: "#D9A43B", holiday: "#6F8FA6", other: "#8A96A3" };
 
+const KIND_DEF = { sale: [5, 0], major: [7, 7], update: [0, 7], holiday: [2, 0], other: [0, 0] };
+
 function salesCard() {
   const rows = S.sales || [];
   const e = S.saleEdit || {};
   const kind = e.kind || "sale";
-  return `<div class="card"><div class="row between"><h2>活动日历</h2><span class="small muted">Steam 大促按太平洋时间 10:00 开始，下面已换成你电脑的时区显示；Valve 和赛事方没有公开接口，日期可以自己改</span></div>
+  const def = KIND_DEF[kind] || [0, 0];
+  // 和类型默认值一样的就留空（显示“默认 N”），改类型时自动跟着新类型的默认值
+  const rb = e.risk_before != null && e.risk_before !== def[0] ? e.risk_before : "";
+  const ra = e.risk_after != null && e.risk_after !== def[1] ? e.risk_after : "";
+  // Steam 大促在界面上一律用你这里的日期；保存时程序换回太平洋时间
+  const st = e.id ? (e.kind === "sale" ? e.start_local : e.start) : "", en = e.id ? (e.kind === "sale" ? e.end_local : e.end) : "";
+  return `<div class="card"><h2>活动日历</h2><p class="small muted">Steam 大促按太平洋时间 10:00 开始，表格和输入框都已换成你电脑的时区（${esc((rows[0] && rows[0].tz_name) || "")}）；Valve 和赛事方没有公开接口，日期可以自己改。</p>
     ${rows.length ? `<div class="tablewrap"><table><thead><tr><th>活动</th><th>类型</th><th>开始（本地时间）</th><th>结束</th><th>避开挂刀</th><th>状态</th><th>备注</th><th></th></tr></thead><tbody>
       ${rows.map((r) => `<tr class="${r.status === "past" ? "skip" : ""}"><td>${esc(r.name)}</td>
         <td><span class="kdot" style="background:${KIND_COLOR[r.kind] || "#888"}"></span>${esc(r.kind_zh || KIND_ZH[r.kind] || "")}</td>
@@ -839,11 +864,11 @@ function salesCard() {
     <p class="small muted">“避开挂刀”是风险期：Steam 大促前 5 天到结束（大家卖饰品换余额，Steam 价被压低）；Major 前后各 7 天（贴纸胶囊上市，价格波动大）；大更新后 7 天；长假前 2 天到结束。卖出日落在这段时间里，到手可能明显变少。</p>
     <div class="row">
       <label class="field">活动名称<input type="text" id="saleName" value="${esc(e.name || "")}" placeholder="例如：秋季特卖"></label>
-      <label class="field">类型<select id="saleKind">${Object.entries(KIND_ZH).map(([k, v]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${v}</option>`).join("")}</select></label>
-      <label class="field">开始日期<input type="text" id="saleStart" value="${esc(e.start || "")}" placeholder="2027-09-30" style="width:120px"></label>
-      <label class="field">结束日期<input type="text" id="saleEnd" value="${esc(e.end || "")}" placeholder="2027-10-07" style="width:120px"></label>
-      <label class="field">提前几天避开<input type="number" min="0" max="30" id="saleRiskB" value="${e.risk_before ?? ""}" placeholder="默认" style="width:84px"></label>
-      <label class="field">结束后几天<input type="number" min="0" max="30" id="saleRiskA" value="${e.risk_after ?? ""}" placeholder="默认" style="width:84px"></label>
+      <label class="field">类型<select id="saleKind" data-kind-prev="${kind}">${Object.entries(KIND_ZH).map(([k, v]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+      <label class="field">开始日期（你这里）<input type="text" id="saleStart" value="${esc(st || "")}" placeholder="2027-09-30" style="width:120px"></label>
+      <label class="field">结束日期<input type="text" id="saleEnd" value="${esc(en || "")}" placeholder="2027-10-07" style="width:120px"></label>
+      <label class="field">提前几天避开<input type="number" min="0" max="30" id="saleRiskB" value="${rb}" placeholder="默认 ${def[0]}" style="width:96px"></label>
+      <label class="field">结束后几天<input type="number" min="0" max="30" id="saleRiskA" value="${ra}" placeholder="默认 ${def[1]}" style="width:96px"></label>
       <button class="btn" data-act="sale-save" style="align-self:flex-end">${e.id ? "保存修改" : "添加"}</button>
       ${e.id ? `<button class="btn ghost" data-act="sale-cancel" style="align-self:flex-end">取消</button>` : ""}
     </div></div>`;
@@ -852,15 +877,15 @@ function salesCard() {
 // 活动与挂刀周期看板：未来 120 天，各活动的风险期、当前批次、推荐的开始日期
 function eventsBoard(E, compact) {
   if (!E) return "";
-  const days = E.days.length - 1, W = 760, L = 128, R = 10, rowH = 22;
+  const days = Math.max(1, E.days.length - 1), W = chartW(), L = W < 700 ? 112 : 136, R = 10, rowH = 22;
   const t0 = new Date(E.today + "T00:00:00").getTime();
   const x = (d) => L + Math.min(days, Math.max(0, (new Date(d + "T00:00:00").getTime() - t0) / 864e5)) / days * (W - L - R);
   const evs = E.events.filter((e) => e.risk_to >= E.today);
   const rows = [];
   let yy = 24;
-  const label = (txt, y) => `<text x="0" y="${y + 15}" font-size="11.5" fill="var(--ink)">${esc(txt.length > 11 ? txt.slice(0, 10) + "…" : txt)}</text>`;
+  const label = (txt, y, hot) => `<text x="0" y="${y + 15}" font-size="11.5" fill="${hot ? "var(--bad)" : "var(--ink)"}"><title>${esc(txt)}</title>${esc(txt.length > 12 ? txt.slice(0, 11) + "…" : txt)}</text>`;
   // 推荐开始
-  rows.push(label("推荐开始日期", yy) + E.ranges.map((r) => `<rect x="${x(r.from)}" y="${yy + 4}" width="${Math.max(3, x(r.to) - x(r.from) + (W - L - R) / days)}" height="14" rx="3" fill="var(--ok)" opacity="${r.before_sale ? .85 : .45}"><title>${r.from} → ${r.to}${r.before_sale ? "（大促前能到账）" : ""}</title></rect>`).join(""));
+  rows.push(label("推荐开始日期", yy) + E.ranges.map((r) => `<rect x="${x(r.from)}" y="${yy + 4}" width="${Math.max(3, x(r.to) - x(r.from) + (W - L - R) / days)}" height="14" rx="3" fill="var(--ok)" opacity="${r.before_sale ? .85 : .45}"><title>${r.from} → ${r.to}${r.catches ? `（能赶上${r.catches}）` : ""}</title></rect>`).join(""));
   yy += rowH;
   if (E.active) {
     const a = E.active;
@@ -870,7 +895,7 @@ function eventsBoard(E, compact) {
   }
   for (const e of evs) {
     const c = KIND_COLOR[e.kind] || "#888";
-    rows.push(label(e.name, yy) + `<rect x="${x(e.risk_from)}" y="${yy + 4}" width="${Math.max(3, x(e.risk_to) - x(e.risk_from) + (W - L - R) / days)}" height="14" rx="3" fill="${c}" opacity=".28"><title>风险期 ${e.risk_from} → ${e.risk_to}：${esc(e.why || "")}</title></rect>
+    rows.push(label(e.name + (e.risk_from <= E.today ? "（风险期中）" : ""), yy, e.risk_from <= E.today) + `<rect x="${x(e.risk_from)}" y="${yy + 4}" width="${Math.max(3, x(e.risk_to) - x(e.risk_from) + (W - L - R) / days)}" height="14" rx="3" fill="${c}" opacity=".28"><title>风险期 ${e.risk_from} → ${e.risk_to}：${esc(e.why || "")}</title></rect>
       <rect x="${x(e.start_local)}" y="${yy + 4}" width="${Math.max(3, x(e.end_local) - x(e.start_local) + (W - L - R) / days)}" height="14" rx="3" fill="${c}"><title>${esc(e.name)} ${e.start_local_time} → ${e.end_local}</title></rect>`);
     yy += rowH;
   }
@@ -887,7 +912,7 @@ function eventsBoard(E, compact) {
   return `<div class="card"><div class="row between"><h2>活动与挂刀周期</h2><span class="small muted">未来 ${days} 天 · 一批约 ${E.lead_days} 天（保护期 ${E.protection_days} 天 + 准备 2 天）· 时区 ${esc(E.tz || "")}</span></div>
     <div class="note ${tc.risks.length ? "" : "ok"}">${E.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
     ${svg}
-    <p class="small muted"><span class="lg" style="background:var(--ok)"></span>推荐开始（深色：还能赶上下一个大促）　<span class="lg" style="background:#A66BD6;opacity:.4"></span>浅色是风险期，深色是活动本身　鼠标停在色块上看日期。${compact ? `<button class="btn link" data-go="wishlist">编辑活动日历</button>` : ""}</p></div>`;
+    <p class="small muted"><span class="lg" style="background:var(--ok)"></span>推荐开始（深色：赶得上最近的${E.next_sale ? esc(E.next_sale.name) : "大促"}；浅色：赶得上之后的大促）　<span class="lg" style="background:#A66BD6;opacity:.4"></span>浅色是风险期，深色是活动本身　鼠标停在色块上看日期。${compact ? `<button class="btn link" data-go="wishlist">编辑活动日历</button>` : ""}</p></div>`;
 }
 
 function sortedWish(items) {
@@ -1099,7 +1124,13 @@ document.addEventListener("click", async (ev) => {
     }
     if (t.dataset.wishDetail) return await openWishDetail(Number(t.dataset.wishDetail), t.dataset.wishName);
     if (t.dataset.wishUnbuy) { S.wish = await api("wishlist/unpurchase", { appid: Number(t.dataset.wishUnbuy) }); toast("已撤销，游戏回到愿望单"); return render(); }
-    if (t.dataset.saleEdit) { S.saleEdit = (S.sales || []).find((r) => r.id === Number(t.dataset.saleEdit)) || null; return render(); }
+    if (t.dataset.saleEdit) {
+      S.saleEdit = (S.sales || []).find((r) => r.id === Number(t.dataset.saleEdit)) || null;
+      render();
+      const f = $("#saleName");
+      if (f) { f.scrollIntoView({ behavior: "smooth", block: "center" }); f.focus({ preventScroll: true }); }
+      return;
+    }
     if (t.dataset.saleDel) {
       const r = (S.sales || []).find((x) => x.id === Number(t.dataset.saleDel));
       if (!(await ask(`删除“${r ? r.name : ""}”？`, "删除后，倒余额建议不再参考这个活动。", "删除"))) return;
@@ -1176,6 +1207,18 @@ document.addEventListener("change", async (ev) => {
     if (b) b.textContent = (S.scan.selected.size ? `用选中的 ${S.scan.selected.size} 种开新批次` : "用这些结果开新批次") + " →";
   }
   if (el.id === "wishSort") { S.wishSort = el.value; return render(); }
+  if (el.id === "saleKind") {
+    // 改类型：没改过的风险天数（留空）跟着新类型的默认值走，填过的保留
+    const def = KIND_DEF[el.value] || [0, 0], old = KIND_DEF[el.dataset.kindPrev] || [0, 0];
+    for (const [id, i] of [["saleRiskB", 0], ["saleRiskA", 1]]) {
+      const inp = $("#" + id);
+      if (!inp) continue;
+      if (inp.value !== "" && Number(inp.value) === old[i]) inp.value = "";
+      inp.placeholder = "默认 " + def[i];
+    }
+    el.dataset.kindPrev = el.value;
+    return;
+  }
   if (el.matches("[data-setup]")) {
     try {
       S.cfg = await api("config", { setup: { [el.dataset.setup]: el.checked } });

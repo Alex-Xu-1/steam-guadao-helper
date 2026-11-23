@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from . import events, flow, ledger, market, paths
+from .log import log
 from .net import FetchError
 from .paths import load_config, save_config
 
@@ -190,11 +191,14 @@ def game_detail(appid: int) -> dict[str, Any]:
     out["players_history"] = [dict(r) for r in _con().execute(
         "SELECT ts, players FROM player_history WHERE appid=? AND ts>=? ORDER BY ts", (g["appid"], since))]
     # 评测每天最多查一次，结果存在 wishlist 表里
-    if not g["reviews_updated"] or g["reviews_updated"][:10] != _today() or g.get("reviews_pct") is None:
-        rv = market.steam_reviews(g["appid"])
-        if (not rv or rv.get("pct") is None) and out["has_key"] and g["itad_id"]:
-            rv = market.itad_steam_reviews(g["itad_id"], itad_key()) or rv
-        if rv:
+    # 每天最多查一次 Steam；没有好评率而又有 ITAD Key 时，再用 ITAD 补（ITAD 本身缓存 1 天）
+    stale = not g["reviews_updated"] or g["reviews_updated"][:10] != _today()
+    rv = market.steam_reviews(g["appid"]) if stale else None
+    if (g.get("reviews_pct") is None and (not rv or rv.get("pct") is None)) and out["has_key"] and g["itad_id"]:
+        rv = market.itad_steam_reviews(g["itad_id"], itad_key()) or rv
+    if rv is None and stale:
+        rv = {"desc": g.get("reviews_desc"), "pct": g.get("reviews_pct"), "total": g.get("reviews_total")}  # 只记“今天查过了”
+    if rv:
             with flow._db_lock:
                 con = _con()
                 con.execute("UPDATE wishlist SET reviews_desc=?, reviews_pct=?, reviews_total=?, reviews_updated=? WHERE appid=?",
@@ -206,10 +210,23 @@ def game_detail(appid: int) -> dict[str, Any]:
     if players is not None:
         g["players"], g["players_ts"] = players, ledger.now()
     out["itad_url"] = f"https://isthereanydeal.com/game/id:{g['itad_id']}/" if g["itad_id"] else None
-    g["reviews_label"] = market.review_label(g.get("reviews_pct"), g.get("reviews_total")) if g.get("reviews_total") else None
+    g["reviews_label"] = review_label_of(g)
     g["reviews_tier"] = market.REVIEW_TIERS.get(g["reviews_label"] or "", "none")
-    out["forecast"] = low_forecast(out["itad"], g.get("low_price"), list_sales())
+    try:
+        out["forecast"] = low_forecast(out["itad"], g.get("low_price"), list_sales(), g.get("low_ts"))
+    except Exception:  # 预估出错不能让整个详情打不开
+        log.exception("史低预估出错：%s", g["appid"])
+        out["forecast"] = {"ok": False, "reason": "预估时出错，详见日志", "last_low": None}
     return out
+
+
+def review_label_of(g: dict[str, Any]) -> str | None:
+    """优先用按原始比例算好、存下来的分级；旧数据（或只有百分比）再按百分比算。"""
+    if not g.get("reviews_total"):
+        return None
+    if g.get("reviews_desc") in market.REVIEW_TIERS:
+        return g["reviews_desc"]
+    return market.review_label(g.get("reviews_pct"), g.get("reviews_total"))
 
 
 # ======================= 史低日期与下次史低预估 =======================
@@ -233,7 +250,8 @@ def _season_year(d: date, k: str) -> int:
     return d.year - 1 if k == "winter" and d.month == 1 else d.year
 
 
-def low_forecast(pts: list[dict[str, Any]], low: float | None, sales: list[dict[str, Any]]) -> dict[str, Any]:
+def low_forecast(pts: list[dict[str, Any]], low: float | None, sales: list[dict[str, Any]],
+                 low_ts: str | None = None) -> dict[str, Any]:
     """根据 ITAD 价格历史估计下一次史低（或接近史低，≤105%）出现在什么时候。
 
     做法：找出历史上价格到过史低附近的打折，看它们落在哪个大促里；对每个即将到来的大促，
@@ -245,9 +263,12 @@ def low_forecast(pts: list[dict[str, Any]], low: float | None, sales: list[dict[
         out["reason"] = "没有价格历史（需要 ITAD Key）"
         return out
     lowest = min(p["price"] for p in pts)
-    low = min(low, lowest) if low is not None else lowest
-    last_low = max((p for p in pts if p["price"] <= low + 0.01), key=lambda p: p["ts"])
-    out["last_low"] = {"date": last_low["ts"][:10], "price": last_low["price"], "cut": last_low.get("cut") or 0}
+    if low is not None and low < lowest - 0.01 and low_ts:
+        # 保存的史低比历史记录里还低：通常是今天刚创新低、价格历史还在缓存里没更新
+        out["last_low"] = {"date": low_ts[:10], "price": low, "cut": 0}
+    else:
+        last_low = max((p for p in pts if p["price"] <= lowest + 0.01), key=lambda p: p["ts"])
+        out["last_low"] = {"date": last_low["ts"][:10], "price": last_low["price"], "cut": last_low.get("cut") or 0}
     # “打到史低”按当时的史低算：价格不高于到那时为止最低价的 105%（含创出新低）。
     # 不能拿今天的史低去比——史低会一级一级往下走，否则多年前的史低折扣都不算数
     deep, run = [], None
@@ -256,10 +277,14 @@ def low_forecast(pts: list[dict[str, Any]], low: float | None, sales: list[dict[
         if (p.get("cut") or 0) > 0 and p["price"] <= run * NEAR_LOW_RATIO:
             deep.append(p)
     dates: list[date] = []
+    prev: date | None = None
     for p in deep:
         d = date.fromisoformat(p["ts"][:10])
-        if not dates or (d - dates[-1]).days > 20:  # 同一次活动里的几次变价算一次
+        # 同一次活动里的几次变价算一次：和“上一个深折扣点”比，而不是和这一组的第一天比，
+        # 否则秋促（11 月底）和冬促（12 月中下旬）会被并成一次
+        if prev is None or (d - prev).days > 20:
             dates.append(d)
+        prev = d
     out["events"] = len(dates)
     first = date.fromisoformat(pts[0]["ts"][:10])
     today = date.today()
@@ -277,8 +302,8 @@ def low_forecast(pts: list[dict[str, Any]], low: float | None, sales: list[dict[
         years = [y for y in range(first.year, today.year + 1)
                  if date(y, a[0], a[1]) >= first and date(y, a[0], a[1]) <= today]
         if years:
-            out["seasons"][k] = {"name": name, "hits": len(hits[k]), "years": len(years),
-                                 "rate": round(len(hits[k]) / len(years), 2)}
+            got = len(hits[k] & set(years))  # 分子分母用同一套年份，命中率不会超过 100%
+            out["seasons"][k] = {"name": name, "hits": got, "years": len(years), "rate": round(got / len(years), 2)}
     for s in sales:
         if s.get("status") not in ("upcoming", "ongoing"):
             continue
@@ -388,6 +413,11 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
                            "index": idx, "need_now": view["need"],
                            "need_sale": view["need_sale"], "active_batch": active, "level": "info", "lines": []}
     L = out["lines"]
+    try:
+        pl = events.plan()
+    except Exception:
+        log.exception("活动规划出错")
+        pl = None
     if sale:
         start = date.fromisoformat(sale["start_local"])
         deadline = start - timedelta(days=lead)
@@ -395,14 +425,21 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
         days_left = (deadline - date.today()).days
         out["days_to_deadline"] = days_left
         if sale["status"] == "ongoing":
-            L.append(f"{sale['name']}正在进行（到 {sale['end']}）。现在开始倒余额要 {lead} 天左右才到账，赶不上这次了，适合为下一次准备。")
+            L.append(f"{sale['name']}正在进行（到 {sale['end_local']}）。现在开始倒余额要 {lead} 天左右才到账，赶不上这次了，适合为下一次准备。")
             nxt = next((s for s in sales[1:] if s["status"] == "upcoming"), None)
             if nxt:
                 nd = date.fromisoformat(nxt["start_local"]) - timedelta(days=lead)
                 out["next_sale"], out["next_deadline"] = nxt, nd.isoformat()
-                L.append(f"下一次是{nxt['name']}（{nxt['start']} 开始），最晚 {nd:%m-%d} 前开始倒余额。")
+                L.append(f"下一次是{nxt['name']}（{nxt['start_local_time']} 开始），最晚 {nd:%m-%d} 前开始倒余额。")
         elif days_left > 14:
-            L.append(f"离{sale['name']}（{sale['start']} 开始）还有 {sale['days_to_start']} 天。最晚 {deadline:%m-%d} 前开始倒余额就来得及，现在不急。")
+            if pl and not pl.get("ok_before_deadline"):
+                out["level"] = "warn"
+                L.append(f"离{sale['name']}（{sale['start_local_time']} 开始）还有 {sale['days_to_start']} 天，最晚 {deadline:%m-%d} 前开始倒余额才赶得上；"
+                         "但在那之前开始的话，卖出都会碰上活动风险期，只能在“赶上大促”和“避开风险期”之间选一个。")
+            else:
+                first_ok = next((r["from"] for r in (pl or {}).get("ranges", []) if r.get("before_sale")), None)
+                tail = f"（避开风险期的话，{first_ok[5:]} 起开始比较合适）" if first_ok and first_ok > date.today().isoformat() else ""
+                L.append(f"离{sale['name']}（{sale['start_local_time']} 开始）还有 {sale['days_to_start']} 天。最晚 {deadline:%m-%d} 前开始倒余额就来得及{tail}。")
         elif days_left >= 0:
             out["level"] = "warn"
             L.append(f"离{sale['name']}还有 {sale['days_to_start']} 天，最晚 {deadline:%m-%d} 前要开始倒余额（保护期 {prot} 天 + 准备 {BUFFER_DAYS} 天）。")
@@ -418,17 +455,15 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             L.append(f"挂刀比例现在比 30 天平均高 {idx['vs_avg']:.3f}；时间宽裕的话可以再等等。")
     if view["need_sale"] > 0:
         L.append(f"按史低估算，大促前还需要倒约 ¥{view['need_sale']:.0f}（按现价算是 ¥{view['need']:.0f}）。")
-    # 活动风险期：今天开始一批的话，卖出那几天会不会碰上 Major、大促前抛售等
-    try:
-        chk = events.check_start(date.today(), prot)
+    # 活动风险期：今天开始一批的话，卖出那几天会不会碰上 Major、大促前抛售等（和看板用同一份结论）
+    chk = (pl or {}).get("today_check")
+    if chk:
         if chk["risks"]:
             out["risks_today"] = chk["risks"]
             if out["level"] == "info":
                 out["level"] = "warn"
             L.append(f"不过今天开始的话，{chk['sell_from'][5:]}–{chk['sell_to'][5:]} 卖出正好碰上"
                      + "、".join(r["name"] for r in chk["risks"]) + "的风险期，卖出价可能被压低。合适的开始日期见总览的“活动与挂刀周期”。")
-    except Exception:
-        pass
     target_sale = out.get("next_sale") if (sale and sale["status"] == "ongoing") else sale
     if active:
         arr = batch_arrival(active, prot)
@@ -437,8 +472,10 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             start = date.fromisoformat(target_sale["start_local"])
             arr["sale"] = target_sale["name"]
             arr["in_time"] = date.fromisoformat(arr["eta"]) <= start
+            act_risks = ((pl or {}).get("active") or {}).get("risks") or []
+            risk_tail = f"不过卖出那几天碰上{'、'.join(act_risks)}的风险期，到手可能少一些。" if act_risks else ""
             if arr["in_time"]:
-                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}，赶得上{target_sale['name']}。")
+                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}，赶得上{target_sale['name']}。{risk_tail}")
                 if view["need_sale"] > 0:
                     rest = view["need_sale"] - arr["net"]
                     L.append("算上这批到账，大促前的余额已经够了，不用再开新批次。" if rest <= 0
@@ -446,7 +483,7 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             else:
                 if out["level"] == "info":
                     out["level"] = "warn"
-                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 才到账，赶不上{target_sale['name']}（{target_sale['start']} 开始）。"
+                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 才到账，赶不上{target_sale['name']}（{target_sale['start_local_time']} 开始）。"
                          "想在大促里用，可以提前结束这批，或者大促期间先用钱包里已有的余额。")
         else:
             L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}。")
@@ -531,6 +568,12 @@ def purchase_order(view: dict[str, Any], arrival: dict[str, Any] | None,
         if r["fits"]:
             left_now -= r["cost"]
     left_sale = left_now + incoming
+    # “现在买”但钱包放不下的：大促时有到账的余额，价格也只会更低，放进大促池再试一次
+    for r in now:
+        if not r["fits"] and left_sale >= r["cost"] - 0.001:
+            r["pool"], r["fits"] = "sale", True
+            r["why"] += "；钱包现在不够，等到账后再买"
+            left_sale -= r["cost"]
     for r in later + unknown:
         r["cost"] = round(r["est"] if r["when"] == "sale" else r["price"], 2)
         r["pool"] = "sale"
@@ -558,7 +601,7 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
         g["at_low"] = bool(low is not None and p and p <= low + 0.001)
         g["below_target"] = bool(g["target_price"] and p and p <= g["target_price"] + 0.001)
         g["sale_est"] = round(min(p, low) if (low is not None and p) else p, 2)
-        g["reviews_label"] = market.review_label(g.get("reviews_pct"), g.get("reviews_total")) if g.get("reviews_total") else None
+        g["reviews_label"] = review_label_of(g)
         g["reviews_tier"] = market.REVIEW_TIERS.get(g["reviews_label"] or "", "none")
     total = round(sum(g["price"] or 0 for g in items), 2)
     sale_total = round(sum(g["sale_est"] for g in items), 2)

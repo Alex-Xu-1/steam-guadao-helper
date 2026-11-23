@@ -681,9 +681,9 @@ def steam_reviews(appid: int) -> dict[str, Any] | None:
         s = (data or {}).get("query_summary") if isinstance(data, dict) and data.get("success") == 1 else None
         if s and s.get("total_reviews"):
             total = int(s["total_reviews"])
-            pct = round(int(s.get("total_positive") or 0) * 100 / total) if total else None
-            # appreviews 返回的分级是英文或按语言的文字；统一按官方规则给出中文标签
-            return {"desc": review_label(pct, total), "pct": pct, "total": total, "source": "Steam"}
+            raw = int(s.get("total_positive") or 0) * 100 / total
+            # 分级按原始比例算（79.6% 是多半好评，不能四舍五入成 80 变成特别好评）；显示时再取整
+            return {"desc": review_label(raw, total), "pct": round(raw), "total": total, "source": "Steam"}
     except (FetchError, ValueError):
         pass  # 返回的是网页（被跳转）或请求失败
     url = APP_DETAILS + "?" + urllib.parse.urlencode({"appids": appid, "filters": "recommendations"})

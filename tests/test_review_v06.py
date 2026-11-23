@@ -77,7 +77,9 @@ class B2B3B11WishTests(unittest.TestCase):
         con.commit()
         o = wish.purchase_order(wish.wishlist_view(with_advice=False), {"net": 300, "in_time": True, "eta": "2026-12-01"}, None)
         r = o["rows"][0]
-        self.assertEqual((r["when"], r["fits"]), ("now", False))  # 钱包是 0，在途的钱现在用不了
+        # 钱包是 0：在途的钱现在用不了，所以不算“现在买得起”；v0.7 起它会挪到大促时用到账余额买
+        self.assertEqual((r["when"], r["pool"], r["fits"]), ("now", "sale", True))
+        self.assertIn("等到账后再买", r["why"])
         self.assertEqual(o["incoming"], 300)
 
     def test_unknown_low_is_its_own_group(self):
