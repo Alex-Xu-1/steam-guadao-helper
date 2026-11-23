@@ -164,7 +164,7 @@ async function route() {
     if (S.page === "overview") { await loadDash(); S.advice = await api("advice").catch(() => null); S.events = await api("events").catch(() => null); }
     if (S.page === "batch") await loadBatch();
     if (S.page === "ledger") S.ledger = await api("ledger");
-    if (S.page === "market") { S.index = await api("index", { days: S.indexDays }); S.events = await api("events").catch(() => null); }
+    if (S.page === "market") { S.index = await api("index", { days: S.indexDays }); S.events = await api("events").catch(() => null); S.histStatus = await api("history").catch(() => null); }
     if (S.page === "wishlist") { S.wish = await api("wishlist"); S.sales = await api("sales"); }
     if (S.page === "setup") { S.blacklist = await api("blacklist"); S.backups = await api("backup").catch(() => null); }
     if (S.page === "setup" || !S.cfg) S.cfg = await api("config");
@@ -591,16 +591,19 @@ function pMarket() {
       <div class="row"><select id="scanLimit">${[[15, "约 1 分钟"], [25, "约 1.5 分钟"], [40, "约 2.5 分钟"]].map(([v, t]) => `<option value="${v}" ${Number((S.cfg && S.cfg.scan_limit) || 25) === v ? "selected" : ""}>复核 ${v} 件（${t}）</option>`).join("")}</select>
       <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "扫描中…" : "扫描"}</button></div></div>
     ${indexCard()}
+    ${S.histStatus ? `<p class="small muted">价格历史（用于“周波动 / 30 天”和以后的风险评估）：候选池 ${S.histStatus.pool} 件，已有 ${S.histStatus.have} 件，待更新 ${S.histStatus.due} 件。${S.histStatus.due ? `后台每 ${Math.round(S.histStatus.gap / 60)} 分钟取一件${S.histStatus.next_in > 90 ? `，下一件约 ${Math.round(S.histStatus.next_in / 60)} 分钟后` : ""}。` : ""}${S.histStatus.last_error ? ` <span class="ratio-meh">${esc(S.histStatus.last_error)}</span>` : ""}</p>` : ""}
     <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
     ${s.prog ? progressBar(s.prog) : ""}
     ${s.rows === null ? (s.running ? "" : `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>`) : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
     ${s.rows.some((r) => r.unverified) ? `<p class="note">带 * 的饰品因为 Steam 限流没能实时复核，用的是 SkinPan 的数据（成交量为估计值），下单前请在 Steam 市场页看一眼。</p>` : ""}
-    <div class="tablewrap"><table><thead><tr><th></th><th>饰品</th><th class="r">第三方价</th><th class="r">Steam 保守价</th><th class="r">到手</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">7 日走势</th><th>查看</th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th></th><th>饰品</th><th class="r">第三方价</th><th class="r">Steam 保守价</th><th class="r">到手</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">7 日走势</th><th class="r" title="Steam 价格历史：近 90 天里每 7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r" title="Steam 成交中位价近 30 天的变化">30 天</th><th>查看</th></tr></thead><tbody>
     ${s.rows.map((r, i) => `<tr><td><input type="checkbox" data-pick="${i}" ${s.selected.has(i) ? "checked" : ""} aria-label="选择"></td>
       <td class="name">${esc(r.name_zh)}${r.unverified ? " *" : ""}<small>${esc(r.name)}</small></td>
       <td class="r num">${yuan(r.buy_cny)}</td><td class="r num">${yuan(r.steam_ref)}</td><td class="r num">${yuan(r.net_each_cny)}</td>
       <td class="r num ${ratioCls(r.verified_ratio)}">${r3(r.verified_ratio)}</td><td class="r num">${r.unverified ? "~" : ""}${r.steam_vol_24h ?? "—"}</td>
       <td class="r num">${(r.trend_change * 100).toFixed(1)}%</td>
+      <td class="r num ${r.hist && r.hist.sigma7 > 0.08 ? "ratio-bad" : ""}">${r.hist ? "±" + (r.hist.sigma7 * 100).toFixed(1) + "%" : `<span class="muted" title="还没有这件的价格历史，后台会慢慢补">—</span>`}</td>
+      <td class="r num">${r.hist && r.hist.trend30 != null ? (r.hist.trend30 >= 0 ? "+" : "") + (r.hist.trend30 * 100).toFixed(1) + "%" : "—"}</td>
       <td><div class="row"><button class="btn ghost sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn ghost sm" data-open="${esc(r.steam_url)}">Steam</button><button class="btn ghost sm" data-ban="${esc(r.name)}" data-ban-zh="${esc(r.name_zh)}" data-ban-scan="${i}">拉黑</button></div></td></tr>`).join("")}
     </tbody></table></div>
     <div class="row between"><p class="small muted">比例 = 第三方价 ÷ Steam 到手额；Steam 价取最低挂单价和 24h 成交中位价中较低的一个。</p>
@@ -1012,7 +1015,8 @@ function driftCard(d) {
       <div class="stat"><span>少到手</span><b class="${d.loss > 0 ? "ratio-bad" : "ratio-good"}">${yuan(d.loss)}</b></div>
       <div class="stat"><span>平均偏差</span><b class="${d.drift < 0 ? "ratio-meh" : "ratio-good"}">${pct(d.drift)}</b></div></div>
     <p class="small muted">计划到手 = 生成清单时按 Steam 价算的到手额；买到饰品后要等 7 天保护期才能卖，这期间价格的涨跌都体现在这里。
-      各批：${d.batches.map((b) => `第 ${b.batch} 批 <b class="mono">${pct(b.drift)}</b>`).join("　")}</p></div>`;
+      各批：${d.batches.map((b) => `第 ${b.batch} 批 <b class="mono">${pct(b.drift)}</b>${b.market != null ? `<span class="muted">（同期 Steam 市场 ${pct(b.market)}）</span>` : ""}`).join("　")}</p>
+    <p class="small muted">“同期 Steam 市场”是这些饰品在 Steam 上从建批次到卖出那天的成交中位价变化（有价格历史时才有）。到手偏差比市场跌得多，说明挂单价或卖出时机还有改进空间。</p></div>`;
 }
 
 function trackCard(tr) {

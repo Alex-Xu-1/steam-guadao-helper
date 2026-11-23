@@ -117,6 +117,34 @@ CREATE TABLE IF NOT EXISTS wishlist (
   updated_at TEXT,
   added_at TEXT NOT NULL
 );
+-- v0.8 阶段 3a：饰品价格历史（Steam 饰品页内嵌的公开数据，美元成交中位价 + 成交笔数，按天）
+CREATE TABLE IF NOT EXISTS item_history (
+  name TEXT NOT NULL,
+  day TEXT NOT NULL,
+  median_usd REAL,
+  purchases INTEGER,
+  PRIMARY KEY (name, day)
+);
+CREATE TABLE IF NOT EXISTS item_history_meta (
+  name TEXT PRIMARY KEY,
+  fetched_at TEXT,
+  points INTEGER,
+  first_day TEXT,
+  error TEXT
+);
+-- 每次复核记下的人民币价格快照（以后估计“第三方价/Steam 价”的走势用）
+CREATE TABLE IF NOT EXISTS item_prices (
+  name TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  buy_cny REAL,
+  steam_low REAL,
+  steam_median REAL,
+  volume INTEGER,
+  skinpan_ratio REAL,
+  verified_ratio REAL,
+  trend7 REAL
+);
+CREATE INDEX IF NOT EXISTS idx_item_prices_name ON item_prices(name, ts);
 """
 
 

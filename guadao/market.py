@@ -199,6 +199,7 @@ def steam_overview(name: str) -> dict[str, Any]:
 
 
 # Steam 限流时的冷却：第 1、2、3 次 429 分别等 60、120、180 秒后继续；再被限流就把剩下的标为“未复核”
+VOLUME_PREFILTER = 0.5   # SkinPan 成交活跃度低于“Steam 24h 成交量门槛”的一半就不复核
 STEAM_COOLDOWNS = (60, 120, 180)
 COOL_RESET_AFTER = 5      # 冷却后连续成功这么多次，冷却档位退回一档（零散的限流不累计到放弃）
 VERIFY_BUDGET = 10 * 60   # 一次复核最多花这么多秒（含冷却），超出后剩下的不再请求 Steam
@@ -208,19 +209,28 @@ _clock = time.time
 
 
 def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progress=None,
-           exclude: set[str] | None = None, enough: int | None = None) -> list[Candidate]:
+           exclude: set[str] | None = None, enough: int | None = None, target_net: float | None = None,
+           checked_out: list[Candidate] | None = None) -> list[Candidate]:
     """用 Steam 实时人民币价复核。保守价 = min(最低挂单价, 24h 中位成交价)。exclude 是黑名单里的饰品名。
 
     progress(i, n, 候选, 说明) —— 说明为空表示正常复核；限流冷却时是“Steam 限流，等待 N 秒”。
     enough：已经有这么多件通过筛选就提前结束（生成清单时用，扫描页不用）。
+    target_net：生成清单时的目标到手额；给了它时，“凑够”按能买到的到手额算（目标 ×1.5，且至少 enough 件）。
+    checked_out：传一个列表进来，复核过的所有饰品（不论是否通过）都会放进去，用来记价格快照。
     """
+    capacity = target_net * 1.5 if target_net else None
     lo_r, hi_r = cfg["min_ratio"], cfg["max_ratio"]
     exclude = exclude or set()
-    stats = {"候选": len(cands), "黑名单": 0, "7日跌幅过大": 0, "SkinPan比例不在区间": 0}
+    stats = {"候选": len(cands), "黑名单": 0, "7日跌幅过大": 0, "SkinPan比例不在区间": 0, "SkinPan成交量太低": 0}
+    # SkinPan 的成交活跃度和 Steam 24h 成交量基本是同一个量级（2026-11-23 实测 20 件，约 0.5–1.6 倍），
+    # 低于门槛一半的几乎都过不了成交量筛选，不必浪费 Steam 请求
+    vol_floor = cfg["min_steam_volume_24h"] * VOLUME_PREFILTER
     pool = []
     for c in cands:
         if c.name in exclude:
             stats["黑名单"] += 1
+        elif c.volume and c.volume < vol_floor:
+            stats["SkinPan成交量太低"] += 1
         elif c.trend_change <= -0.08:
             stats["7日跌幅过大"] += 1
         elif not (lo_r - 0.15 <= c.skinpan_ratio <= hi_r + 0.05):  # 先排除明显不在区间里的，减少请求
@@ -247,7 +257,7 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
                 and (c.steam_vol_24h or 0) >= cfg["min_steam_volume_24h"])
 
     for i, c in enumerate(pool, 1):
-        if enough and len(good) >= enough:
+        if enough and capacity is None and len(good) >= enough:
             log.info("已有 %d 件通过筛选，提前结束复核（跳过剩下 %d 件）", len(good), len(pool) - i + 1)
             break
         if progress:
@@ -303,7 +313,8 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
             log.warning("不再请求 Steam：%s。剩下的饰品用 SkinPan 数据（标“未复核”）", give_up)
         if ov is None:
             # 降级：用 SkinPan 记录的 Steam 价，成交量用 SkinPan 的活跃度估计
-            ov = {"low": c.skinpan_steam_cny, "median": None, "volume": int(c.volume * 3)}
+            # 成交量按 SkinPan 的活跃度算（实测和 Steam 24h 量同一量级；以前乘 3 会高估）
+            ov = {"low": c.skinpan_steam_cny, "median": None, "volume": int(c.volume)}
             c.notes.append("未复核")
             counts["未复核"] += 1
         else:
@@ -323,6 +334,14 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
         checked.append(c)
         if passes(c):
             good.append(c)
+            if capacity is not None:
+                # 这件饰品最多能买（日成交量 1/4）件，能贡献多少到手额
+                capacity -= max(1, (c.steam_vol_24h or 4) // 4) * (c.net_each_cny or 0)
+                if capacity <= 0 and len(good) >= (enough or 1):
+                    log.info("通过筛选的饰品已经够凑满目标（%d 件），提前结束复核", len(good))
+                    break
+    if checked_out is not None:
+        checked_out.extend(checked)
     out_ratio = sum(1 for c in checked if c.verified_ratio is not None and not lo_r <= c.verified_ratio <= hi_r)
     low_vol = sum(1 for c in checked if c.verified_ratio is not None and lo_r <= c.verified_ratio <= hi_r
                   and (c.steam_vol_24h or 0) < cfg["min_steam_volume_24h"])
@@ -330,6 +349,54 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
              "，".join(f"{k} {v}" for k, v in counts.items()), len(good), out_ratio, low_vol, _clock() - t_start)
     good.sort(key=lambda c: c.verified_ratio or 9)
     return good
+
+
+# ---------- 饰品价格历史（Steam 饰品页内嵌的公开数据） ----------
+
+LISTING_URL = "https://steamcommunity.com/market/listings/730/"
+
+
+def parse_price_history(html: str, name: str) -> list[dict[str, Any]]:
+    """从饰品页里取出价格历史。
+
+    新版饰品页把查询结果缓存内嵌在页面里，键是 ["market","pricehistory",730,<饰品名>]，
+    值里有 prices: [{time, price_median, purchases}, ...]（美元，较早的按天，最近几天按小时）。
+    页面里的这段 JSON 是转义过的字符串（\" 形式），所以按转义后的样子查找。找不到返回 []。
+    """
+    for enc in (json.dumps(name, ensure_ascii=False)[1:-1], json.dumps(name)[1:-1]):
+        key = '\\"queryKey\\":[\\"market\\",\\"pricehistory\\",730,\\"' + enc.replace('"', '\\"') + '\\"]'
+        k = html.find(key)
+        if k < 0:
+            continue
+        st = html.rfind('{\\"state\\":', 0, k)
+        seg = html[st:k] if st >= 0 else ""
+        m = re.search(r'\\"prices\\":(\[.*?\])', seg)
+        if not m:
+            return []
+        try:
+            raw = json.loads(m.group(1).replace('\\"', '"'))
+        except ValueError:
+            return []
+        out = []
+        for p in raw:
+            try:
+                out.append({"t": int(p["time"]), "median": float(p["price_median"]), "purchases": int(p.get("purchases") or 0)})
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+    return []
+
+
+def fetch_price_history(name: str) -> list[dict[str, Any]]:
+    """请求饰品页（约 4 MB，不登录、不带 Cookie）并解析价格历史。和价格接口共用 Steam 的限速。"""
+    url = LISTING_URL + urllib.parse.quote(name, safe="()")
+    from .net import get
+    html = get(url, min_interval=STEAM_INTERVAL, retries=0, timeout=40,
+               headers={"Accept": "text/html,application/xhtml+xml"}).decode("utf-8", "replace")
+    pts = parse_price_history(html, name)
+    if not pts:
+        raise FetchError(f"饰品页里没有找到价格历史：{name}", kind="badjson")
+    return pts
 
 
 # ---------- 购物清单 ----------

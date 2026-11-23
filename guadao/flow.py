@@ -42,7 +42,8 @@ def _row(r) -> dict[str, Any]:
 # ======================= 行情 =======================
 
 def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
-         progress: Callable[[int, int, str], None] | None = None, enough: int | None = None) -> list[dict[str, Any]]:
+         progress: Callable[[int, int, str], None] | None = None, enough: int | None = None,
+         target_net: float | None = None) -> list[dict[str, Any]]:
     cfg = cfg or load_config()
     limit = int(limit or cfg.get("scan_limit") or 25)
     log.info("扫描开始：平台 %s，单价 ¥%s–¥%s，复核 %d 件%s", cfg.get("buy_market"), cfg["min_price_cny"],
@@ -53,7 +54,14 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
         if progress:
             progress(i, n, f"{note}{PHASE_SEP}{c.name_zh}" if note else c.name_zh)
 
-    good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names(), enough=enough)
+    checked: list[market.Candidate] = []
+    good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names(), enough=enough,
+                         target_net=target_net, checked_out=checked)
+    try:
+        from . import history  # history 依赖 flow，放在函数里导入
+        history.record_prices(checked)
+    except Exception:
+        log.exception("记录价格快照失败")
     # 挂刀指数只用 Steam 实时复核过的比例：限流时降级用的 SkinPan 数据偏乐观，会把“好时机”的判断带偏
     verified = [c.verified_ratio for c in good if c.verified_ratio and "未复核" not in c.notes]
     if len(verified) >= MIN_INDEX_SAMPLES:
@@ -71,6 +79,11 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
         d["buff_url"] = market.buff_url(c.name)
         d["youpin_url"] = market.youpin_url(c.name)
         d["steam_url"] = market.steam_listing_url(c.name)
+        try:
+            from . import history
+            d["hist"] = history.stats(c.name)  # 有价格历史时：90 天波动、30 天走势（阶段 3a 只展示，不参与排序）
+        except Exception:
+            d["hist"] = None
         out.append(d)
     return out
 
@@ -101,7 +114,9 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     if used_engine != "hangdao":
         if candidates is None:
             # 生成清单时，通过筛选的饰品凑够每批种类数的 2 倍就够挑了，不必复核满
-            candidates = scan(cfg, progress=progress, enough=max(4, int(cfg.get("kinds_per_batch", 4)) * 2))
+            # 通过筛选的饰品凑够“目标到手 ×1.5 的可买容量”且至少每批种类数 ×2 件就停
+            candidates = scan(cfg, progress=progress, enough=max(4, int(cfg.get("kinds_per_batch", 4)) * 2),
+                              target_net=target * (1 + cfg.get("pad_percent", 8) / 100))
         banned = blacklist_names()
         good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
         good, demoted = rank_by_track(good)
@@ -967,14 +982,24 @@ def drift_stats() -> dict[str, Any]:
     tot_plan = tot_net = 0.0
     for b in con.execute("SELECT id FROM batches WHERE status='done' ORDER BY id").fetchall():
         plan = net = 0.0
+        mk_w = mk_sum = 0.0
+        from . import history
+        brow = ledger.get_batch(con, b["id"])
         for l in ledger.batch_lines(con, b["id"]):
             sold = l["sold_qty"] or 0
             if sold and l["net_total"] and l["plan_net_each"]:
                 plan += l["plan_net_each"] * sold
                 net += l["net_total"]
+                # 同期市场涨跌：这件饰品在 Steam 上从建批次到卖出那天的成交中位价变化（有价格历史时）
+                mv = history.move(l["name"], brow["created_at"], l["sold_at"] or brow["done_at"] or brow["created_at"])
+                if mv is not None:
+                    w = l["plan_net_each"] * sold
+                    mk_sum += mv * w
+                    mk_w += w
         if plan:
             per.append({"batch": b["id"], "plan_net": round(plan, 2), "net": round(net, 2),
-                        "loss": round(plan - net, 2), "drift": round(net / plan - 1, 4)})
+                        "loss": round(plan - net, 2), "drift": round(net / plan - 1, 4),
+                        "market": round(mk_sum / mk_w, 4) if mk_w else None})
             tot_plan += plan
             tot_net += net
     return {"batches": per, "plan_net": round(tot_plan, 2), "net": round(tot_net, 2),

@@ -14,7 +14,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, backup, diag, events, flow, market, ui, wish
+from . import __version__, backup, diag, events, flow, history, market, ui, wish
 from . import log as logmod
 from .log import log
 from .net import FetchError
@@ -212,6 +212,10 @@ class App:
             if sub == "delete":
                 return wish.delete_sale(int(body["id"]))
             return events.list_events(include_past=True)
+        if head == "history":
+            if len(parts) > 1 and parts[1] == "stats":
+                return history.stats(str(query.get("name", "")))
+            return history.status()
         if head == "events":
             try:
                 days = int(query.get("days", events.HORIZON))
@@ -348,7 +352,7 @@ class App:
             if self.restoring:
                 continue  # 正在从备份恢复账本，这一轮后台任务跳过
             # 每项任务单独处理异常：一项出错不影响其他几项
-            for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick, self.basket_tick, self.backup_tick):
+            for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick, self.basket_tick, self.backup_tick, self.history_tick):
                 try:
                     task()
                 except Exception:
@@ -367,6 +371,10 @@ class App:
     def unlock_tick(self) -> None:
         for bid in flow.check_unlocks():
             self.notify("unlock", "挂刀助手", f"第 {bid} 批已过交易保护期，可以上架了", batch=bid)
+
+    def history_tick(self) -> None:
+        """价格历史：每次最多取一件饰品的历史，自己控制节奏（饰品页限流很严）。"""
+        history.tick()
 
     BACKUP_CHECK = 60 * 60
 

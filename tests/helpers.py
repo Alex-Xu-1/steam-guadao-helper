@@ -62,6 +62,8 @@ def isolate(test_case, steamid="76561190000000000"):
     for (mod, name), val in saved.items():
         test_case.addCleanup(setattr, mod, name, val)
     market._sleep = lambda seconds: None  # 限流冷却不真的等
+    from guadao import history
+    history._state.update(next_at=0.0, backoff=0.0, last_error="", last_name="", last_ok="")
     # 日志写到临时目录；测试结束先关文件再删目录
     log.setup(d / "logs")
     test_case.addCleanup(log.shutdown)
