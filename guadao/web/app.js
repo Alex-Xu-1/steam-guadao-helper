@@ -163,7 +163,7 @@ async function route() {
   try {
     if (S.page === "overview") { await loadDash(); S.advice = await api("advice").catch(() => null); S.events = await api("events").catch(() => null); }
     if (S.page === "batch") await loadBatch();
-    if (S.page === "ledger") S.ledger = await api("ledger");
+    if (S.page === "ledger") { S.ledger = await api("ledger"); S.btStatus = await api("backtest").catch(() => null); }
     if (S.page === "market") { S.index = await api("index", { days: S.indexDays }); S.events = await api("events").catch(() => null); S.histStatus = await api("history").catch(() => null); }
     if (S.page === "wishlist") { S.wish = await api("wishlist"); S.sales = await api("sales"); }
     if (S.page === "setup") { S.blacklist = await api("blacklist"); S.backups = await api("backup").catch(() => null); }
@@ -602,7 +602,8 @@ function pMarket() {
       <td class="r num">${yuan(r.buy_cny)}</td><td class="r num">${yuan(r.steam_ref)}</td><td class="r num">${yuan(r.net_each_cny)}</td>
       <td class="r num ${ratioCls(r.verified_ratio)}">${r3(r.verified_ratio)}</td><td class="r num">${r.unverified ? "~" : ""}${r.steam_vol_24h ?? "—"}</td>
       <td class="r num">${(r.trend_change * 100).toFixed(1)}%</td>
-      <td class="r num ${r.hist && r.hist.sigma7 > 0.08 ? "ratio-bad" : ""}">${r.hist ? "±" + (r.hist.sigma7 * 100).toFixed(1) + "%" : `<span class="muted" title="还没有这件的价格历史，后台会慢慢补">—</span>`}</td>
+      ${(() => { const sg = r.hist ? r.hist.sigma7 : r.trend_sigma7; const src = r.hist ? "Steam 价格历史（近 90 天）" : "SkinPan 近 7 天走势";
+        return `<td class="r num ${sg > 0.08 ? "ratio-bad" : ""}" title="${sg != null ? "来源：" + src : "暂无数据"}">${sg != null ? "±" + (sg * 100).toFixed(1) + "%" : "—"}</td>`; })()}
       <td class="r num">${r.hist && r.hist.trend30 != null ? (r.hist.trend30 >= 0 ? "+" : "") + (r.hist.trend30 * 100).toFixed(1) + "%" : "—"}</td>
       <td><div class="row"><button class="btn ghost sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn ghost sm" data-open="${esc(r.steam_url)}">Steam</button><button class="btn ghost sm" data-ban="${esc(r.name)}" data-ban-zh="${esc(r.name_zh)}" data-ban-scan="${i}">拉黑</button></div></td></tr>`).join("")}
     </tbody></table></div>
@@ -993,6 +994,7 @@ function pLedger() {
       <button class="btn" data-act="export">导出 Excel 和 CSV 并在访达中显示</button></div>
     ${driftCard(L.drift)}
     ${trackCard(L.track)}
+    ${backtestCard()}
     ${L.batches.length ? L.batches.map((b) => `<details class="batch" ${S.batch && S.batch.id === b.id ? "open" : ""}><summary>
         <b>第 ${b.id} 批</b><span class="muted">${esc(b.created_at.slice(0, 16))} · 目标 ${yuan(b.target_cny)}</span>
         <span class="tag ${b.status === "done" ? "auto" : b.status === "cancelled" ? "grey" : "manual"}">${esc(b.status_zh)}</span>
@@ -1017,6 +1019,24 @@ function driftCard(d) {
     <p class="small muted">计划到手 = 生成清单时按 Steam 价算的到手额；买到饰品后要等 7 天保护期才能卖，这期间价格的涨跌都体现在这里。
       各批：${d.batches.map((b) => `第 ${b.batch} 批 <b class="mono">${pct(b.drift)}</b>${b.market != null ? `<span class="muted">（同期 Steam 市场 ${pct(b.market)}）</span>` : ""}`).join("　")}</p>
     <p class="small muted">“同期 Steam 市场”是这些饰品在 Steam 上从建批次到卖出那天的成交中位价变化（有价格历史时才有）。到手偏差比市场跌得多，说明挂单价或卖出时机还有改进空间。</p></div>`;
+}
+
+function backtestCard() {
+  const st = S.btStatus, R = S.btResult;
+  if (!st) return "";
+  const need = st.needed + 8;
+  const pct = Math.min(100, Math.round(st.days / need * 100));
+  return `<div class="card"><div class="row between"><h2>选饰品回测</h2>
+      <button class="btn" data-act="backtest-run" ${S.busy ? "disabled" : ""}>运行回测</button></div>
+    <p class="small muted">程序每小时记一次 SkinPan 的第三方价、Steam 到手和 7 天走势（不碰 Steam），用来回放“那天按某种排序挑饰品，8 天后实际到手多少”，比较现在的排序和风险调整排序。回测通过、你批准后才会改变选饰品的方式。</p>
+    <div class="progress"><i style="width:${pct}%"></i></div>
+    <p class="small">已积累 <b>${st.days}</b> 天（${st.items || 0} 种饰品，${(st.rows || 0).toLocaleString()} 条快照）；需要至少 ${need} 天出第一份结果，${st.good + 8} 天以上更可靠。${st.last_error ? ` <span class="ratio-meh">上次记录失败：${esc(st.last_error)}</span>` : ""}</p>
+    ${R ? `<div class="note ${R.better ? "ok" : ""}">${esc(R.verdict)}</div>
+      ${R.strategies.length ? `<div class="tablewrap"><table><thead><tr><th>排序方式</th><th class="r">决策日</th><th class="r">计划比例</th><th class="r">8 天后实际比例</th><th class="r">平均到手变化</th><th class="r">最差一次</th><th class="r">亏 5% 以上</th></tr></thead><tbody>
+      ${R.strategies.map((r, i) => `<tr${R.best === r.name ? ' class="done"' : ""}><td>${esc(r.name)}</td><td class="r num">${r.n}</td><td class="r num">${r3(r.plan_ratio)}</td>
+        <td class="r num ${ratioCls(r.real_ratio)}">${r3(r.real_ratio)}</td><td class="r num">${(r.drift * 100).toFixed(1)}%</td>
+        <td class="r num">${(r.worst_drift * 100).toFixed(1)}%</td><td class="r num">${(r.loss_rate * 100).toFixed(0)}%</td></tr>`).join("")}</tbody></table></div>
+      <p class="small muted">比例越低越好。k 是“波动扣分”的力度：有效比例 = 比例 ÷ (1 + 预期涨跌 − k × 7 天波动)。</p>` : ""}` : ""}</div>`;
 }
 
 function trackCard(tr) {
@@ -1502,6 +1522,10 @@ const ACTIONS = {
     setTimeout(() => toast("填好目标余额，点“生成购物清单”，会直接使用这些扫描结果"), 300);
   },
   async "pc-reset"() { if (S.pc) S.pc.zoom = null; rerenderPriceChart(); },
+  async "backtest-run"() {
+    S.busy = { label: "回测中" }; render();
+    try { S.btResult = await runJob(api("backtest/run", {})); } finally { S.busy = false; render(); }
+  },
   async "logs-export"() {
     const r = await api("logs/export", { reveal: true });
     toast("已导出 " + r.name + "，已在访达中显示");

@@ -145,6 +145,22 @@ CREATE TABLE IF NOT EXISTS item_prices (
   trend7 REAL
 );
 CREATE INDEX IF NOT EXISTS idx_item_prices_name ON item_prices(name, ts);
+-- v0.9 阶段 3b：SkinPan 每小时快照（美元；买入价、Steam 价、到手、比例、成交量、7 天走势和波动），回测用
+CREATE TABLE IF NOT EXISTS skinpan_snapshots (
+  ts TEXT NOT NULL,
+  name TEXT NOT NULL,
+  market TEXT,
+  pay_usd REAL,
+  sale_usd REAL,
+  net_usd REAL,
+  ratio REAL,
+  volume REAL,
+  change7 REAL,
+  sigma7 REAL,
+  src TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_snap_name ON skinpan_snapshots(name, ts);
+CREATE INDEX IF NOT EXISTS idx_snap_ts ON skinpan_snapshots(ts);
 """
 
 

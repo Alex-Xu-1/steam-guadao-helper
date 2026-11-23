@@ -42,6 +42,7 @@ class Candidate:
     volume: float                # SkinPan 的成交活跃度
     liquidity: str
     trend_change: float
+    trend_sigma7: float | None = None   # SkinPan 7 天走势算出的 7 天波动率（阶段 3b 用）
     steam_low_cny: float | None = None
     steam_median_cny: float | None = None
     steam_vol_24h: int | None = None
@@ -142,40 +143,62 @@ def steam_listing_url(name: str) -> str:
 
 # ---------- SkinPan 候选 ----------
 
+def skinpan_query(cfg: dict[str, Any], fx: float | None = None) -> dict[str, Any]:
+    fx = fx or fx_usd_cny()
+    return {"markets": cfg.get("buy_market", "buff163"), "liquidity": "high",
+            "priceMin": int(cfg["min_price_cny"] / fx * 100), "priceMax": int(cfg["max_price_cny"] / fx * 100),
+            "sort": "ratio.asc"}
+
+
+def skinpan_rows(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> list[dict[str, Any]]:
+    """SkinPan 原始行（美元分）。缓存 15 分钟：扫描、市场基准、快照共用同一份数据。"""
+    q = {**skinpan_query(cfg), "size": size}
+    out: list[dict[str, Any]] = []
+    for page in range(pages):
+        qq = dict(q, page=page) if page else q
+        data = get_json(SKINPAN_API + "?" + urllib.parse.urlencode(qq), cache_seconds=15 * 60, min_interval=1.0)
+        rows = data.get("rows", []) if isinstance(data, dict) else []
+        out.extend(rows)
+        if len(rows) < size:
+            break
+    return out
+
+
+def trend_sigma7(points: list[float] | None) -> float | None:
+    """SkinPan 7 天走势（56 个点，每 3 小时一个，相对现价）→ 7 天波动率估计：3 小时对数收益的标准差 × √56。"""
+    pts = [p for p in (points or []) if isinstance(p, (int, float)) and p > 0]
+    if len(pts) < 20:
+        return None
+    rets = [math.log(b / a) for a, b in zip(pts, pts[1:])]
+    m = sum(rets) / len(rets)
+    var = sum((r - m) ** 2 for r in rets) / len(rets)
+    return round(math.sqrt(var) * math.sqrt(len(rets)), 4)
+
+
+def candidate_from_row(r: dict[str, Any], fx: float) -> Candidate:
+    trend = r.get("trend") or {}
+    return Candidate(
+        name=r["marketName"],
+        name_zh=r.get("nameZh") or r["marketName"],
+        market=r.get("market", ""),
+        buy_cny=round(float(r["pay"]) / 100 * fx, 2),
+        skinpan_steam_cny=round(float(r["sale"]) / 100 * fx, 2),
+        skinpan_ratio=round(float(r["ratio"]), 4),
+        volume=float(r.get("volume") or 0),
+        liquidity=r.get("liquidity") or "",
+        trend_change=float(trend.get("change") or 0),
+        trend_sigma7=trend_sigma7(trend.get("points")),
+    )
+
+
 def skinpan_candidates(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> list[Candidate]:
     fx = fx_usd_cny()
-    lo = int(cfg["min_price_cny"] / fx * 100)
-    hi = int(cfg["max_price_cny"] / fx * 100)
     out: list[Candidate] = []
-    for page in range(pages):
-        q = {
-            "markets": cfg.get("buy_market", "buff163"),
-            "liquidity": "high",
-            "priceMin": lo,
-            "priceMax": hi,
-            "sort": "ratio.asc",
-            "size": size,
-        }
-        if page:
-            q["page"] = page
-        data = get_json(SKINPAN_API + "?" + urllib.parse.urlencode(q), cache_seconds=15 * 60, min_interval=1.0)
-        for r in data.get("rows", []):
-            try:
-                out.append(Candidate(
-                    name=r["marketName"],
-                    name_zh=r.get("nameZh") or r["marketName"],
-                    market=r.get("market", ""),
-                    buy_cny=round(float(r["pay"]) / 100 * fx, 2),
-                    skinpan_steam_cny=round(float(r["sale"]) / 100 * fx, 2),
-                    skinpan_ratio=round(float(r["ratio"]), 4),
-                    volume=float(r.get("volume") or 0),
-                    liquidity=r.get("liquidity") or "",
-                    trend_change=float((r.get("trend") or {}).get("change") or 0),
-                ))
-            except (KeyError, TypeError, ValueError):
-                continue
-        if len(data.get("rows", [])) < size:
-            break
+    for r in skinpan_rows(cfg, pages, size):
+        try:
+            out.append(candidate_from_row(r, fx))
+        except (KeyError, TypeError, ValueError):
+            continue
     return out
 
 

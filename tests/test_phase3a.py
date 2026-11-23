@@ -109,8 +109,8 @@ class HistoryQueueTests(unittest.TestCase):
         market.fetch_price_history = lambda name: self.fetched.append(name) or daily(60)
         self.addCleanup(setattr, market, "fetch_price_history", market.fetch_price_history)
         self.assertEqual(history.tick(now=1000), "A")
-        self.assertIsNone(history.tick(now=1000 + 10))           # 不到 60 秒不取下一件
-        self.assertEqual(history.tick(now=1000 + 61), "B")
+        self.assertIsNone(history.tick(now=1000 + 10))           # 不到间隔不取下一件
+        self.assertEqual(history.tick(now=1000 + history.POLL_GAP + 1), "B")
         self.assertEqual(history.due(), [])                     # 一周内不再取
         self.assertEqual(history.status()["have"], 2)
 

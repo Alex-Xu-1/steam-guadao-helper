@@ -24,9 +24,9 @@ from .paths import load_config
 
 POOL_SIZE = 40
 REFRESH_DAYS = 7
-POLL_GAP = 60                 # 两页之间至少隔这么多秒
-BACKOFF_START = 30 * 60
-BACKOFF_MAX = 6 * 3600
+POLL_GAP = 600                # 两页之间至少隔这么多秒（饰品页限流很严，实测锁住后 25 分钟以上都没解）
+BACKOFF_START = 2 * 3600
+BACKOFF_MAX = 24 * 3600
 MIN_DAYS_FOR_STATS = 30
 
 _state = {"next_at": 0.0, "backoff": 0.0, "last_error": "", "last_name": "", "last_ok": ""}
