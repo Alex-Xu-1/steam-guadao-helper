@@ -24,11 +24,38 @@ class SnapshotAlertTests(unittest.TestCase):
         market.store_prices = lambda ids: {a: self.prices[a] for a in ids}
 
     def test_daily_throttle_and_history(self):
-        self.assertEqual(wish.snapshot_prices()["snapshotted"], 2)
-        self.assertEqual(wish.snapshot_prices()["snapshotted"], 0)          # 今天已经记过
+        # 加入愿望单时已经记了第一条，所以今天的自动快照不再重复
+        self.assertEqual(wish.snapshot_prices()["snapshotted"], 0)
         self.assertEqual(wish.snapshot_prices(force=True)["snapshotted"], 2)  # 手动刷新总会记
         n = ledger.connect().execute("SELECT COUNT(*) FROM price_history WHERE appid=1").fetchone()[0]
         self.assertEqual(n, 2)
+
+    def test_per_game_daily_check(self):
+        # 只有游戏甲今天有记录时，自动快照仍然会记游戏乙
+        con = ledger.connect()
+        con.execute("DELETE FROM price_history WHERE appid=2")
+        con.commit()
+        self.assertEqual(wish.snapshot_prices()["snapshotted"], 1)
+
+    def test_unavailable_does_not_zero_price(self):
+        self.prices[1] = {"price": 0.0, "initial": 0.0, "discount": 0, "free_or_unavailable": True}
+        r = wish.snapshot_prices(force=True)
+        self.assertEqual(r["snapshotted"], 1)  # 只记了游戏乙
+        v = wish.wishlist_view(with_advice=False)
+        self.assertEqual(next(g for g in v["items"] if g["appid"] == 1)["price"], 268.0)
+        zero = ledger.connect().execute("SELECT COUNT(*) FROM price_history WHERE appid=1 AND price=0").fetchone()[0]
+        self.assertEqual(zero, 0)
+
+    def test_add_during_sale_no_alert_and_merge(self):
+        flow.wishlist_add(3, "游戏丙", 50.0, 100.0)  # 加入时就在打折：不提醒
+        self.prices[3] = {"price": 50.0, "initial": 100.0, "discount": 50}
+        self.assertEqual(wish.snapshot_prices(force=True)["alerts"], [])
+        for a in range(10, 15):
+            flow.wishlist_add(a, f"游戏{a}", 100.0, 100.0)
+            self.prices[a] = {"price": 60.0, "initial": 100.0, "discount": 40}
+        alerts = wish.snapshot_prices(force=True)["alerts"]
+        self.assertEqual(len(alerts), 1)  # 5 个游戏同时开始打折，合并成一条
+        self.assertIn("5 个游戏正在打折", alerts[0])
 
     def test_discount_alert_once_then_reset(self):
         self.prices[1] = {"price": 187.6, "initial": 268.0, "discount": 30}
@@ -83,6 +110,33 @@ class ItadTests(unittest.TestCase):
         calls.clear()
         wish.sync_itad(force=True)
         self.assertEqual(calls, [])  # ITAD ID 已经存下来，不用再查
+
+    def test_sync_resilient_to_failures(self):
+        flow.update_config({"itad_key": "a" * 40})
+        con = ledger.connect()
+        con.execute("UPDATE wishlist SET itad_id='id-2', low_price=58.8 WHERE appid=2")
+        con.commit()
+
+        def lookup(appid, key):
+            if appid == 1:
+                raise market.FetchError("429")
+            return f"id-{appid}"
+        market.itad_lookup = lookup
+        market.itad_store_lows = lambda ids, key, refresh=False: {}  # 这次没返回游戏乙的史低
+        r = wish.sync_itad()
+        self.assertEqual(r["failed"], ["游戏甲"])
+        rows = {r["appid"]: r for r in ledger.connect().execute("SELECT * FROM wishlist")}
+        self.assertEqual(rows[2]["low_price"], 58.8)   # 旧史低保留
+        self.assertIsNone(rows[1]["low_updated"])      # 失败的明天还会重试
+        self.assertIsNotNone(rows[2]["low_updated"])
+
+        def boom(ids, key, refresh=False):
+            raise market.FetchError("网络错误")
+        market.itad_lookup = lambda appid, key: f"id-{appid}"
+        market.itad_store_lows = boom
+        r = wish.sync_itad(force=True)
+        self.assertIn("error", r)
+        self.assertEqual(ledger.connect().execute("SELECT itad_id FROM wishlist WHERE appid=1").fetchone()[0], "id-1")
 
     def test_parse_store_lows_and_history(self):
         orig_post, orig_get = market.post_json, market.get_json
@@ -142,7 +196,7 @@ class DetailPlayersReviewsTests(unittest.TestCase):
         market.steam_reviews = lambda a: calls.append(a) or {"desc": "特别好评", "pct": 94, "total": 884498}
         d = wish.game_detail(1)
         self.assertEqual(len(d["itad"]), 1)
-        self.assertEqual(len(d["snapshots"]), 1)
+        self.assertEqual(len(d["snapshots"]), 2)  # 加入时的一条 + 手动插入的一条
         self.assertEqual(d["game"]["players"], 7617)
         self.assertEqual(d["game"]["reviews_pct"], 94)
         self.assertTrue(d["itad_url"].endswith("id:g1/"))
@@ -190,6 +244,8 @@ class SalesAdviceTests(unittest.TestCase):
         for bad in [("", "2027-01-01", "2027-01-02"), ("x", "2027/01/01", "2027-01-02"), ("x", "2027-01-05", "2027-01-02")]:
             with self.assertRaises(flow.FlowError):
                 wish.save_sale(*bad)
+        with self.assertRaises(flow.FlowError):  # 编辑一条已经删掉的活动
+            wish.save_sale("冬季特卖", "2026-12-17", "2027-01-04", sale_id=99999)
 
     def _only_sale_in(self, days):
         con = ledger.connect()
@@ -204,6 +260,7 @@ class SalesAdviceTests(unittest.TestCase):
         self._only_sale_in(40)
         a = wish.advice()
         self.assertEqual(a["level"], "info")
+        self.assertEqual((a["protection_days"], a["buffer_days"], a["lead_days"]), (7, 2, 9))
         self.assertEqual(a["deadline"], (date.today() + timedelta(days=40 - 9)).isoformat())  # 7 天保护期 + 2 天准备
         self._only_sale_in(15)
         self.assertEqual(wish.advice()["level"], "warn")
@@ -247,6 +304,15 @@ class PurchaseConfigTests(unittest.TestCase):
             wish.mark_purchased(1, 10, 2.0)
         v = wish.mark_purchased(2, 98, None)  # 不是用挂刀余额买的
         self.assertIsNone(v["purchased"][0]["purchase_cash"])
+
+    def test_default_ratio_from_done_batches(self):
+        self.assertIsNone(wish.default_ratio())
+        con = ledger.connect()
+        bid = ledger.new_batch(con, 100, [{"name": "X", "name_zh": "X", "qty": 2, "buy_each": 40, "net_each": 50, "ratio": 0.8}])
+        l = ledger.batch_lines(con, bid)[0]
+        ledger.update_line(con, l["id"], bought_qty=2, buy_each=40, received_qty=2, sold_qty=2, net_total=100.0)
+        ledger.set_status(con, bid, "done", done_at=ledger.now())
+        self.assertEqual(wish.default_ratio(), 0.8)
 
     def test_itad_key_masked_and_validated(self):
         cfg = flow.update_config({"itad_key": "0123456789abcdef"})
@@ -326,6 +392,10 @@ class WishServerTests(unittest.TestCase):
     def test_wish_tick_notifies_once(self):
         prices = {1: {"price": 134.0, "initial": 268.0, "discount": 50}, 2: {"price": 98.0, "initial": 98.0, "discount": 0}}
         market.store_prices = lambda ids: {a: prices[a] for a in ids}
+        # 模拟“第二天”：把加入时记的今天的快照挪到昨天，后台检查才会重新取价格
+        con = ledger.connect()
+        con.execute("UPDATE price_history SET ts=?", ((datetime.now() - timedelta(days=1)).isoformat(sep=" ", timespec="seconds"),))
+        con.commit()
         self.assertEqual(len(self.app.wish_tick(force=True)), 1)
         self.assertEqual(self.app.wish_tick(force=True), [])
         self.assertEqual(len(self.sent), 1)

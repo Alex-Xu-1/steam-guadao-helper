@@ -566,7 +566,7 @@ function adviceCard(a, compact) {
       <div class="stat"><span>距离最晚日期</span><b>${a.days_to_deadline} 天</b></div>
       <div class="stat"><span>大促前还需倒（按史低）</span><b>${yuan(a.need_sale)}</b></div></div>` : ""}
     <div class="${cls}">${a.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
-    <p class="small muted">最晚日期 = 大促开始 − 交易保护期 ${a.lead_days - 2} 天 − 准备 2 天。${compact ? `<button class="btn link" data-go="wishlist">去愿望单</button>` : ""}</p></div>`;
+    <p class="small muted">最晚日期 = 大促开始 − 交易保护期 ${a.protection_days} 天 − 准备 ${a.buffer_days} 天。${compact ? `<button class="btn link" data-go="wishlist">去愿望单</button>` : ""}</p></div>`;
 }
 
 function stepChart(itad, snaps, low, current) {
@@ -608,7 +608,7 @@ function sparkLine(rows) {
 function wishDetailCard() {
   const D = S.wishDetail;
   if (!D) return "";
-  if (!D.data) return `<div class="card"><p class="muted">正在读取 ${esc(D.name || "")} 的价格历史、在线人数和评测…</p></div>`;
+  if (!D.data) return `<div class="card" id="wishDetail"><p class="muted">正在读取 ${esc(D.name || "")} 的价格历史、在线人数和评测…</p></div>`;
   const { game: g, itad, snapshots, players_history: ph } = D.data;
   const rv = g.reviews_total ? (g.reviews_pct != null ? `${esc(g.reviews_desc || "")} ${g.reviews_pct}%（${g.reviews_total.toLocaleString()} 篇）` : `${g.reviews_total.toLocaleString()} 篇评测`) : "—";
   const ratio = S.wish.default_ratio;
@@ -888,7 +888,7 @@ document.addEventListener("change", async (ev) => {
 
 async function openWishDetail(appid, name) {
   S.wishDetail = { appid, name, data: null }; render();
-  const el = $("#wishDetail") || $(".card:has(> p.muted)");
+  const el = $("#wishDetail");
   if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
   try {
     const data = await runJob(api("wishlist/detail", { appid }));

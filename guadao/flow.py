@@ -647,12 +647,19 @@ def wishlist_add(appid: int, name: str, price: float | None = None, initial: flo
     if price is None:
         p = market.store_prices([appid]).get(appid, {})
         price, initial = p.get("price"), p.get("initial")
+    price, initial = price or 0, initial or price or 0
+    discount = max(0, round((1 - price / initial) * 100)) if initial else 0
+    now = ledger.now()
     with _db_lock:
         con = _con()
-        con.execute("INSERT OR IGNORE INTO wishlist(appid,name,price,initial,discount,updated_at,added_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (int(appid), name, price or 0, initial or price or 0,
-                     round((1 - (price or 0) / initial) * 100) if initial else 0, ledger.now(), ledger.now()))
+        # 加入时已经在打折的，视为“已经看到过这次折扣”，不再弹打折通知（否则导入大促期间的愿望单会刷屏）
+        cur = con.execute("INSERT OR IGNORE INTO wishlist(appid,name,price,initial,discount,notified_discount,updated_at,added_at) "
+                          "VALUES (?,?,?,?,?,?,?,?)",
+                          (int(appid), name, price, initial, discount, discount, now, now))
+        if cur.rowcount:
+            # 第一条价格记录，价格曲线从加入这天开始
+            con.execute("INSERT INTO price_history(appid,ts,price,initial,discount,source) VALUES (?,?,?,?,?,'steam')",
+                        (int(appid), now, price, initial, discount))
         con.commit()
     return wishlist_data()
 

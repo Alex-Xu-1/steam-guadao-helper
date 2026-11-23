@@ -38,32 +38,40 @@ def itad_key() -> str:
 def snapshot_prices(force: bool = False, progress: Progress = None) -> dict[str, Any]:
     """给愿望单里没买的游戏记一次国区价格。每天自动一次；force=True（手动刷新）时总会记。返回新出现的提醒。"""
     items = _items()
-    if not items:
-        return {"snapshotted": 0, "alerts": []}
-    con = _con()
     if not force:
-        done = con.execute("SELECT COUNT(*) FROM price_history WHERE source='steam' AND substr(ts,1,10)=?",
-                           (_today(),)).fetchone()[0]
-        if done:
-            return {"snapshotted": 0, "alerts": [], "skipped": "今天已经记过"}
+        # 按游戏逐个判断：今天已经记过的跳过，当天新加入的游戏照样会被记录
+        done = {r[0] for r in _con().execute(
+            "SELECT DISTINCT appid FROM price_history WHERE source='steam' AND substr(ts,1,10)=?", (_today(),))}
+        items = [g for g in items if g["appid"] not in done]
+    if not items:
+        return {"snapshotted": 0, "alerts": [], "skipped": "今天都已经记过"}
     if progress:
         progress(0, 1, "查询 Steam 商店价格")
     prices = market.store_prices([i["appid"] for i in items])
-    now = ledger.now()
+    old = {g["appid"]: g for g in items}
+    now, n = ledger.now(), 0
     with flow._db_lock:
         con = _con()
         for a, p in prices.items():
+            # 商店接口偶尔对某个游戏返回失败（临时故障、下架、锁区），这时不能把原来有价格的游戏记成 ¥0
+            if p.get("free_or_unavailable") and (old.get(a, {}).get("price") or 0) > 0:
+                continue
             con.execute("UPDATE wishlist SET price=?, initial=?, discount=?, updated_at=? WHERE appid=?",
                         (p["price"], p["initial"], p["discount"], now, a))
             con.execute("INSERT INTO price_history(appid,ts,price,initial,discount,source) VALUES (?,?,?,?,?,'steam')",
                         (a, now, p["price"], p["initial"], p["discount"]))
+            n += 1
         con.commit()
-    return {"snapshotted": len(prices), "alerts": check_alerts()}
+    return {"snapshotted": n, "alerts": check_alerts()}
+
+
+MAX_SALE_ALERTS = 3  # 同一次检查里超过这么多个游戏开始打折时，合并成一条通知
 
 
 def check_alerts() -> list[str]:
     """打折、到目标价、到史低三类提醒。状态存在 wishlist 表里，同一次折扣只提醒一次，价格回升后重置。"""
     msgs: list[str] = []
+    sales: list[str] = []  # 打折提醒单独收集，太多时合并成一条
     with flow._db_lock:
         con = _con()
         for g in _items():
@@ -72,7 +80,7 @@ def check_alerts() -> list[str]:
                 continue
             disc = g["discount"] or 0
             if disc > 0 and disc != (g["notified_discount"] or 0):
-                msgs.append(f"{g['name']} 正在打折：-{disc}%，现价 ¥{price:.2f}")
+                sales.append(f"{g['name']} 正在打折：-{disc}%，现价 ¥{price:.2f}")
                 upd["notified_discount"] = disc
             elif disc == 0 and g["notified_discount"]:
                 upd["notified_discount"] = 0
@@ -94,7 +102,10 @@ def check_alerts() -> list[str]:
                 sets = ", ".join(f"{k}=?" for k in upd)
                 con.execute(f"UPDATE wishlist SET {sets} WHERE appid=?", (*upd.values(), g["appid"]))
         con.commit()
-    return msgs
+    if len(sales) > MAX_SALE_ALERTS:
+        names = "、".join(m.split(" 正在打折")[0] for m in sales[:MAX_SALE_ALERTS])
+        sales = [f"愿望单里有 {len(sales)} 个游戏正在打折：{names} 等，打开愿望单查看"]
+    return sales + msgs
 
 
 def set_alerts(appid: int, target_price: float | None, alert_on_low: bool) -> dict[str, Any]:
@@ -119,23 +130,45 @@ def sync_itad(force: bool = False, progress: Progress = None) -> dict[str, Any]:
     if not items:
         return {"updated": 0, "skipped": "今天已经更新过"}
     ids: dict[int, str] = {}
+    failed: list[str] = []
+    failed_ids: set[int] = set()
     for n, g in enumerate(items, 1):
         if progress:
             progress(n, len(items), f"查询史低{flow.PHASE_SEP}{g['name']}")
-        gid = g["itad_id"] or market.itad_lookup(g["appid"], key)
+        try:
+            gid = g["itad_id"] or market.itad_lookup(g["appid"], key)
+        except FetchError:
+            failed.append(g["name"])  # 这一个查不到就跳过，不影响其他游戏；明天再试
+            failed_ids.add(g["appid"])
+            continue
         if gid:
             ids[g["appid"]] = gid
-    lows = market.itad_store_lows(sorted(set(ids.values())), key, refresh=force) if ids else {}
+    try:
+        lows = market.itad_store_lows(sorted(set(ids.values())), key, refresh=force) if ids else {}
+    except FetchError as exc:
+        # 史低整体没查到：只保存新查到的 ITAD ID，不写更新时间，下次检查会重试
+        with flow._db_lock:
+            con = _con()
+            for a, gid in ids.items():
+                con.execute("UPDATE wishlist SET itad_id=? WHERE appid=?", (gid, a))
+            con.commit()
+        return {"updated": 0, "found": 0, "error": str(exc), "alerts": []}
     now = ledger.now()
     with flow._db_lock:
         con = _con()
         for g in items:
+            if g["appid"] in failed_ids:
+                continue
             gid = ids.get(g["appid"])
             low = lows.get(gid) if gid else None
-            con.execute("UPDATE wishlist SET itad_id=?, low_price=?, low_regular=?, low_cut=?, low_ts=?, low_updated=? WHERE appid=?",
-                        (gid, low and low["price"], low and low["regular"], low and low["cut"], low and low["ts"], now, g["appid"]))
+            if low:
+                con.execute("UPDATE wishlist SET itad_id=?, low_price=?, low_regular=?, low_cut=?, low_ts=?, low_updated=? WHERE appid=?",
+                            (gid, low["price"], low["regular"], low["cut"], low["ts"], now, g["appid"]))
+            else:
+                # 这次没有史低记录时保留以前的史低，只更新 ID 和检查时间
+                con.execute("UPDATE wishlist SET itad_id=?, low_updated=? WHERE appid=?", (gid, now, g["appid"]))
         con.commit()
-    return {"updated": len(items), "found": len(lows), "alerts": check_alerts()}
+    return {"updated": len(items) - len(failed), "found": len(lows), "failed": failed, "alerts": check_alerts()}
 
 
 # ======================= A4 / B2 / B3 单个游戏详情 =======================
@@ -250,7 +283,10 @@ def save_sale(name: str, start: str, end: str, sale_id: int | None = None, note:
     with flow._db_lock:
         con = _con()
         if sale_id:
-            con.execute("UPDATE sale_calendar SET name=?, start=?, end=?, note=? WHERE id=?", (name, start, end, note, int(sale_id)))
+            cur = con.execute("UPDATE sale_calendar SET name=?, start=?, end=?, note=? WHERE id=?",
+                              (name, start, end, note, int(sale_id)))
+            if cur.rowcount == 0:
+                raise flow.FlowError("这条活动已经不存在了，请重新添加")
         else:
             con.execute("INSERT INTO sale_calendar(name,start,end,note) VALUES (?,?,?,?)", (name, start, end, note or "手动添加"))
         con.commit()
@@ -270,17 +306,19 @@ def delete_sale(sale_id: int) -> list[dict[str, Any]]:
 BUFFER_DAYS = 2  # 下单、收货、上架、等成交大约要 1–2 天，加在保护期之外
 
 
-def advice() -> dict[str, Any]:
-    """结合下一个大促、交易保护期、挂刀指数、当前批次和愿望单缺口，给出倒余额的建议。"""
+def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
+    """结合下一个大促、交易保护期、挂刀指数、当前批次和愿望单缺口，给出倒余额的建议。
+    view 是已经算好的 wishlist_view，传进来可以避免重复计算。"""
     cfg = load_config()
     prot = int(cfg.get("protection_days") or 7)
     lead = prot + BUFFER_DAYS
     sales = [s for s in list_sales() if s["status"] in ("upcoming", "ongoing")]
     sale = sales[0] if sales else None
     idx = flow.index_data(30)["stats"]
-    view = wishlist_view(with_advice=False)
+    view = view or wishlist_view(with_advice=False)
     active = flow.active_batch_id()
-    out: dict[str, Any] = {"sale": sale, "lead_days": lead, "index": idx, "need_now": view["need"],
+    out: dict[str, Any] = {"sale": sale, "lead_days": lead, "protection_days": prot, "buffer_days": BUFFER_DAYS,
+                           "index": idx, "need_now": view["need"],
                            "need_sale": view["need_sale"], "active_batch": active, "level": "info", "lines": []}
     L = out["lines"]
     if sale:
@@ -340,7 +378,7 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
         "default_ratio": default_ratio(),
     }
     if with_advice:
-        out["advice"] = advice()
+        out["advice"] = advice(out)
     return out
 
 
@@ -352,7 +390,11 @@ def default_ratio() -> float | None:
         s = ledger.batch_summary(con, r["id"])
         if s["ratio"]:
             return s["ratio"]
-    return flow.dashboard()["totals"]["ratio"]
+    # 累计比例：所有已完成批次里，已卖部分成本 ÷ 到手余额（只用一条 SQL，不调用 dashboard）
+    r = con.execute(
+        "SELECT SUM(COALESCE(l.buy_each,0)*COALESCE(l.sold_qty,0)), SUM(COALESCE(l.net_total,0)) "
+        "FROM lines l JOIN batches b ON b.id=l.batch_id WHERE b.status='done'").fetchone()
+    return round(r[0] / r[1], 4) if r and r[1] else None
 
 
 def mark_purchased(appid: int, price: float, ratio: float | None) -> dict[str, Any]:
