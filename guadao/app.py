@@ -1,9 +1,10 @@
-"""图形界面启动器：启动本地服务，并用 Chrome 的独立应用窗口打开界面。
+"""图形界面启动器：启动本地服务。
 
-    python3 -m guadao.app            # 或双击 挂刀助手.app
-    python3 -m guadao.app --no-window  # 只启动服务，打印地址（调试用）
+    python3 -m guadao.app              # 用 Chrome 独立窗口打开（没有原生 App 时的备用方式）
+    python3 -m guadao.app --no-window  # 只启动服务并打印地址；原生 挂刀助手.app 就是这样调用的
 
-关掉窗口约 3 分钟后，后台进程自动退出。重复启动时，会直接打开已经在运行的那个实例。
+原生 App（scripts/macos/GuadaoApp.swift）退出时会结束服务；Chrome 窗口方式下，关掉窗口约 3 分钟后服务自动退出。
+重复启动时，会直接连上已经在运行的那个实例。
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.request
@@ -75,12 +77,18 @@ def existing_instance() -> str | None:
     return None
 
 
+def _on_sigterm(signum, frame) -> None:
+    """原生 Mac App 退出时会给服务发 SIGTERM；转成 KeyboardInterrupt，让服务正常收尾、清理锁文件。"""
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="guadao.app")
     ap.add_argument("--no-window", action="store_true", help="只启动服务，不打开窗口")
     ap.add_argument("--port", type=int, default=0)
     args = ap.parse_args(argv)
     ensure_dirs()
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     url = existing_instance()
     if url:

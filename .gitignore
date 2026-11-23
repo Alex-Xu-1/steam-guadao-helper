@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 .DS_Store
 挂刀助手.app/
+build/

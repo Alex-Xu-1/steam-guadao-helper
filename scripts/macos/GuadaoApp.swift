@@ -1,0 +1,250 @@
+// 挂刀助手 · 原生 macOS 外壳
+//
+// 一个很薄的 Cocoa 程序：启动本地 Python 服务（python3 -m guadao.app --no-window），
+// 读到它打印的地址后，在系统自带的 WKWebView 窗口里打开界面。
+// 这样 App 有自己的程序坞图标、⌘Q 退出、关闭窗口即退出，并且不依赖 Chrome。
+//
+// 编译：bash scripts/build_mac_app.sh（会把它编进 挂刀助手.app/Contents/MacOS/）
+
+import Cocoa
+import WebKit
+
+struct LaunchConfig: Decodable {
+    let python: String
+    let root: String
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+    var window: NSWindow!
+    var webView: WKWebView!
+    var server: Process?
+    var appURL: URL?
+    var logHandle: FileHandle?
+    var outputBuffer = ""
+    let statusLabel = NSTextField(labelWithString: "正在启动挂刀助手…")
+
+    // ---------- 生命周期 ----------
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        buildWindow()
+        startServer()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // 只结束自己启动的服务；如果连上的是已经在运行的实例，就不去动它
+        if let p = server, p.isRunning { p.terminate() }
+    }
+
+    // 从程序坞点图标时，如果窗口被关了就重新显示
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { window.makeKeyAndOrderFront(nil) }
+        return true
+    }
+
+    // ---------- 界面 ----------
+
+    func buildWindow() {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.setValue(false, forKey: "drawsBackground")
+
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 860),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        window.title = "挂刀助手"
+        window.minSize = NSSize(width: 760, height: 520)
+        window.center()
+        window.setFrameAutosaveName("GuadaoMainWindow")  // 记住窗口位置和大小
+
+        let container = NSView()
+        statusLabel.alignment = .center
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.font = .systemFont(ofSize: 14)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.isHidden = true
+        container.addSubview(webView)
+        container.addSubview(statusLabel)
+        NSLayoutConstraint.activate([
+            webView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: container.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            statusLabel.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            statusLabel.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            statusLabel.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -80),
+        ])
+        window.contentView = container
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func buildMenu() {
+        let main = NSMenu()
+
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于挂刀助手", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏挂刀助手", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "退出挂刀助手", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        // 编辑菜单：没有它，网页里的 ⌘C / ⌘V / ⌘A 不起作用
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let viewItem = NSMenuItem()
+        let view = NSMenu(title: "显示")
+        view.addItem(withTitle: "重新载入", action: #selector(reloadPage), keyEquivalent: "r")
+        viewItem.submenu = view
+        main.addItem(viewItem)
+
+        let winItem = NSMenuItem()
+        let win = NSMenu(title: "窗口")
+        win.addItem(withTitle: "最小化", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
+        win.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        winItem.submenu = win
+        main.addItem(winItem)
+        NSApp.windowsMenu = win
+
+        NSApp.mainMenu = main
+    }
+
+    @objc func reloadPage() {
+        if let u = appURL { webView.load(URLRequest(url: u)) }
+    }
+
+    func showError(_ message: String) {
+        statusLabel.stringValue = message
+        statusLabel.isHidden = false
+        webView.isHidden = true
+    }
+
+    // ---------- 启动 Python 服务 ----------
+
+    func loadConfig() -> LaunchConfig? {
+        guard let url = Bundle.main.url(forResource: "launch", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(LaunchConfig.self, from: data)
+    }
+
+    func startServer() {
+        guard let cfg = loadConfig() else {
+            showError("找不到启动配置。请在项目目录运行：bash scripts/build_mac_app.sh")
+            return
+        }
+        guard FileManager.default.fileExists(atPath: cfg.root + "/guadao/app.py") else {
+            showError("找不到项目文件夹：\(cfg.root)\n项目移动过的话，请在新位置重新运行 bash scripts/build_mac_app.sh")
+            return
+        }
+        let dataDir = cfg.root + "/data"
+        try? FileManager.default.createDirectory(atPath: dataDir, withIntermediateDirectories: true)
+        let logPath = dataDir + "/app.log"
+        if !FileManager.default.fileExists(atPath: logPath) {
+            FileManager.default.createFile(atPath: logPath, contents: nil)
+        }
+        logHandle = FileHandle(forWritingAtPath: logPath)
+        logHandle?.seekToEndOfFile()
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: cfg.python)
+        p.arguments = ["-m", "guadao.app", "--no-window"]
+        p.currentDirectoryURL = URL(fileURLWithPath: cfg.root)
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        p.environment = env
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            guard !d.isEmpty else { return }
+            self?.logHandle?.write(d)
+            if let s = String(data: d, encoding: .utf8) {
+                DispatchQueue.main.async { self?.handleOutput(s) }
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                // 连上已有实例时，子进程打印地址后会正常退出，这不是错误
+                if self.appURL == nil {
+                    self.showError("后台服务没能启动（退出码 \(proc.terminationStatus)）。\n详细信息见 \(logPath)")
+                }
+            }
+        }
+        do {
+            try p.run()
+            server = p
+        } catch {
+            showError("无法运行 Python：\(cfg.python)\n\(error.localizedDescription)")
+        }
+    }
+
+    func handleOutput(_ text: String) {
+        guard appURL == nil else { return }
+        outputBuffer += text
+        // app.py 会打印“挂刀助手已启动： http://127.0.0.1:端口/?t=令牌”或“已经在运行，打开窗口： …”
+        let pattern = "http://127\\.0\\.0\\.1:[0-9]+/\\?t=[A-Za-z0-9_\\-]+"
+        if let r = outputBuffer.range(of: pattern, options: .regularExpression),
+           let url = URL(string: String(outputBuffer[r])) {
+            appURL = url
+            statusLabel.isHidden = true
+            webView.isHidden = false
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    // ---------- 网页内的导航 ----------
+
+    // 只允许在窗口里打开本机界面；其他链接交给默认浏览器（你在那里登录了 Steam、装了脚本）
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = action.request.url else { decisionHandler(.cancel); return }
+        if url.host == "127.0.0.1" || url.scheme == "about" {
+            decisionHandler(.allow)
+        } else {
+            if url.scheme == "https" { NSWorkspace.shared.open(url) }
+            decisionHandler(.cancel)
+        }
+    }
+
+    // target=_blank / window.open：同样交给默认浏览器
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = action.request.url, url.scheme == "https" { NSWorkspace.shared.open(url) }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        showError("界面加载失败：\(error.localizedDescription)\n可以按 ⌘R 重新载入。")
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        showError("连接不上后台服务：\(error.localizedDescription)\n可以按 ⌘R 重新载入。")
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

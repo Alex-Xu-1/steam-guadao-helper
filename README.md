@@ -8,7 +8,13 @@
 
 ## 快速开始
 
-**双击项目根目录里的 `挂刀助手.app`。** 会弹出一个独立窗口（Chrome 的应用窗口，没有地址栏），左侧有六个页面：
+第一次使用先安装 App（之后每次更新代码也重新运行一次）：
+
+```bash
+bash scripts/build_mac_app.sh
+```
+
+它会编译一个**原生 Mac App** 并安装到“应用程序”文件夹（/Applications 可写时装到那里，否则装到 ~/Applications）。之后可以从启动台、访达的“应用程序”或 Spotlight 打开 **挂刀助手**。窗口是系统自带的 WebKit 窗口，程序坞里有它自己的图标；在图标上右键 → 选项 → **在程序坞中保留**，以后一键打开。左侧有六个页面：
 
 | 页面 | 做什么 |
 |---|---|
@@ -20,10 +26,12 @@
 | 准备与设置 | 首次准备清单、Steam 个人资料链接、选饰品条件、比例到价提醒、饰品黑名单 |
 
 - 页面里的 Steam / BUFF / 悠悠链接会在你**平时用的浏览器**里打开，因为你在那里登录了 Steam、装了 Steam Economy Enhancer。
-- 关掉窗口约 3 分钟后，后台自动退出；窗口最小化或被挡住不影响。进度都保存在 `data/ledger.db`。
+- 关闭窗口或按 ⌘Q 即退出，后台服务一起结束。进度都保存在 `data/ledger.db`。
+- App 只是一个外壳，代码仍然在项目文件夹里运行。**移动项目文件夹后**，重新运行一次 `bash scripts/build_mac_app.sh`。
+- 编译原生 App 需要 Xcode 或命令行工具里的 `swiftc`（`xcode-select --install`）。没有时脚本会自动退回旧方式：用 Chrome 独立窗口打开，这种方式下程序坞里没有单独的图标，关掉窗口约 3 分钟后后台退出。
 - 第一次打开如果 macOS 提示“无法验证开发者”，在访达里右键 App → 打开。
-- 可以把 App 拖到程序坞。**移动项目文件夹后**，需要重新生成 App：`bash scripts/build_mac_app.sh`。
-- 没有 Chrome 时会用默认浏览器打开；也可以在终端运行 `python3 -m guadao` 打开图形界面。
+- 也可以在终端运行 `python3 -m guadao` 打开图形界面（Chrome 窗口方式）。
+- 原生外壳的源码是 `scripts/macos/GuadaoApp.swift`。
 
 ## 一批的完整流程
 
