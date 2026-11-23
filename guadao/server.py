@@ -74,6 +74,8 @@ class App:
         self.httpd: ThreadingHTTPServer | None = None
         self.notices: list[dict[str, Any]] = []
         self._last_auto_scan = 0.0
+        self._last_watch = 0.0
+        self._watch_state: dict[int, dict[int, dict[str, Any]]] = {}
 
     # ---------- 路由 ----------
 
@@ -117,6 +119,29 @@ class App:
             return out
         if head == "open":
             return self.open_external(body.get("url", ""))
+        if head == "index":
+            days = body.get("days", query.get("days", 30))
+            return flow.index_data(float(days) if days not in (None, "", "all", 0, "0") else None)
+        if head == "blacklist":
+            sub = parts[1] if len(parts) > 1 else ""
+            if sub == "add":
+                return flow.blacklist_add(body.get("name", ""), body.get("name_zh", ""), body.get("reason", ""))
+            if sub == "remove":
+                return flow.blacklist_remove(body.get("name", ""))
+            return flow.blacklist_list()
+        if head == "wishlist":
+            sub = parts[1] if len(parts) > 1 else ""
+            if sub == "search":
+                return flow.wishlist_search(body.get("term", ""))
+            if sub == "add":
+                return flow.wishlist_add(int(body["appid"]), body.get("name", ""), body.get("price"), body.get("initial"))
+            if sub == "remove":
+                return flow.wishlist_remove(int(body["appid"]))
+            if sub == "refresh":
+                return {"job": self.jobs.start("wishlist", lambda p: flow.wishlist_refresh(p))}
+            if sub == "import":
+                return {"job": self.jobs.start("wishimport", lambda p: flow.wishlist_import(p))}
+            return flow.wishlist_data()
         if head == "batch":
             return self.route_batch(method, parts[1:], body, query)
         raise flow.FlowError(f"未知接口：{path}")
@@ -136,6 +161,18 @@ class App:
         if action == "buy":
             return flow.record_buy(bid, int(body["line_id"]), int(body.get("qty") or 0),
                                    float(body.get("price") or 0), bool(body.get("skipped")))
+        if action == "buff":
+            return {"job": self.jobs.start("buff", lambda p: flow.buff_quotes_for_batch(bid))}
+        if action == "watch":
+            def run_watch(p):
+                cur = flow.listing_watch(bid)
+                self._watch_state[bid] = {r["line_id"]: r for r in cur["rows"]}
+                return cur
+            return {"job": self.jobs.start("watch", run_watch)}
+        if action == "list/update":
+            return flow.update_list_price(bid, int(body["line_id"]), float(body.get("price") or 0))
+        if action == "poor":
+            return flow.poor_lines(bid)
         if action == "snapshot":
             return {"job": self.jobs.start("snapshot", lambda p: flow.retry_snapshot(bid))}
         if action == "buy/done":
@@ -185,6 +222,7 @@ class App:
                     msg = f"第 {bid} 批已过交易保护期，可以上架了"
                     ui.notify("挂刀助手", msg)
                     self.notices.append({"kind": "unlock", "batch": bid, "message": msg})
+                self.watch_tick()
                 cfg = load_config()
                 hours = float(cfg.get("auto_scan_hours") or 2)
                 if cfg.get("auto_scan") and time.time() - self._last_auto_scan > hours * 3600:
@@ -201,6 +239,24 @@ class App:
                 print("窗口已关闭，退出。")
                 threading.Thread(target=self.httpd.shutdown, daemon=True).start()
                 return
+
+    WATCH_INTERVAL = 30 * 60
+
+    def watch_tick(self, force: bool = False) -> list[str]:
+        """挂单监控：等待成交的批次每 30 分钟检查一次，新出现被压价或回到库存时发通知。"""
+        if not force and time.time() - self._last_watch < self.WATCH_INTERVAL:
+            return []
+        self._last_watch = time.time()
+        bid = flow.active_batch_id()
+        if not bid or flow.get_batch(bid)["status"] != "sell":
+            return []
+        cur = flow.listing_watch(bid)
+        msgs = flow.watch_alerts(self._watch_state.get(bid, {}), cur)
+        self._watch_state[bid] = {r["line_id"]: r for r in cur["rows"]}
+        for m in msgs:
+            ui.notify("挂刀助手：挂单监控", m)
+            self.notices.append({"kind": "watch", "batch": bid, "message": m})
+        return msgs
 
     # ---------- 启动 ----------
 

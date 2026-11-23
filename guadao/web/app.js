@@ -101,7 +101,14 @@ const S = {
   sell: null,
   ledger: null,
   lastDone: null,
-  buyDraft: {},        // 下单页未保存的输入，按行 id 保存，重新渲染时填回
+  buyDraft: {},
+  buffQuotes: null,    // 下单页：每行的 BUFF 实时价
+  watch: null,         // 成交页：挂单监控结果
+  poor: null,          // 刚完成的批次里表现不好的饰品
+  index: null, indexDays: 30,
+  wish: null, wishResults: null,
+  blacklist: null,
+  planTarget: null,    // 从愿望单带过来的目标余额        // 下单页未保存的输入，按行 id 保存，重新渲染时填回
   busy: false,
 };
 
@@ -126,6 +133,9 @@ async function route() {
     if (S.page === "overview") await loadDash();
     if (S.page === "batch") await loadBatch();
     if (S.page === "ledger") S.ledger = await api("ledger");
+    if (S.page === "market") S.index = await api("index", { days: S.indexDays });
+    if (S.page === "wishlist") S.wish = await api("wishlist");
+    if (S.page === "setup") S.blacklist = await api("blacklist");
     if (S.page === "setup" || !S.cfg) S.cfg = await api("config");
   } catch (e) { fail(e); }
   render();
@@ -146,7 +156,7 @@ async function loadBatch() {
 
 function render() {
   const m = $("#main");
-  const pages = { overview: pOverview, batch: pBatch, market: pMarket, ledger: pLedger, setup: pSetup };
+  const pages = { overview: pOverview, batch: pBatch, market: pMarket, wishlist: pWishlist, ledger: pLedger, setup: pSetup };
   m.innerHTML = (pages[S.page] || pOverview)();
   after[S.page] && after[S.page]();
 }
@@ -225,13 +235,18 @@ function viewPlan() {
   let html = "";
   if (S.lastDone) {
     const s = S.lastDone.summary;
-    html += `<div class="note ok">第 ${S.lastDone.id} 批已完成：现金支出 ${yuan(s.cash)}，到手 ${yuan(s.net)}，实际比例 ${r3(s.ratio)}，相当于省下 ${yuan(s.saved)}。账本已自动导出。</div>`;
+    html += `<div class="note ok">第 ${S.lastDone.id} 批已完成：现金支出 ${yuan(s.cash)}，到手 ${yuan(s.net)}，实际比例 ${r3(s.ratio)}，相当于省下 ${yuan(s.saved)}。账本已自动导出（CSV 和 Excel）。</div>`;
+    if (S.poor && S.poor.length) {
+      html += `<div class="card flat"><h3>这些饰品这次表现不好，要加入黑名单吗？</h3><p class="small muted">加入后，扫描和选饰品都会自动跳过它们。可以在“准备与设置”里移除。</p>
+        ${S.poor.map((x) => `<div class="row between" style="border-top:1px solid var(--line);padding-top:8px"><span>${esc(x.name_zh)}　<span class="small muted">${esc(x.reason)}</span></span>
+          <button class="btn sm" data-ban="${esc(x.name)}" data-ban-zh="${esc(x.name_zh)}" data-ban-reason="${esc(x.reason)}">拉黑</button></div>`).join("")}</div>`;
+    }
   }
   const p = S.plan;
   html += stepCard(1, "定目标", "manual", `
     <p>算出接下来要买的游戏还差多少余额。程序会自动多留 ${S.cfg ? S.cfg.pad_percent : 8}% 余量，应对价格下跌。</p>
     <div class="row">
-      <label class="field">目标余额（元）<input type="number" id="target" min="20" step="10" value="${p ? p.target : 300}"></label>
+      <label class="field">目标余额（元）<input type="number" id="target" min="20" step="10" value="${p ? p.target : (S.planTarget || 300)}"></label>
       <label class="field">选饰品引擎<select id="engine">
         <option value="default">默认：SkinPan + Steam 实时复核</option>
         <option value="hangdao" ${p && p.engine === "hangdao" ? "selected" : ""}>开源 steam-hangdao-calc（更保守）</option></select></label>
@@ -245,9 +260,9 @@ function viewPlan() {
       ${p.lines.length ? `<div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r">24h 成交</th><th></th></tr></thead><tbody>
       ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small></td>
         <td class="r"><input type="number" min="0" step="1" value="${l.qty}" data-plan-qty="${i}" style="width:70px"></td>
-        <td class="r num">${yuan(l.buy_each)}</td><td class="r num">${yuan(l.net_each)}</td>
+        <td class="r num">${yuan(l.buy_each)}${l.buff_live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">BUFF 实时</span>` : ""}</td><td class="r num">${yuan(l.net_each)}</td>
         <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td><td class="r num">${l.vol24 ?? "—"}</td>
-        <td><button class="btn ghost sm" data-plan-del="${i}">删除</button></td></tr>`).join("")}
+        <td><div class="row"><button class="btn ghost sm" data-plan-del="${i}">删除</button><button class="btn ghost sm" data-ban="${esc(l.name)}" data-ban-zh="${esc(l.name_zh)}" data-ban-plan="${i}">拉黑</button></div></td></tr>`).join("")}
       </tbody></table></div>
       <div class="row between"><p>预计花费 <b class="mono">${yuan(t.cash)}</b>，到手余额 <b class="mono">${yuan(t.net)}</b>（目标 ${yuan(p.target)}），综合比例 <b class="mono ${ratioCls(t.ratio)}">${r3(t.ratio)}</b></p>
       <button class="btn primary" data-act="create-batch">确认清单，开始下单 →</button></div>`
@@ -283,7 +298,7 @@ function viewBuy(b) {
     <ol class="steps-text"><li>点“打开 BUFF”，确认名称和磨损一致，买最低价或接近最低价的在售商品。</li>
       <li>付款后，在这里填实际件数和单价，点“记录”。不想买的点“跳过”。</li></ol>
     <div class="note bad"><b>只在平台内付款。</b>任何要你走微信、支付宝私下转账的卖家都不要理。</div>
-    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">计划</th><th>打开</th><th class="r">实际件数</th><th class="r">实际单价</th><th class="r">比例</th><th></th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">计划</th><th>打开</th><th class="r">BUFF 现价</th><th class="r">实际件数</th><th class="r">实际单价</th><th class="r">比例</th><th></th></tr></thead><tbody>
     ${lines.map((l) => {
       const done = !!l.bought_at, skip = done && l.notes === "跳过";
       const dr = !done && S.buyDraft[l.id];
@@ -292,11 +307,14 @@ function viewBuy(b) {
         <td class="name">${esc(l.name_zh)}<small>${esc(l.name)}</small></td>
         <td class="r num">${l.qty} × ${yuan(l.plan_buy_each)}</td>
         <td><div class="row"><button class="btn sm" data-open="${esc(l.buff_url)}">打开 BUFF</button>${l.youpin_url ? `<button class="btn ghost sm" data-open="${esc(l.youpin_url)}">悠悠比价</button>` : ""}</div></td>
+        <td class="r num">${(() => { const bq = S.buffQuotes && S.buffQuotes[l.id]; return bq ? `${yuan(bq.price)}<small class="muted" style="display:block">比例 ${r3(bq.ratio)} · 在售 ${bq.sell_num}</small>` : "—"; })()}</td>
         <td class="r"><input type="number" min="0" step="1" value="${q}" data-buy-qty style="width:70px"></td>
         <td class="r"><input type="number" min="0" step="0.01" value="${pr}" data-buy-price></td>
         <td class="r num" data-buy-ratio>${l.plan_net_each ? r3((Number(pr) || 0) / l.plan_net_each) : "—"}</td>
         <td><div class="row"><button class="btn ${done && !skip ? "" : "primary"} sm" data-act="buy-save">${done && !skip ? "已记录 ✓" : "记录"}</button><button class="btn ghost sm" data-act="buy-skip">跳过</button></div></td></tr>`;
     }).join("")}</tbody></table></div>
+    <div class="row"><button class="btn sm" data-act="buff-refresh" ${S.busy ? "disabled" : ""}>刷新 BUFF 实时价</button>
+      <span class="small muted">从 BUFF 公开接口查当前在售最低价，不需要登录。</span></div>
     <div class="row between"><p class="muted">已记录 ${recorded}/${lines.length}。比例按你填的单价和计划时的 Steam 到手额重新计算。</p>
       <button class="btn primary" data-act="buy-done" ${recorded < lines.length ? "disabled" : ""}>下单完成，去收货 →</button></div>`);
 }
@@ -404,7 +422,27 @@ function viewSell(b) {
         <td class="r num" data-net>${net ? yuan(net) : "—"}</td><td class="r num ${ratioCls(ne ? r.buy_each / ne : 0)}" data-ratio>${ne ? r3(r.buy_each / ne) : "—"}</td></tr>`;
     }).join("")}</tbody></table></div>
     <div class="row between"><p class="muted" id="sellTotal"></p>
-      <div class="row"><button class="btn" data-act="sell-save">先保存，稍后再记</button><button class="btn primary" data-act="sell-finish">标记本批完成</button></div></div>`);
+      <div class="row"><button class="btn" data-act="sell-save">先保存，稍后再记</button><button class="btn primary" data-act="sell-finish">标记本批完成</button></div></div>`)
+    + watchCard();
+}
+
+function watchCard() {
+  const w = S.watch;
+  return `<div class="card"><div class="row between"><h2>挂单监控</h2><span class="tag auto">自动 · 每 30 分钟</span></div>
+    <p class="small muted">App 开着时，每 30 分钟检查一次：你的挂单有没有被别人压价、有没有饰品回到库存（没上架或被下架），以及这件饰品最近 24 小时的成交量。有变化会发系统通知。
+      Steam 的公开数据看不到“你的挂单是否卖出”，所以最终成交仍以“我的市场历史”为准。</p>
+    <div class="row"><button class="btn sm" data-act="watch" ${S.busy ? "disabled" : ""}>现在检查</button>
+      ${w ? `<span class="small muted">上次检查：${esc(w.checked_at)}</span>` : ""}</div>
+    ${w && w.inventory_error ? `<p class="note">${esc(w.inventory_error)}</p>` : ""}
+    ${w ? (w.rows.length ? `<div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">未卖</th><th class="r">你的挂单价</th><th class="r">当前最低</th><th>状态</th><th class="r">24h 成交</th><th class="r">在库存</th></tr></thead><tbody>
+      ${w.rows.map((r) => `<tr data-watch="${r.line_id}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.unsold}</td>
+        <td class="r"><div class="row" style="justify-content:flex-end"><input type="number" min="0" step="0.01" value="${r.list_price}" data-relist-price style="width:86px"><button class="btn ghost sm" data-act="relist">改价</button></div></td>
+        <td class="r num">${yuan(r.low)}</td>
+        <td>${r.error ? `<span class="tag grey">没取到价格</span>` : r.undercut ? `<span class="tag bad">被压价</span>` : `<span class="tag auto">仍是最低</span>`}</td>
+        <td class="r num">${r.volume ?? "—"}</td><td class="r num">${r.in_inventory ?? "—"}</td></tr>`).join("")}</tbody></table></div>
+      ${w.rows.some((r) => r.undercut) ? `<p class="note">被压价的挂单可能卖不动。可以在 Steam 撤下后按新的最低价重挂，再在上表改成新的挂单价、点“改价”（之后的检查按新价比较）。</p>` : ""}`
+      : `<p class="muted">没有待卖出的挂单。</p>`) : ""}
+  </div>`;
 }
 
 after.batch = () => {
@@ -422,12 +460,62 @@ function updateSellTotal() {
 }
 
 // ---------------- 行情 ----------------
+function indexCard() {
+  const d = S.index;
+  const ranges = [[7, "7 天"], [30, "30 天"], [90, "90 天"], [0, "全部"]];
+  const btns = ranges.map(([v, t]) => `<button class="btn sm ${S.indexDays === v ? "primary" : "ghost"}" data-index-days="${v}">${t}</button>`).join("");
+  if (!d || d.points.length < 2) {
+    return `<div class="card"><div class="row between"><h2>挂刀指数</h2><div class="row">${btns}</div></div>
+      <p class="empty">每次扫描（包括后台自动扫描）都会记一个点。扫描两次以上就能看到走势。</p></div>`;
+  }
+  const st = d.stats;
+  const trend = st.vs_avg < -0.005 ? `<span class="ratio-good">比平均低 ${Math.abs(st.vs_avg).toFixed(3)}，是倒余额的好时机</span>`
+    : st.vs_avg > 0.005 ? `<span class="ratio-meh">比平均高 ${st.vs_avg.toFixed(3)}，不急的话可以再等等</span>` : `和平均水平差不多`;
+  return `<div class="card"><div class="row between"><h2>挂刀指数</h2><div class="row">${btns}</div></div>
+    <div class="grid g4">
+      <div class="stat"><span>最新中位比例</span><b>${r3(st.latest)}</b></div>
+      <div class="stat"><span>区间平均</span><b>${r3(st.avg)}</b></div>
+      <div class="stat"><span>区间最低</span><b>${r3(st.low)}</b></div>
+      <div class="stat"><span>区间最高</span><b>${r3(st.high)}</b></div>
+    </div>
+    <p>${trend}</p>
+    ${indexChart(d.points)}
+    ${st.weekday && st.weekday.length > 1 ? `<p class="small muted">按星期的平均中位比例：${st.weekday.map((w) => `${w.day} <b class="mono">${r3(w.avg)}</b>`).join("　")}</p>` : ""}
+  </div>`;
+}
+
+function indexChart(pts) {
+  const W = 760, H = 220, L = 46, R = 12, T = 12, B = 28;
+  const ts = pts.map((p) => new Date(p.ts.replace(" ", "T")).getTime());
+  const vals = pts.flatMap((p) => [p.best, p.median]);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const padv = Math.max(0.01, (hi - lo) * 0.15); lo -= padv; hi += padv;
+  const t0 = ts[0], t1 = ts[ts.length - 1] === t0 ? t0 + 1 : ts[ts.length - 1];
+  const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R), y = (v) => T + (hi - v) / (hi - lo) * (H - T - B);
+  const line = (key) => pts.map((p, i) => (i ? "L" : "M") + x(ts[i]).toFixed(1) + " " + y(p[key]).toFixed(1)).join(" ");
+  const area = line("median") + ` L${x(ts[ts.length - 1]).toFixed(1)} ${H - B} L${x(t0).toFixed(1)} ${H - B} Z`;
+  const ticks = [];
+  for (let k = 0; k <= 4; k++) { const v = lo + (hi - lo) * k / 4; ticks.push(`<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${v.toFixed(2)}</text>`); }
+  const fmt = (t) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
+  const xt = [t0, (t0 + t1) / 2, t1].map((t, i) => `<text x="${x(t)}" y="${H - 8}" text-anchor="${["start", "middle", "end"][i]}" font-size="11" fill="var(--muted)">${fmt(t)}</text>`).join("");
+  const last = pts[pts.length - 1];
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="挂刀指数走势">
+    ${ticks.join("")}
+    <path d="${area}" fill="var(--accent-soft)"/>
+    <path d="${line("median")}" fill="none" stroke="var(--accent)" stroke-width="2"/>
+    <path d="${line("best")}" fill="none" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
+    <circle cx="${x(ts[ts.length - 1])}" cy="${y(last.median)}" r="4" fill="var(--accent)"/>
+    ${xt}</svg>
+    <p class="small muted">实线：每次扫描的中位比例　虚线：最低比例　共 ${pts.length} 个点。数值越低，同样的现金换到的余额越多。</p>`;
+}
+
 function pMarket() {
   const s = S.scan, c = S.cfg || {};
   return `<div class="page">
     <div class="page-head"><div><h1>行情</h1><p class="sub">从 SkinPan 取 BUFF 高流动性候选，再逐个用 Steam 人民币实时价复核（每件约 3.5 秒，避免被限流）。</p></div>
       <div class="row"><select id="scanLimit"><option value="15">复核 15 件（约 1 分钟）</option><option value="25" selected>复核 25 件（约 1.5 分钟）</option><option value="40">复核 40 件（约 2.5 分钟）</option></select>
       <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "扫描中…" : "扫描"}</button></div></div>
+    ${indexCard()}
     <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
     ${s.prog ? progressBar(s.prog) : ""}
     ${s.rows === null ? `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>` : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
@@ -438,10 +526,47 @@ function pMarket() {
       <td class="r num">${yuan(r.buy_cny)}</td><td class="r num">${yuan(r.steam_ref)}</td><td class="r num">${yuan(r.net_each_cny)}</td>
       <td class="r num ${ratioCls(r.verified_ratio)}">${r3(r.verified_ratio)}</td><td class="r num">${r.unverified ? "~" : ""}${r.steam_vol_24h ?? "—"}</td>
       <td class="r num">${(r.trend_change * 100).toFixed(1)}%</td>
-      <td><div class="row"><button class="btn ghost sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn ghost sm" data-open="${esc(r.steam_url)}">Steam</button></div></td></tr>`).join("")}
+      <td><div class="row"><button class="btn ghost sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn ghost sm" data-open="${esc(r.steam_url)}">Steam</button><button class="btn ghost sm" data-ban="${esc(r.name)}" data-ban-zh="${esc(r.name_zh)}" data-ban-scan="${i}">拉黑</button></div></td></tr>`).join("")}
     </tbody></table></div>
     <div class="row between"><p class="small muted">比例 = 第三方价 ÷ Steam 到手额；Steam 价取最低挂单价和 24h 成交中位价中较低的一个。</p>
       <button class="btn primary" data-act="plan-from-scan">${s.selected.size ? `用选中的 ${s.selected.size} 种开新批次` : "用这些结果开新批次"} →</button></div>`}
+  </div>`;
+}
+
+// ---------------- 愿望单 ----------------
+function pWishlist() {
+  const w = S.wish;
+  if (!w) return `<div class="page"><p class="muted">加载中…</p></div>`;
+  const res = S.wishResults;
+  return `<div class="page">
+    <div class="page-head"><div><h1>愿望单</h1><p class="sub">列出想买的游戏，按 Steam 国区当前价格算出还要倒多少余额，一键开一批。</p></div>
+      <div class="row"><button class="btn" data-act="wish-import" ${S.busy ? "disabled" : ""}>从 Steam 愿望单导入</button>
+        <button class="btn" data-act="wish-refresh" ${S.busy ? "disabled" : ""}>刷新价格</button></div></div>
+    ${S.busy ? progressBar(S.busy) : ""}
+    <div class="grid g4">
+      <div class="stat"><span>愿望单合计（现价）</span><b>${yuan(w.total)}</b></div>
+      <div class="stat"><span>原价合计</span><b>${yuan(w.full_total)}</b></div>
+      <div class="stat"><span>钱包现有余额</span><b>${yuan(w.wallet)}</b></div>
+      <div class="stat"><span>还需要倒</span><b class="${w.need ? "" : "ratio-good"}">${yuan(w.need)}</b></div>
+    </div>
+    <div class="card"><div class="row between">
+      <div class="row"><label class="field">钱包现有余额（元）<input type="number" min="0" step="1" id="wallet" value="${w.wallet}"></label>
+        <button class="btn" data-act="wish-wallet" style="align-self:flex-end">保存</button></div>
+      <button class="btn primary" data-act="wish-plan" ${w.need > 0 ? "" : "disabled"}>按 ${yuan(w.need)} 开新批次 →</button></div>
+      <p class="small muted">在 Steam 客户端右上角可以看到钱包余额。开新批次时，程序会再自动加 ${S.cfg ? S.cfg.pad_percent : 8}% 余量。</p></div>
+    <div class="card"><h2>添加游戏</h2>
+      <div class="row"><input type="text" id="wishTerm" placeholder="输入游戏名，例如：黑神话" style="flex:1;min-width:220px"><button class="btn" data-act="wish-search">搜索</button></div>
+      ${res ? (res.length ? `<div class="tablewrap"><table><tbody>${res.map((g) => `<tr><td class="name">${esc(g.name)}</td>
+        <td class="r num">${g.price === null ? "免费或未定价" : yuan(g.price)}${g.initial && g.price < g.initial ? ` <small class="muted"><s>${yuan(g.initial)}</s></small>` : ""}</td>
+        <td>${g.added ? `<span class="tag grey">已在愿望单</span>` : `<button class="btn sm" data-wish-add='${esc(JSON.stringify({ appid: g.appid, name: g.name, price: g.price, initial: g.initial }))}'>添加</button>`}</td></tr>`).join("")}</tbody></table></div>`
+        : `<p class="muted">没有搜到。换个关键词试试，中英文都可以。</p>`) : ""}
+    </div>
+    ${w.items.length ? `<div class="tablewrap"><table><thead><tr><th>游戏</th><th class="r">现价</th><th class="r">原价</th><th class="r">折扣</th><th>更新时间</th><th></th></tr></thead><tbody>
+      ${w.items.map((g) => `<tr><td class="name">${esc(g.name)}</td><td class="r num">${g.price ? yuan(g.price) : "免费/未定价"}</td>
+        <td class="r num">${g.initial ? yuan(g.initial) : "—"}</td><td class="r num">${g.discount ? `<span class="ratio-good">-${g.discount}%</span>` : "—"}</td>
+        <td class="small muted num">${esc((g.updated_at || "").slice(5, 16))}</td>
+        <td><div class="row"><button class="btn ghost sm" data-open="https://store.steampowered.com/app/${g.appid}/">商店页</button><button class="btn ghost sm" data-wish-remove="${g.appid}">移除</button></div></td></tr>`).join("")}
+      </tbody></table></div>` : `<div class="card flat empty">愿望单是空的。搜索添加，或者从 Steam 愿望单导入（需要 Steam 隐私设置里“游戏详情”为公开）。</div>`}
   </div>`;
 }
 
@@ -451,7 +576,7 @@ function pLedger() {
   if (!L) return `<div class="page"><p class="muted">加载中…</p></div>`;
   return `<div class="page">
     <div class="page-head"><div><h1>账本</h1><p class="sub">每一步都会自动记录。导出的 CSV 可以直接用 Excel 或 Numbers 打开。</p></div>
-      <button class="btn" data-act="export">导出 CSV 并在访达中显示</button></div>
+      <button class="btn" data-act="export">导出 Excel 和 CSV 并在访达中显示</button></div>
     ${L.batches.length ? L.batches.map((b) => `<details class="batch" ${S.batch && S.batch.id === b.id ? "open" : ""}><summary>
         <b>第 ${b.id} 批</b><span class="muted">${esc(b.created_at.slice(0, 16))} · 目标 ${yuan(b.target_cny)}</span>
         <span class="tag ${b.status === "done" ? "auto" : b.status === "cancelled" ? "grey" : "manual"}">${esc(b.status_zh)}</span>
@@ -504,6 +629,13 @@ function pSetup() {
       <label class="chk"><input type="checkbox" data-cfg-bool="auto_scan" ${c.auto_scan ? "checked" : ""}><span>App 开着时自动扫描，最好的比例低于阈值就发系统通知</span></label>
       <div class="row">${num("auto_scan_hours", "每隔几小时", 0.5, 0.5, 48)}${num("alert_below", "比例阈值", 0.01, 0.5, 1)}</div></div>
     <div class="row end"><button class="btn primary" data-act="save-config">保存设置</button></div>
+    <div class="card"><div class="row between"><h2>饰品黑名单</h2><span class="tag grey">${S.blacklist ? S.blacklist.length : 0} 件</span></div>
+      <p class="small muted">扫描和选饰品会自动跳过这些饰品。在行情页、购物清单或一批结束时点“拉黑”加入。</p>
+      ${S.blacklist && S.blacklist.length ? `<div class="tablewrap"><table><thead><tr><th>饰品</th><th>原因</th><th>加入时间</th><th></th></tr></thead><tbody>
+        ${S.blacklist.map((b) => `<tr><td class="name">${esc(b.name_zh)}<small>${esc(b.name)}</small></td><td>${esc(b.reason)}</td><td class="num small">${esc(b.added_at.slice(0, 16))}</td>
+          <td><button class="btn ghost sm" data-unban="${esc(b.name)}">移除</button></td></tr>`).join("")}</tbody></table></div>`
+        : `<p class="muted">黑名单是空的。</p>`}
+    </div>
     <div class="card flat"><h2>常用链接</h2>
       <div class="row">${[["SkinPan 挂刀行情", "https://skinpan.com/zh/steam-balance"], ["网易 BUFF", "https://buff.163.com/market/csgo"], ["悠悠有品", "https://www.youpin898.com/"], ["Steam 社区市场", "https://steamcommunity.com/market/"], ["挂刀充值手册", "https://claude.ai/artifact/Tj6vMYVCqtGfqgNrJTN3dY"]]
         .map(([t, u]) => `<button class="btn sm" data-open="${u}">${t}</button>`).join("")}</div>
@@ -513,8 +645,15 @@ function pSetup() {
 
 // ---------------- 事件 ----------------
 document.addEventListener("click", async (ev) => {
-  const t = ev.target.closest("[data-go],[data-open],[data-act],[data-plan-del]");
+  const t = ev.target.closest("[data-go],[data-open],[data-act],[data-plan-del],[data-ban],[data-unban],[data-wish-add],[data-wish-remove],[data-index-days]");
   if (!t) return;
+  try {
+    if (t.dataset.ban) return await banItem(t);
+    if (t.dataset.unban) { S.blacklist = await api("blacklist/remove", { name: t.dataset.unban }); toast("已从黑名单移除"); return render(); }
+    if (t.dataset.wishAdd) { S.wish = await api("wishlist/add", JSON.parse(t.dataset.wishAdd)); S.wishResults = (S.wishResults || []).map((g) => g.appid === JSON.parse(t.dataset.wishAdd).appid ? { ...g, added: true } : g); return render(); }
+    if (t.dataset.wishRemove) { S.wish = await api("wishlist/remove", { appid: Number(t.dataset.wishRemove) }); return render(); }
+    if (t.dataset.indexDays !== undefined) { S.indexDays = Number(t.dataset.indexDays); S.index = await api("index", { days: S.indexDays }); return render(); }
+  } catch (e) { return fail(e); }
   if (t.dataset.go) return go(t.dataset.go);
   if (t.dataset.open) return openUrl(t.dataset.open);
   if (t.dataset.planDel !== undefined) { S.plan.lines.splice(Number(t.dataset.planDel), 1); return render(); }
@@ -575,6 +714,17 @@ document.addEventListener("change", async (ev) => {
   }
 });
 
+async function banItem(t) {
+  const name = t.dataset.ban, zh = t.dataset.banZh || name;
+  if (!(await ask(`把“${zh}”加入黑名单？`, "以后扫描和选饰品都会自动跳过它。可以在“准备与设置”里移除。", "加入黑名单", false))) return;
+  S.blacklist = await api("blacklist/add", { name, name_zh: zh, reason: t.dataset.banReason || "手动加入" });
+  if (t.dataset.banPlan !== undefined && S.plan) S.plan.lines.splice(Number(t.dataset.banPlan), 1);
+  if (t.dataset.banScan !== undefined && S.scan.rows) { S.scan.rows = S.scan.rows.filter((r) => r.name !== name); S.scan.selected = new Set(); }
+  if (S.poor) S.poor = S.poor.filter((x) => x.name !== name);
+  toast(`已拉黑：${zh}`);
+  render();
+}
+
 function clearDraft(id) {
   const next = {};
   for (const k of Object.keys(S.buyDraft)) if (k !== String(id)) next[k] = S.buyDraft[k];
@@ -584,9 +734,13 @@ function clearDraft(id) {
 async function refreshBatch(data) {
   S.batch = data;
   S.receipt = S.waitInfo = S.suggest = S.sell = null;
-  if (!data || data.status !== "buy") S.buyDraft = {};
+  if (!data || data.status !== "buy") { S.buyDraft = {}; S.buffQuotes = null; }
+  if (!data || data.status !== "sell") S.watch = null;
   $("#navDot").hidden = !(data && !["done", "cancelled"].includes(data.status));
-  if (data && data.status === "done") { S.lastDone = data; S.batch = null; S.plan = null; }
+  if (data && data.status === "done") {
+    S.lastDone = data; S.batch = null; S.plan = null; S.planTarget = null; S.poor = null;
+    api(`batch/${data.id}/poor`).then((x) => { S.poor = x; if (S.page === "batch") render(); }).catch(() => {});
+  }
   if (data && data.status === "cancelled") { S.batch = null; }
   render();
   if (S.batch && S.batch.status === "list") ACTIONS.suggest().catch(fail);
@@ -632,6 +786,57 @@ const ACTIONS = {
     const data = await api(`batch/${S.batch.id}/buy`, { line_id: Number(id), skipped: true });
     clearDraft(id);
     refreshBatch(data);
+  },
+  async "buff-refresh"() {
+    S.busy = { label: "查询 BUFF 实时价" }; render();
+    try {
+      const r = await runJob(api(`batch/${S.batch.id}/buff`, {}));
+      S.buffQuotes = r.quotes;
+      toast(Object.keys(r.quotes).length ? "已更新 BUFF 实时价" : "没取到 BUFF 实时价，请直接看 BUFF 页面", !Object.keys(r.quotes).length);
+    } finally { S.busy = false; render(); }
+  },
+  async relist(btn) {
+    const tr = btn.closest("tr"), price = Number($("[data-relist-price]", tr).value);
+    if (!(price > 0)) throw new Error("请填写新的挂单价");
+    S.batch = await api(`batch/${S.batch.id}/list/update`, { line_id: Number(tr.dataset.watch), price });
+    toast("挂单价已更新，正在重新检查");
+    await ACTIONS.watch();
+  },
+  async watch() {
+    S.busy = { label: "检查挂单" }; render();
+    try { S.watch = await runJob(api(`batch/${S.batch.id}/watch`, {})); }
+    finally { S.busy = false; render(); }
+  },
+  async "wish-search"() {
+    const term = $("#wishTerm").value.trim();
+    if (!term) throw new Error("请输入游戏名");
+    S.wishResults = await api("wishlist/search", { term }); render();
+    const i = $("#wishTerm"); if (i) { i.value = term; }
+  },
+  async "wish-refresh"() {
+    S.busy = { label: "查询 Steam 商店价格" }; render();
+    try { S.wish = await runJob(api("wishlist/refresh", {})); toast("价格已更新"); }
+    finally { S.busy = false; render(); }
+  },
+  async "wish-import"() {
+    S.busy = { label: "读取 Steam 愿望单", progress: 0, total: 0 }; render();
+    try {
+      S.wish = await runJob(api("wishlist/import", {}), (j) => {
+        const bar = $(".progress i"); if (bar && j.total) bar.style.width = Math.round(j.progress / j.total * 100) + "%";
+        const lab = bar && bar.closest("div").nextElementSibling; if (lab && j.total) lab.textContent = `导入中　${j.progress}/${j.total}　${j.current || ""}`;
+      });
+      toast(`导入了 ${S.wish.imported} 个游戏` + (S.wish.skipped ? `，还有 ${S.wish.skipped} 个超出单次上限，可以再点一次` : ""));
+    } finally { S.busy = false; render(); }
+  },
+  async "wish-wallet"() {
+    S.cfg = await api("config", { wallet_cny: $("#wallet").value });
+    S.wish = await api("wishlist"); render(); toast("已保存钱包余额");
+  },
+  async "wish-plan"() {
+    if (S.batch) throw new Error(`第 ${S.batch.id} 批还没完成，先完成或取消它再开新批次`);
+    S.planTarget = Math.ceil(S.wish.need);
+    S.plan = null; go("batch");
+    setTimeout(() => toast(`目标余额已填为 ¥${S.planTarget}，点“生成购物清单”`), 300);
   },
   async "snapshot-retry"() {
     S.busy = { label: "读取库存" }; render();
@@ -729,7 +934,7 @@ const ACTIONS = {
     S.plan = null; go("batch");
     setTimeout(() => toast("填好目标余额，点“生成购物清单”，会直接使用这些扫描结果"), 300);
   },
-  async export() { await api("export", { reveal: true }); toast("已导出到 data/exports，并在访达中打开"); },
+  async export() { await api("export", { reveal: true }); toast("已导出“账本.xlsx”（带公式）和 CSV，并在访达中打开"); },
   async "verify-profile"() {
     const msg = $("#profileMsg"); msg.textContent = "验证中…"; msg.className = "small muted";
     try {

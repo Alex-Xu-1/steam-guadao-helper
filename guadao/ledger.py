@@ -73,6 +73,21 @@ CREATE TABLE IF NOT EXISTS market_index (
   median REAL,
   source TEXT
 );
+CREATE TABLE IF NOT EXISTS blacklist (
+  name TEXT PRIMARY KEY,
+  name_zh TEXT,
+  reason TEXT,
+  added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wishlist (
+  appid INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  price REAL,
+  initial REAL,
+  discount INTEGER DEFAULT 0,
+  updated_at TEXT,
+  added_at TEXT NOT NULL
+);
 """
 
 
@@ -220,6 +235,58 @@ def export_batches_csv(con: sqlite3.Connection, path: Path | None = None) -> Pat
                         b["received_at"], b["unlock_at"], b["listed_at"], b["done_at"],
                         s["cash"], s["net"], s["ratio"] or "", s["saved"] or ""])
     return path
+
+
+def export_xlsx(con: sqlite3.Connection, path: Path | None = None) -> Path:
+    """导出带公式的 Excel：明细里的总额、比例、省下的钱都是公式，批次和汇总表用 SUMIF 汇总明细。"""
+    from .xlsx import BOLD_MONEY, MONEY, RATIO, Formula, Sheet, write
+
+    ensure_dirs()
+    path = path or EXPORTS / "账本.xlsx"
+    detail = Sheet(
+        "明细",
+        ["批次", "创建", "状态", "饰品", "平台", "买入件数", "买入单价", "买入总额", "收到", "挂单价",
+         "已卖", "成交单价", "Steam 到手总额", "已卖部分成本", "实际比例", "相当于省下"],
+        widths=[7, 18, 10, 34, 9, 9, 10, 11, 7, 10, 7, 11, 13, 13, 10, 11],
+        styles=[0, 0, 0, 0, 0, 0, MONEY, MONEY, 0, MONEY, 0, MONEY, MONEY, MONEY, RATIO, MONEY],
+    )
+    rows = con.execute(
+        "SELECT l.*, b.created_at AS b_created, b.status AS b_status FROM lines l "
+        "JOIN batches b ON b.id=l.batch_id ORDER BY l.batch_id, l.id"
+    ).fetchall()
+    for r in rows:
+        n = len(detail.rows) + 2
+        detail.add([
+            r["batch_id"], r["b_created"], STATUS_ZH.get(r["b_status"], r["b_status"]), r["name_zh"] or r["name"],
+            r["platform"], r["bought_qty"] or 0, r["buy_each"], Formula(f"=F{n}*G{n}"), r["received_qty"] or 0,
+            r["list_price_each"], r["sold_qty"] or 0, r["sold_price_each"], r["net_total"],
+            Formula(f"=K{n}*G{n}"), Formula(f'=IF(M{n}>0,N{n}/M{n},"")'), Formula(f'=IF(M{n}>0,M{n}-N{n},"")'),
+        ])
+    last = max(2, len(detail.rows) + 1)
+
+    batches = Sheet("批次", ["批次", "创建", "目标余额", "状态", "现金支出", "到手余额", "已卖部分成本", "实际比例", "相当于省下"],
+                    widths=[7, 18, 11, 10, 11, 11, 13, 10, 11],
+                    styles=[0, 0, MONEY, 0, MONEY, MONEY, MONEY, RATIO, MONEY])
+    for b in con.execute("SELECT * FROM batches ORDER BY id"):
+        n = len(batches.rows) + 2
+        rng = lambda col: f"明细!${col}$2:${col}${last}"  # noqa: E731
+        batches.add([
+            b["id"], b["created_at"], b["target_cny"], STATUS_ZH.get(b["status"], b["status"]),
+            Formula(f"=SUMIF({rng('A')},A{n},{rng('H')})"), Formula(f"=SUMIF({rng('A')},A{n},{rng('M')})"),
+            Formula(f"=SUMIF({rng('A')},A{n},{rng('N')})"), Formula(f'=IF(F{n}>0,G{n}/F{n},"")'),
+            Formula(f'=IF(F{n}>0,F{n}-G{n},"")'),
+        ])
+    blast = max(2, len(batches.rows) + 1)
+
+    summary = Sheet("汇总", ["项目", "数值", "说明"], widths=[16, 14, 46], styles=[0, MONEY, 0])
+    done = f'"{STATUS_ZH["done"]}"'
+    summary.add(["完成批次", Formula(f"=COUNTIF(批次!$D$2:$D${blast},{done})"), "只统计已完成的批次"], [0, 0, 0])
+    summary.add(["现金支出", Formula(f"=SUMIF(批次!$D$2:$D${blast},{done},批次!$E$2:$E${blast})"), ""])
+    summary.add(["到手余额", Formula(f"=SUMIF(批次!$D$2:$D${blast},{done},批次!$F$2:$F${blast})"), ""])
+    summary.add(["已卖部分成本", Formula(f"=SUMIF(批次!$D$2:$D${blast},{done},批次!$G$2:$G${blast})"), ""])
+    summary.add(["综合比例", Formula('=IF(B4>0,B5/B4,"")'), "已卖部分成本 ÷ 到手余额，越低越划算"], [0, RATIO, 0])
+    summary.add(["相当于省下", Formula('=IF(B4>0,B4-B5,"")'), "到手余额 − 已卖部分成本"], [0, BOLD_MONEY, 0])
+    return write(path, [summary, batches, detail])
 
 
 def record_index(con: sqlite3.Connection, ratios: list[float], source: str) -> dict[str, Any] | None:

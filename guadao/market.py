@@ -160,10 +160,12 @@ def steam_overview(name: str) -> dict[str, Any]:
     }
 
 
-def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progress=None) -> list[Candidate]:
-    """用 Steam 实时人民币价复核。保守价 = min(最低挂单价, 24h 中位成交价)。"""
+def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progress=None,
+           exclude: set[str] | None = None) -> list[Candidate]:
+    """用 Steam 实时人民币价复核。保守价 = min(最低挂单价, 24h 中位成交价)。exclude 是黑名单里的饰品名。"""
     lo_r, hi_r = cfg["min_ratio"], cfg["max_ratio"]
-    pool = [c for c in cands if c.trend_change > -0.08]
+    exclude = exclude or set()
+    pool = [c for c in cands if c.trend_change > -0.08 and c.name not in exclude]
     # 先排除 SkinPan 比例明显不在区间里的，减少请求
     pool = [c for c in pool if lo_r - 0.15 <= c.skinpan_ratio <= hi_r + 0.05][: limit]
     checked: list[Candidate] = []
@@ -278,6 +280,95 @@ def plan_totals(lines: list[dict[str, Any]]) -> dict[str, float]:
     cash = sum(l["qty"] * l["buy_each"] for l in lines)
     net = sum(l["qty"] * (l["net_each"] or 0) for l in lines)
     return {"cash": round(cash, 2), "net": round(net, 2), "ratio": round(cash / net, 4) if net else math.nan}
+
+
+# ---------- BUFF 实时价（免登录接口） ----------
+
+BUFF_INFO = "https://buff.163.com/api/market/goods/info"
+BUFF_INTERVAL = 2.5
+
+
+def buff_quote(name: str) -> dict[str, Any] | None:
+    """BUFF 在售最低价（人民币）和在售数量。找不到商品 ID 或接口不可用时返回 None。
+
+    只调用 BUFF 网页本身也在用的公开商品信息接口，不带任何登录信息。
+    """
+    gid = (marketplace_ids().get(name) or {}).get("buff163_goods_id")
+    if not gid:
+        return None
+    url = BUFF_INFO + "?" + urllib.parse.urlencode({"game": "csgo", "goods_id": gid})
+    try:
+        data = get_json(url, cache_seconds=10 * 60, min_interval=BUFF_INTERVAL, retries=1,
+                        headers={"Referer": f"https://buff.163.com/goods/{gid}"})
+    except FetchError:
+        return None
+    if not isinstance(data, dict) or data.get("code") != "OK":
+        return None
+    d = data.get("data") or {}
+    try:
+        price = float(d.get("sell_min_price") or 0)
+    except (TypeError, ValueError):
+        return None
+    if price <= 0:
+        return None
+    return {"price": price, "sell_num": int(d.get("sell_num") or 0),
+            "buy_max": float(d.get("buy_max_price") or 0) or None, "goods_id": gid}
+
+
+# ---------- Steam 商店（愿望单） ----------
+
+STORE_SEARCH = "https://store.steampowered.com/api/storesearch/"
+APP_DETAILS = "https://store.steampowered.com/api/appdetails"
+WISHLIST_API = "https://api.steampowered.com/IWishlistService/GetWishlist/v1/"
+
+
+def store_search(term: str) -> list[dict[str, Any]]:
+    url = STORE_SEARCH + "?" + urllib.parse.urlencode({"term": term, "l": "schinese", "cc": "CN"})
+    data = get_json(url, cache_seconds=3600, min_interval=1.0)
+    out = []
+    for it in (data or {}).get("items", [])[:10]:
+        p = it.get("price") or {}
+        out.append({"appid": int(it["id"]), "name": it.get("name", ""),
+                    "price": (p.get("final") or 0) / 100 if p else None,
+                    "initial": (p.get("initial") or 0) / 100 if p else None,
+                    "image": it.get("tiny_image")})
+    return out
+
+
+def store_prices(appids: list[int]) -> dict[int, dict[str, Any]]:
+    """批量查人民币价格。免费或未上架的游戏没有 price_overview。"""
+    out: dict[int, dict[str, Any]] = {}
+    for i in range(0, len(appids), 50):
+        chunk = appids[i:i + 50]
+        url = APP_DETAILS + "?" + urllib.parse.urlencode(
+            {"appids": ",".join(map(str, chunk)), "cc": "cn", "filters": "price_overview"})
+        data = get_json(url, cache_seconds=30 * 60, min_interval=1.5) or {}
+        for a in chunk:
+            entry = data.get(str(a)) or {}
+            po = (entry.get("data") or {}).get("price_overview") if entry.get("success") else None
+            if isinstance(po, dict):
+                out[a] = {"price": po.get("final", 0) / 100, "initial": po.get("initial", 0) / 100,
+                          "discount": po.get("discount_percent", 0)}
+            else:
+                out[a] = {"price": 0.0, "initial": 0.0, "discount": 0, "free_or_unavailable": True}
+    return out
+
+
+def app_name(appid: int) -> str:
+    url = APP_DETAILS + "?" + urllib.parse.urlencode({"appids": appid, "l": "schinese", "filters": "basic"})
+    data = get_json(url, cache_seconds=7 * 86400, min_interval=1.5) or {}
+    entry = data.get(str(appid)) or {}
+    return ((entry.get("data") or {}).get("name") if entry.get("success") else None) or f"App {appid}"
+
+
+def steam_wishlist(steamid: str) -> list[int]:
+    """读取公开的 Steam 愿望单，返回 appid 列表（按你在 Steam 里的排序）。"""
+    data = get_json(WISHLIST_API + "?" + urllib.parse.urlencode({"steamid": steamid}), min_interval=1.0)
+    items = ((data or {}).get("response") or {}).get("items")
+    if items is None:
+        raise FetchError("读取不到愿望单。请确认 Steam 隐私设置里“游戏详情”为公开，或者愿望单不是空的。")
+    items = sorted(items, key=lambda x: x.get("priority", 0))
+    return [int(x["appid"]) for x in items if x.get("appid")]
 
 
 # ---------- 公开库存 ----------

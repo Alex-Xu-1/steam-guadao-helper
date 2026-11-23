@@ -34,6 +34,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_scan": False,
     "auto_scan_hours": 2.0,
     "alert_below": 0.78,
+    # 愿望单：钱包里已有的余额，算“还需要倒多少”时扣掉
+    "wallet_cny": 0.0,
 }
 
 WEB = Path(__file__).resolve().parent / "web"

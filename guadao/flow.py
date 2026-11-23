@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from . import fees, ledger, market, ui
@@ -41,7 +41,7 @@ def scan(cfg: dict[str, Any] | None = None, limit: int = 25,
         if progress:
             progress(i, n, c.name_zh)
 
-    good = market.verify(cands, cfg, limit=limit, progress=cb)
+    good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names())
     with _db_lock:
         ledger.record_index(_con(), [c.verified_ratio for c in good if c.verified_ratio], "skinpan+steam")
     out = []
@@ -79,18 +79,65 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     if used_engine != "hangdao":
         if candidates is None:
             candidates = scan(cfg, progress=progress)
-        good = [_candidate_from_dict(d) for d in candidates]
+        banned = blacklist_names()
+        good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
         lines = market.build_plan(good, target, cfg)
         unv = {d["name"] for d in candidates if d.get("unverified")}
         for l in lines:
             l["unverified"] = l["name"] in unv
         if unv & {l["name"] for l in lines}:
             notes.append("带 * 的饰品因为 Steam 限流没能实时复核，下单前请在 Steam 市场页看一眼。")
+        if cfg.get("buy_market", "buff163") == "buff163":
+            notes += apply_buff_quotes(lines, cfg, progress)
     for l in lines:
         l["buff_url"] = market.buff_url(l["name"])
         l["youpin_url"] = market.youpin_url(l["name"])
     return {"target": target, "engine": used_engine, "lines": lines, "notes": notes,
             "totals": totals(lines)}
+
+
+def apply_buff_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
+                      progress: Callable[[int, int, str], None] | None = None) -> list[str]:
+    """用 BUFF 免登录接口的实时人民币价替换 SkinPan 的美元换算价，并重算比例。返回给用户看的说明。"""
+    got, over = 0, []
+    for i, l in enumerate(lines, 1):
+        if progress:
+            progress(i, len(lines), f"BUFF 实时价：{l.get('name_zh') or l['name']}")
+        q = market.buff_quote(l["name"])
+        if not q:
+            l["buff_live"] = False
+            continue
+        got += 1
+        l["buy_est"] = l.get("buy_each")
+        l["buy_each"] = q["price"]
+        l["buff_live"] = True
+        l["buff_sell_num"] = q["sell_num"]
+        if l.get("net_each"):
+            l["ratio"] = round(q["price"] / l["net_each"], 4)
+            if l["ratio"] > cfg["max_ratio"]:
+                over.append(l.get("name_zh") or l["name"])
+    notes = []
+    if lines:
+        if got == len(lines):
+            notes.append("单价已换成 BUFF 实时在售最低价。")
+        elif got:
+            notes.append(f"{got}/{len(lines)} 件换成了 BUFF 实时价，其余仍是 SkinPan 换算价。")
+        else:
+            notes.append("没取到 BUFF 实时价，单价是 SkinPan 的美元换算价，下单时以 BUFF 页面为准。")
+    if over:
+        notes.append("按 BUFF 实时价算，这些饰品比例超过了你设的上限，可以删掉：" + "、".join(over))
+    return notes
+
+
+def buff_quotes_for_batch(bid: int) -> dict[str, Any]:
+    """下单页用：查这一批每种饰品现在的 BUFF 最低价。"""
+    con, _ = _require(bid, "buy")
+    out = {}
+    for l in ledger.batch_lines(con, bid):
+        q = market.buff_quote(l["name"])
+        if q:
+            out[l["id"]] = {**q, "ratio": round(q["price"] / l["plan_net_each"], 4) if l["plan_net_each"] else None}
+    return {"quotes": out}
 
 
 def totals(lines: list[dict[str, Any]]) -> dict[str, Any]:
@@ -422,9 +469,226 @@ def record_sales(bid: int, entries: dict[int, dict[str, float]], finish: bool) -
             ledger.set_status(con, bid, "done", done_at=ledger.now())
             ledger.export_csv(con)
             ledger.export_batches_csv(con)
+            ledger.export_xlsx(con)
         else:
             ledger.log(con, bid, "sell", "部分成交已保存")
     return get_batch(bid)
+
+
+# ======================= 挂单监控 =======================
+#
+# Steam 的公开数据看不到“你的挂单有没有卖出”：上架、下架都会换新的 asset id，成交记录只有登录后才看得到。
+# 这里只做公开数据能可靠回答的几件事：挂单是否被压价、饰品是否回到了库存（没上架或被下架）、
+# 市场上这件饰品最近是否有成交。最终的成交件数仍由用户对照“我的市场历史”填写。
+
+def listing_watch(bid: int) -> dict[str, Any]:
+    con, b = _require(bid, "sell")
+    in_inv: dict[str, int] | None = None
+    inv_error = ""
+    try:
+        new = _new_assets(b)
+        if new is not None:
+            in_inv = {}
+            for i in new:
+                in_inv[i["name"]] = in_inv.get(i["name"], 0) + 1
+    except FetchError as exc:
+        inv_error = str(exc)
+    rows = []
+    for l in ledger.batch_lines(con, bid):
+        rec, sold = l["received_qty"] or 0, l["sold_qty"] or 0
+        if rec <= 0 or sold >= rec or not l["list_price_each"]:
+            continue
+        row: dict[str, Any] = {"line_id": l["id"], "name": l["name"], "name_zh": l["name_zh"],
+                               "list_price": l["list_price_each"], "unsold": rec - sold}
+        try:
+            ov = market.steam_overview(l["name"])
+            row.update(low=ov["low"], median=ov["median"], volume=ov["volume"])
+            row["undercut"] = bool(ov["low"] and ov["low"] + 0.005 < l["list_price_each"])
+        except FetchError as exc:
+            row["error"] = str(exc)
+        if in_inv is not None:
+            row["in_inventory"] = in_inv.get(l["name"], 0)
+        rows.append(row)
+    return {"rows": rows, "checked_at": ledger.now(), "inventory_error": inv_error,
+            "listed_at": b["listed_at"]}
+
+
+def update_list_price(bid: int, line_id: int, price: float) -> dict[str, Any]:
+    """等待成交期间重挂后，更新挂单价，之后的监控按新价比较。"""
+    if price <= 0:
+        raise FlowError("挂单价要大于 0")
+    with _db_lock:
+        con, _ = _require(bid, "sell")
+        if line_id not in {l["id"] for l in ledger.batch_lines(con, bid)}:
+            raise FlowError("这一行不属于这一批")
+        ledger.update_line(con, line_id, list_price_each=float(price))
+        ledger.log(con, bid, "relist", f"line {line_id} → {price}")
+    return get_batch(bid)
+
+
+def watch_alerts(prev: dict[int, dict[str, Any]], cur: dict[str, Any]) -> list[str]:
+    """和上一次检查比，返回新出现的情况（被压价、回到库存），用来发通知。"""
+    msgs = []
+    for r in cur["rows"]:
+        p = prev.get(r["line_id"], {})
+        if r.get("undercut") and not p.get("undercut"):
+            msgs.append(f"{r['name_zh']} 被压价：现在最低 ¥{r['low']:.2f}，你挂的是 ¥{r['list_price']:.2f}")
+        if r.get("in_inventory", 0) > p.get("in_inventory", 0):
+            msgs.append(f"{r['name_zh']} 有 {r['in_inventory']} 件在库存里（没上架或被下架了）")
+    return msgs
+
+
+# ======================= 黑名单 =======================
+
+def blacklist_names() -> set[str]:
+    return {r["name"] for r in _con().execute("SELECT name FROM blacklist")}
+
+
+def blacklist_list() -> list[dict[str, Any]]:
+    return [_row(r) for r in _con().execute("SELECT * FROM blacklist ORDER BY added_at DESC")]
+
+
+def blacklist_add(name: str, name_zh: str = "", reason: str = "") -> list[dict[str, Any]]:
+    if not name:
+        raise FlowError("缺少饰品名")
+    with _db_lock:
+        con = _con()
+        con.execute("INSERT OR REPLACE INTO blacklist(name,name_zh,reason,added_at) VALUES (?,?,?,?)",
+                    (name, name_zh or name, reason or "手动加入", ledger.now()))
+        con.commit()
+    return blacklist_list()
+
+
+def blacklist_remove(name: str) -> list[dict[str, Any]]:
+    with _db_lock:
+        con = _con()
+        con.execute("DELETE FROM blacklist WHERE name=?", (name,))
+        con.commit()
+    return blacklist_list()
+
+
+def poor_lines(bid: int) -> list[dict[str, Any]]:
+    """一批结束后，表现不好的饰品：没卖完，或者实际比例超过了设置的上限。用来建议加入黑名单。"""
+    cfg = load_config()
+    banned = blacklist_names()
+    out = []
+    for l in ledger.batch_lines(_con(), bid):
+        rec, sold = l["received_qty"] or 0, l["sold_qty"] or 0
+        if rec <= 0 or l["name"] in banned:
+            continue
+        reason = ""
+        if sold < rec:
+            reason = f"{rec - sold} 件没卖出"
+        elif l["net_total"] and l["buy_each"]:
+            r = l["buy_each"] * sold / l["net_total"]
+            if r > cfg["max_ratio"]:
+                reason = f"实际比例 {r:.3f}，超过上限 {cfg['max_ratio']}"
+        if reason:
+            out.append({"name": l["name"], "name_zh": l["name_zh"], "reason": reason})
+    return out
+
+
+# ======================= 愿望单 =======================
+
+def wishlist_data() -> dict[str, Any]:
+    cfg = load_config()
+    items = [_row(r) for r in _con().execute("SELECT * FROM wishlist ORDER BY added_at")]
+    total = round(sum(i["price"] or 0 for i in items), 2)
+    wallet = float(cfg.get("wallet_cny") or 0)
+    need = round(max(0.0, total - wallet), 2)
+    return {"items": items, "total": total, "wallet": wallet, "need": need,
+            "full_total": round(sum((i["initial"] or i["price"] or 0) for i in items), 2)}
+
+
+def wishlist_search(term: str) -> list[dict[str, Any]]:
+    term = (term or "").strip()
+    if not term:
+        return []
+    have = {r["appid"] for r in _con().execute("SELECT appid FROM wishlist")}
+    return [{**r, "added": r["appid"] in have} for r in market.store_search(term)]
+
+
+def wishlist_add(appid: int, name: str, price: float | None = None, initial: float | None = None) -> dict[str, Any]:
+    if price is None:
+        p = market.store_prices([appid]).get(appid, {})
+        price, initial = p.get("price"), p.get("initial")
+    with _db_lock:
+        con = _con()
+        con.execute("INSERT OR IGNORE INTO wishlist(appid,name,price,initial,discount,updated_at,added_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (int(appid), name, price or 0, initial or price or 0,
+                     round((1 - (price or 0) / initial) * 100) if initial else 0, ledger.now(), ledger.now()))
+        con.commit()
+    return wishlist_data()
+
+
+def wishlist_remove(appid: int) -> dict[str, Any]:
+    with _db_lock:
+        con = _con()
+        con.execute("DELETE FROM wishlist WHERE appid=?", (int(appid),))
+        con.commit()
+    return wishlist_data()
+
+
+def wishlist_refresh(progress: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
+    appids = [r["appid"] for r in _con().execute("SELECT appid FROM wishlist")]
+    if progress:
+        progress(0, 1, "查询 Steam 商店价格")
+    prices = market.store_prices(appids) if appids else {}
+    with _db_lock:
+        con = _con()
+        for a, p in prices.items():
+            con.execute("UPDATE wishlist SET price=?, initial=?, discount=?, updated_at=? WHERE appid=?",
+                        (p["price"], p["initial"], p["discount"], ledger.now(), a))
+        con.commit()
+    return wishlist_data()
+
+
+def wishlist_import(progress: Callable[[int, int, str], None] | None = None, limit: int = 60) -> dict[str, Any]:
+    sid = load_config().get("steamid64")
+    if not sid:
+        raise FlowError("先在“准备与设置”里填写 Steam 个人资料链接")
+    appids = market.steam_wishlist(sid)
+    have = {r["appid"] for r in _con().execute("SELECT appid FROM wishlist")}
+    todo = [a for a in appids if a not in have][:limit]
+    prices = market.store_prices(todo) if todo else {}
+    for i, a in enumerate(todo, 1):
+        name = market.app_name(a)
+        if progress:
+            progress(i, len(todo), name)
+        p = prices.get(a, {})
+        wishlist_add(a, name, p.get("price", 0), p.get("initial", 0))
+    d = wishlist_data()
+    d["imported"] = len(todo)
+    d["skipped"] = max(0, len([a for a in appids if a not in have]) - len(todo))
+    return d
+
+
+# ======================= 挂刀指数 =======================
+
+WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+
+def index_data(days: float | None = 30) -> dict[str, Any]:
+    con = _con()
+    if days:
+        since = (datetime.now() - timedelta(days=days)).replace(microsecond=0).isoformat(sep=" ")
+        rows = con.execute("SELECT * FROM market_index WHERE ts>=? ORDER BY ts", (since,)).fetchall()
+    else:
+        rows = con.execute("SELECT * FROM market_index ORDER BY ts").fetchall()
+    pts = [_row(r) for r in rows]
+    stats: dict[str, Any] = {"count": len(pts)}
+    if pts:
+        meds = [p["median"] for p in pts if p["median"]]
+        stats.update(latest=pts[-1]["median"], latest_best=pts[-1]["best"], avg=round(sum(meds) / len(meds), 4),
+                     low=min(meds), high=max(meds), first_ts=pts[0]["ts"], last_ts=pts[-1]["ts"])
+        by_wd: dict[int, list[float]] = {}
+        for p in pts:
+            by_wd.setdefault(datetime.fromisoformat(p["ts"]).weekday(), []).append(p["median"])
+        stats["weekday"] = [{"day": WEEKDAYS[d], "avg": round(sum(v) / len(v), 4), "n": len(v)}
+                            for d, v in sorted(by_wd.items())]
+        stats["vs_avg"] = round(pts[-1]["median"] - stats["avg"], 4)
+    return {"points": pts, "stats": stats}
 
 
 # ======================= 总览 / 账本 =======================
@@ -466,8 +730,8 @@ def ledger_data() -> dict[str, Any]:
 
 def export() -> dict[str, Any]:
     con = _con()
-    p1, p2 = ledger.export_csv(con), ledger.export_batches_csv(con)
-    return {"ledger": str(p1), "batches": str(p2)}
+    p1, p2, p3 = ledger.export_csv(con), ledger.export_batches_csv(con), ledger.export_xlsx(con)
+    return {"ledger": str(p1), "batches": str(p2), "xlsx": str(p3)}
 
 
 # ======================= 设置 =======================
@@ -478,16 +742,17 @@ def get_config() -> dict[str, Any]:
 
 NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_price_cny": float,
            "min_steam_volume_24h": int, "kinds_per_batch": int, "pad_percent": int, "protection_days": int,
-           "auto_scan_hours": float, "alert_below": float}
+           "auto_scan_hours": float, "alert_below": float, "wallet_cny": float}
 
 
 FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
             "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种",
             "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
-            "alert_below": "提醒阈值"}
+            "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额"}
 LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
           "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10),
-          "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2)}
+          "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2),
+          "wallet_cny": (0, 100000)}
 BUY_MARKETS = {"buff163", "youpin", "c5game"}
 
 

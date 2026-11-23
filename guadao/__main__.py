@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
             con = ledger.connect()
             print(ledger.export_csv(con))
             print(ledger.export_batches_csv(con))
+            print(ledger.export_xlsx(con))
         elif args.cmd == "links":
             wizard.show_links()
         elif args.cmd == "gui" or args.cmd is None:

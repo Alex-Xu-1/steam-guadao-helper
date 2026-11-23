@@ -348,7 +348,7 @@ def show_report() -> None:
                  [[r["ts"][:16], r["n"], f"{r['best']:.3f}", f"{r['p25']:.3f}", f"{r['median']:.3f}"] for r in d["index"][-10:]],
                  right=[1, 2, 3, 4])
     e = flow.export()
-    ui.say(ui.dim(f"\n明细：{e['ledger']}\n批次：{e['batches']}"))
+    ui.say(ui.dim(f"\nExcel：{e['xlsx']}\n明细：{e['ledger']}\n批次：{e['batches']}"))
 
 
 def show_links() -> None:
