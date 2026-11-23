@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -15,7 +16,8 @@ from .paths import CACHE, ensure_dirs
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 
-_last_hit: dict[str, float] = {}
+_next_slot: dict[str, float] = {}
+_throttle_lock = threading.Lock()
 
 
 class FetchError(RuntimeError):
@@ -23,11 +25,15 @@ class FetchError(RuntimeError):
 
 
 def _throttle(host: str, min_interval: float) -> None:
-    last = _last_hit.get(host, 0.0)
-    wait = min_interval - (time.time() - last)
-    if wait > 0:
-        time.sleep(wait)
-    _last_hit[host] = time.time()
+    """同一网站的请求至少间隔 min_interval 秒。多个线程同时请求时，在锁里依次预约时间点。"""
+    if min_interval <= 0:
+        return
+    with _throttle_lock:
+        now = time.time()
+        slot = max(now, _next_slot.get(host, 0.0))
+        _next_slot[host] = slot + min_interval
+    if slot > now:
+        time.sleep(slot - now)
 
 
 def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: int = 2,

@@ -3,7 +3,7 @@
     python3 -m guadao.app            # 或双击 挂刀助手.app
     python3 -m guadao.app --no-window  # 只启动服务，打印地址（调试用）
 
-关掉窗口约 30–60 秒后，后台进程自动退出。重复启动时，会直接打开已经在运行的那个实例。
+关掉窗口约 3 分钟后，后台进程自动退出。重复启动时，会直接打开已经在运行的那个实例。
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from pathlib import Path
 
 from .paths import DATA, LOCK_PATH, ensure_dirs
 from .server import App, serve_forever
+
+IDLE_TIMEOUT = 180  # 秒；页面每 5 秒发一次心跳
 
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -48,7 +50,10 @@ def open_window(url: str) -> None:
         profile.mkdir(parents=True, exist_ok=True)
         subprocess.Popen(
             [chrome, f"--app={url}", f"--user-data-dir={profile}", "--window-size=1280,860",
-             "--no-first-run", "--no-default-browser-check", "--disable-features=Translate"],
+             "--no-first-run", "--no-default-browser-check", "--disable-features=Translate",
+             # 窗口最小化或被挡住时，Chrome 默认会把定时器限流到每分钟一次，心跳就断了
+             "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+             "--disable-backgrounding-occluded-windows"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
         )
     else:
@@ -94,7 +99,8 @@ def main(argv: list[str] | None = None) -> int:
             open_window(url)
 
     try:
-        serve_forever(port=args.port, idle_timeout=None if args.no_window else 30, on_ready=ready)
+        # 没装 Chrome、用普通浏览器标签页打开时上面的参数无效，所以超时也放宽到 3 分钟
+        serve_forever(port=args.port, idle_timeout=None if args.no_window else IDLE_TIMEOUT, on_ready=ready)
     finally:
         try:
             info = json.loads(LOCK_PATH.read_text(encoding="utf-8"))

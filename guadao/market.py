@@ -304,8 +304,15 @@ def inventory(steamid: str) -> list[dict[str, Any]]:
         data = get_json(url, min_interval=6, retries=1)
     except FetchError as exc:
         raise FetchError("读取库存失败。请确认 Steam 隐私设置里“库存”为公开，稍后再试。") from exc
-    if not data or "assets" not in data:
-        return []
+    # 只有 Steam 明确返回成功时才相信结果；null 或 success≠1 一律当失败，不能当成空库存
+    if not isinstance(data, dict) or data.get("success") != 1:
+        raise FetchError("Steam 没有返回库存数据（可能被限流或库存不公开），请稍后再试。")
+    if "assets" not in data:
+        if int(data.get("total_inventory_count") or 0) == 0:
+            return []
+        raise FetchError("Steam 返回的库存数据不完整，请稍后再试。")
+    if data.get("more_items"):
+        raise FetchError("库存超过 2000 件，程序暂时无法完整读取，请改为手动核对。")
     desc = {(d["classid"], d.get("instanceid", "0")): d for d in data.get("descriptions", [])}
     items = []
     for a in data["assets"]:

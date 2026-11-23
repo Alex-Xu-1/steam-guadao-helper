@@ -111,8 +111,10 @@ def create_batch(target: float, lines: list[dict[str, Any]]) -> dict[str, Any]:
         if ledger.active_batch(con):
             raise FlowError("还有一批没完成。先完成或取消当前这批，再开始新的。")
         bid = ledger.new_batch(con, target, lines)
-    snapshot_inventory(bid)
-    return get_batch(bid)
+    snap = snapshot_inventory(bid)
+    d = get_batch(bid)
+    d["snapshot"] = snap
+    return d
 
 
 def get_batch(bid: int) -> dict[str, Any]:
@@ -176,6 +178,15 @@ def snapshot_inventory(bid: int) -> dict[str, Any]:
         con.execute("UPDATE batches SET inv_before=? WHERE id=?", (json.dumps([i["assetid"] for i in inv]), bid))
         con.commit()
     return {"ok": True, "count": len(inv)}
+
+
+def retry_snapshot(bid: int) -> dict[str, Any]:
+    """下单阶段重新记录库存快照。只能在收货前做，否则新收到的饰品会被算进“原有库存”。"""
+    _require(bid, "buy")
+    snap = snapshot_inventory(bid)
+    d = get_batch(bid)
+    d["snapshot"] = snap
+    return d
 
 
 def record_buy(bid: int, line_id: int, qty: int, price: float, skipped: bool = False) -> dict[str, Any]:
@@ -352,8 +363,25 @@ def confirm_listing(bid: int) -> dict[str, Any]:
 
 # ---------- 成交 ----------
 
+def sell_rows(bid: int) -> list[dict[str, Any]]:
+    """成交表的当前值：已保存的件数和成交价；没保存过就是 0 件、价格默认取挂单价。"""
+    con = _con()
+    rows = []
+    for l in ledger.batch_lines(con, bid):
+        if (l["received_qty"] or 0) <= 0:
+            continue
+        rows.append({"line_id": l["id"], "name_zh": l["name_zh"], "received": l["received_qty"],
+                     "sold": l["sold_qty"] or 0, "price": l["sold_price_each"] or l["list_price_each"],
+                     "buy_each": l["buy_each"]})
+    return rows
+
+
 def sell_guess(bid: int) -> dict[str, Any]:
-    con, b = _require(bid, "sell")
+    """读取库存，数出每种饰品有几件已经不在库存里。
+
+    挂单中的饰品也不在库存里，所以这只是“最多卖出了几件”的上限，只作参考，不作为默认值。
+    """
+    _, b = _require(bid, "sell")
     remaining: dict[str, int] | None = None
     reason = ""
     try:
@@ -366,16 +394,12 @@ def sell_guess(bid: int) -> dict[str, Any]:
             reason = "没有库存快照，请按 Steam 市场历史填写。"
     except FetchError as exc:
         reason = str(exc)
-    rows = []
-    for l in ledger.batch_lines(con, bid):
-        if (l["received_qty"] or 0) <= 0:
-            continue
-        guess = l["sold_qty"] or l["received_qty"]
-        if remaining is not None:
-            guess = max(0, l["received_qty"] - remaining.get(l["name"], 0))
-        rows.append({"line_id": l["id"], "name_zh": l["name_zh"], "received": l["received_qty"],
-                     "sold_guess": guess, "price": l["list_price_each"], "buy_each": l["buy_each"]})
-    return {"auto": remaining is not None, "reason": reason, "rows": rows}
+    gone: dict[int, int] = {}
+    if remaining is not None:
+        for l in ledger.batch_lines(_con(), b["id"]):
+            if (l["received_qty"] or 0) > 0:
+                gone[l["id"]] = max(0, l["received_qty"] - remaining.get(l["name"], 0))
+    return {"auto": remaining is not None, "reason": reason, "gone": gone}
 
 
 def record_sales(bid: int, entries: dict[int, dict[str, float]], finish: bool) -> dict[str, Any]:
@@ -391,6 +415,7 @@ def record_sales(bid: int, entries: dict[int, dict[str, float]], finish: bool) -
             if sold and price <= 0:
                 raise FlowError(f"请填写 {l['name_zh']} 的成交单价")
             ledger.update_line(con, l["id"], sold_qty=sold,
+                               sold_price_each=price if sold else None,
                                net_total=ledger.net_for_sale(price, sold) if sold else None,
                                sold_at=ledger.now() if sold else None)
         if finish:
@@ -456,20 +481,41 @@ NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_
            "auto_scan_hours": float, "alert_below": float}
 
 
+FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
+            "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种",
+            "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
+            "alert_below": "提醒阈值"}
+LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
+          "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10),
+          "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2)}
+BUY_MARKETS = {"buff163", "youpin", "c5game"}
+
+
 def update_config(patch: dict[str, Any]) -> dict[str, Any]:
     cfg = load_config()
     for k, v in patch.items():
         if k in NUMERIC:
+            name = FIELD_ZH.get(k, k)
             try:
-                cfg[k] = NUMERIC[k](v)
+                x = float(v)
             except (TypeError, ValueError):
-                raise FlowError(f"“{k}”需要是数字")
-        elif k in {"buy_market", "auto_scan"}:
+                raise FlowError(f"“{name}”需要填数字")
+            lo, hi = LIMITS[k]
+            if not lo <= x <= hi:
+                raise FlowError(f"“{name}”要在 {lo:g} 到 {hi:g} 之间")
+            cfg[k] = int(round(x)) if NUMERIC[k] is int else x
+        elif k == "auto_scan":
+            cfg[k] = bool(v)
+        elif k == "buy_market":
+            if v not in BUY_MARKETS:
+                raise FlowError("买入平台只支持 BUFF、悠悠有品、C5GAME")
             cfg[k] = v
         elif k == "setup" and isinstance(v, dict):
             cfg["setup"] = {**(cfg.get("setup") or {}), **{str(a): bool(b) for a, b in v.items()}}
     if cfg["min_price_cny"] > cfg["max_price_cny"]:
         raise FlowError("单件最低价不能高于最高价")
+    if cfg["min_ratio"] > cfg["max_ratio"]:
+        raise FlowError("最低比例不能高于最高比例，否则扫描永远没有结果")
     save_config(cfg)
     return cfg
 

@@ -167,6 +167,12 @@ def step_plan(engine: str) -> int | None:
             return None
     b = flow.create_batch(target, lines)
     ui.say(ui.green(f"已创建第 {b['id']} 批。"))
+    snap = b.get("snapshot") or {}
+    while not snap.get("ok") and load_config().get("steamid64"):
+        ui.warn(f"没能记录下单前的库存：{snap.get('reason')}。收货时将无法自动核对。")
+        if not ui.confirm("现在重试（必须在收到任何饰品之前）", True):
+            break
+        snap = flow.retry_snapshot(b["id"]).get("snapshot") or {}
     return b["id"]
 
 
@@ -285,10 +291,15 @@ def step_sell(b) -> bool:
     bid = b["id"]
     ui.rule(f"第 {bid} 批 · 记录成交")
     g = flow.sell_guess(bid)
+    if g["auto"]:
+        ui.say(ui.dim("“已不在库存”包含还挂着没卖的饰品，只是上限，请以市场历史为准。"))
+    elif g["reason"]:
+        ui.warn(g["reason"])
     ui.open_url("https://steamcommunity.com/market/#tab_myhistory")
     entries, all_sold = {}, True
-    for r in g["rows"]:
-        sold = ui.ask_int(f"{r['name_zh']} 已卖出几件（共 {r['received']}）", r["sold_guess"], 0, r["received"])
+    for r in flow.sell_rows(bid):
+        hint = f"，已不在库存 {g['gone'][r['line_id']]} 件" if r["line_id"] in g["gone"] else ""
+        sold = ui.ask_int(f"{r['name_zh']} 已卖出几件（共 {r['received']}{hint}）", r["sold"], 0, r["received"])
         price = ui.ask_float("  成交单价（买家支付价，元）", r["price"] or 0, 0, 200000) if sold else 0
         entries[r["line_id"]] = {"sold": sold, "price": price}
         all_sold &= sold == r["received"]

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS lines (
   received_qty INTEGER DEFAULT 0,
   list_price_each REAL,
   sold_qty INTEGER DEFAULT 0,
+  sold_price_each REAL,
   net_total REAL,
   sold_at TEXT,
   notes TEXT DEFAULT ''
@@ -84,7 +85,21 @@ def connect() -> sqlite3.Connection:
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    _migrate(con)
     return con
+
+
+MIGRATIONS = {"lines": {"sold_price_each": "REAL"}}
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """给旧账本补上后来新增的列。"""
+    for table, cols in MIGRATIONS.items():
+        have = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        for col, typ in cols.items():
+            if col not in have:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+    con.commit()
 
 
 def log(con: sqlite3.Connection, batch_id: int | None, kind: str, detail: str = "") -> None:
@@ -166,7 +181,7 @@ def net_for_sale(price_each_cny: float, qty: int) -> float:
 LINE_HEADERS = [
     "批次", "批次创建", "状态", "饰品", "英文名", "平台", "计划件数", "计划买入单价", "计划比例",
     "实际买入件数", "实际买入单价", "买入总额", "买入时间", "收货件数", "收货时间", "可出售时间",
-    "Steam 挂单单价", "已卖件数", "Steam 到手总额", "实际比例", "卖出时间", "备注",
+    "Steam 挂单单价", "已卖件数", "成交单价（买家支付）", "Steam 到手总额", "实际比例", "卖出时间", "备注",
 ]
 
 
@@ -188,7 +203,7 @@ def export_csv(con: sqlite3.Connection, path: Path | None = None) -> Path:
                 r["batch_id"], r["b_created"], STATUS_ZH.get(r["b_status"], r["b_status"]), r["name_zh"], r["name"],
                 r["platform"], r["qty"], r["plan_buy_each"], r["plan_ratio"], r["bought_qty"], r["buy_each"],
                 round(spent, 2) if spent else "", r["bought_at"], r["received_qty"], r["received_at"], r["unlock_at"],
-                r["list_price_each"], r["sold_qty"], r["net_total"], real_ratio, r["sold_at"], r["notes"],
+                r["list_price_each"], r["sold_qty"], r["sold_price_each"], r["net_total"], real_ratio, r["sold_at"], r["notes"],
             ])
     return path
 

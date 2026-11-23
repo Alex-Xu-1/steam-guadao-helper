@@ -19,7 +19,7 @@
 | 准备与设置 | 首次准备清单、Steam 个人资料链接、选饰品条件、比例到价提醒 |
 
 - 页面里的 Steam / BUFF / 悠悠链接会在你**平时用的浏览器**里打开，因为你在那里登录了 Steam、装了 Steam Economy Enhancer。
-- 关掉窗口后约 30–60 秒，后台自动退出。进度都保存在 `data/ledger.db`。
+- 关掉窗口约 3 分钟后，后台自动退出；窗口最小化或被挡住不影响。进度都保存在 `data/ledger.db`。
 - 第一次打开如果 macOS 提示“无法验证开发者”，在访达里右键 App → 打开。
 - 可以把 App 拖到程序坞。**移动项目文件夹后**，需要重新生成 App：`bash scripts/build_mac_app.sh`。
 - 没有 Chrome 时会用默认浏览器打开；也可以在终端运行 `python3 -m guadao` 打开图形界面。

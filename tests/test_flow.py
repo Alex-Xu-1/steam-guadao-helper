@@ -60,14 +60,19 @@ class FlowTests(unittest.TestCase):
         b = flow.confirm_listing(bid)
         self.assertEqual(b["status"], "sell")
 
+        # 没保存过时，成交表默认 0 件，不能拿库存推算当默认值
+        self.assertEqual([r["sold"] for r in flow.sell_rows(bid)], [0, 0])
         self.fake.take(l1["name"], 2)
         self.fake.take(l2["name"], 1)
         g = flow.sell_guess(bid)
-        guess = {x["line_id"]: x["sold_guess"] for x in g["rows"]}
-        self.assertEqual(guess, {l1["id"]: 2, l2["id"]: 1})
+        self.assertEqual(g["gone"], {l1["id"]: 2, l2["id"]: 1})
+        self.assertEqual([r["sold"] for r in flow.sell_rows(bid)], [0, 0])
 
-        b = flow.record_sales(bid, {l1["id"]: {"sold": 2, "price": 94.99}, l2["id"]: {"sold": 1, "price": 94.99}}, False)
+        b = flow.record_sales(bid, {l1["id"]: {"sold": 2, "price": 94.99}, l2["id"]: {"sold": 1, "price": 93.50}}, False)
         self.assertEqual(b["status"], "sell")
+        # 部分保存后回显的是刚保存的件数和成交价
+        rows = {r["line_id"]: r for r in flow.sell_rows(bid)}
+        self.assertEqual((rows[l2["id"]]["sold"], rows[l2["id"]]["price"]), (1, 93.50))
         b = flow.record_sales(bid, {l2["id"]: {"sold": 2, "price": 94.99}}, True)
         self.assertEqual(b["status"], "done")
         s = b["summary"]
@@ -77,6 +82,32 @@ class FlowTests(unittest.TestCase):
         d = flow.dashboard()
         self.assertIsNone(d["active"])
         self.assertEqual(d["totals"]["batches"], 1)
+
+    def test_snapshot_failure_reported_and_retryable(self):
+        from guadao import market
+        from guadao.net import FetchError
+        ok_inventory = market.inventory
+
+        def broken(sid):
+            raise FetchError("Steam 没有返回库存数据")
+
+        market.inventory = broken
+        b = flow.create_batch(100, PLAN_LINES)
+        self.assertFalse(b["has_inventory_snapshot"])
+        self.assertFalse(b["snapshot"]["ok"])
+        self.assertIn("Steam", b["snapshot"]["reason"])
+
+        market.inventory = ok_inventory
+        b = flow.retry_snapshot(b["id"])
+        self.assertTrue(b["snapshot"]["ok"])
+        self.assertTrue(b["has_inventory_snapshot"])
+
+        # 进入收货后不允许再重拍快照
+        for l in b["lines"]:
+            flow.record_buy(b["id"], l["id"], l["qty"], 10)
+        flow.finish_buying(b["id"])
+        with self.assertRaises(flow.FlowError):
+            flow.retry_snapshot(b["id"])
 
     def test_skip_all_cancels(self):
         b = flow.create_batch(100, PLAN_LINES)

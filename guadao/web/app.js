@@ -101,6 +101,7 @@ const S = {
   sell: null,
   ledger: null,
   lastDone: null,
+  buyDraft: {},        // 下单页未保存的输入，按行 id 保存，重新渲染时填回
   busy: false,
 };
 
@@ -129,6 +130,7 @@ async function route() {
   } catch (e) { fail(e); }
   render();
   $("#main").focus({ preventScroll: true });
+  if (S.page === "batch" && S.batch && S.batch.status === "list" && !S.suggest && !S.busy) ACTIONS.suggest().catch(fail);
 }
 
 async function loadDash() {
@@ -270,14 +272,22 @@ function progressBar(pg) {
 function viewBuy(b) {
   const lines = b.lines;
   const recorded = lines.filter((l) => l.bought_at).length;
-  return stepCard(2, "在 BUFF 逐件下单", "manual", `
+  const hasProfile = S.cfg && S.cfg.steamid64;
+  const snapNote = !hasProfile
+    ? `<p class="small muted">没有填写 Steam 个人资料链接，收货和成交需要手动核对。<button class="btn link" data-go="setup">去填写</button></p>`
+    : !b.has_inventory_snapshot
+      ? `<div class="note">还没记录下单前的库存（${esc((b.snapshot && b.snapshot.reason) || "可能是 Steam 限流")}），收货时没法自动核对。请在收到任何饰品之前重试。
+          <div class="row" style="margin-top:8px"><button class="btn sm" data-act="snapshot-retry" ${S.busy ? "disabled" : ""}>重新记录库存</button></div></div>`
+      : "";
+  return stepCard(2, "在 BUFF 逐件下单", "manual", `${snapNote}
     <ol class="steps-text"><li>点“打开 BUFF”，确认名称和磨损一致，买最低价或接近最低价的在售商品。</li>
       <li>付款后，在这里填实际件数和单价，点“记录”。不想买的点“跳过”。</li></ol>
     <div class="note bad"><b>只在平台内付款。</b>任何要你走微信、支付宝私下转账的卖家都不要理。</div>
     <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">计划</th><th>打开</th><th class="r">实际件数</th><th class="r">实际单价</th><th class="r">比例</th><th></th></tr></thead><tbody>
     ${lines.map((l) => {
       const done = !!l.bought_at, skip = done && l.notes === "跳过";
-      const q = done ? l.bought_qty : l.qty, pr = done ? (l.buy_each ?? "") : l.plan_buy_each;
+      const dr = !done && S.buyDraft[l.id];
+      const q = done ? l.bought_qty : (dr ? dr.qty : l.qty), pr = done ? (l.buy_each ?? "") : (dr ? dr.price : l.plan_buy_each);
       return `<tr class="${skip ? "skip" : done ? "done" : ""}" data-line="${l.id}">
         <td class="name">${esc(l.name_zh)}<small>${esc(l.name)}</small></td>
         <td class="r num">${l.qty} × ${yuan(l.plan_buy_each)}</td>
@@ -373,19 +383,23 @@ function viewConfirm() {
 // ---- 成交 ----
 function viewSell(b) {
   const sg = S.sell;
-  const rows = sg ? sg.rows : b.lines.filter((l) => l.received_qty > 0).map((l) => ({
-    line_id: l.id, name_zh: l.name_zh, received: l.received_qty, sold_guess: l.sold_qty || l.received_qty, price: l.list_price_each, buy_each: l.buy_each }));
+  const gone = (sg && sg.gone) || {};
+  const rows = b.lines.filter((l) => l.received_qty > 0).map((l) => ({
+    line_id: l.id, name_zh: l.name_zh, received: l.received_qty, sold: l.sold_qty || 0,
+    price: l.sold_price_each ?? l.list_price_each, buy_each: l.buy_each, gone: gone[l.id] }));
   return stepCard(7, "核对成交并记录到手金额", "manual", `
     <p>打开 Steam 市场的“我的市场历史”核对。程序会按 Steam 手续费规则算出实际到手额和比例。</p>
     <div class="row"><button class="btn" data-open="https://steamcommunity.com/market/#tab_myhistory">打开市场历史</button>
-      <button class="btn" data-act="sell-guess" ${S.busy ? "disabled" : ""}>根据库存推算已卖件数</button></div>
-    ${sg && sg.auto ? `<p class="small muted">挂单中的饰品也会从库存里消失，推算只是参考，以市场历史为准。</p>` : ""}
+      <button class="btn" data-act="sell-guess" ${S.busy ? "disabled" : ""}>查看库存里还剩几件</button>
+      ${sg && sg.auto ? `<button class="btn ghost" data-act="sell-use-gone">把“已不在库存”的件数填进去</button>` : ""}</div>
+    ${sg && sg.auto ? `<p class="note">“已不在库存”包含<b>还挂着没卖出</b>的饰品，只是卖出件数的上限。请以市场历史为准填写“已卖”。</p>` : ""}
     ${sg && sg.reason ? `<p class="note">${esc(sg.reason)}</p>` : ""}
-    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">共</th><th class="r">已卖</th><th class="r">成交单价（买家支付）</th><th class="r">到手合计</th><th class="r">实际比例</th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">共</th><th class="r">已不在库存</th><th class="r">已卖</th><th class="r">成交单价（买家支付）</th><th class="r">到手合计</th><th class="r">实际比例</th></tr></thead><tbody>
     ${rows.map((r) => {
-      const ne = r.price ? netEach(Number(r.price)) : 0, net = ne * r.sold_guess;
-      return `<tr data-line="${r.line_id}" data-buy="${r.buy_each || 0}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.received}</td>
-        <td class="r"><input type="number" min="0" max="${r.received}" step="1" value="${r.sold_guess}" data-sold data-max="${r.received}" style="width:70px"></td>
+      const ne = r.price ? netEach(Number(r.price)) : 0, net = ne * r.sold;
+      return `<tr data-line="${r.line_id}" data-buy="${r.buy_each || 0}" data-gone="${r.gone ?? ""}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.received}</td>
+        <td class="r num muted">${r.gone ?? "—"}</td>
+        <td class="r"><input type="number" min="0" max="${r.received}" step="1" value="${r.sold}" data-sold data-max="${r.received}" style="width:70px"></td>
         <td class="r"><input type="number" min="0" step="0.01" value="${r.price ?? ""}" data-sold-price></td>
         <td class="r num" data-net>${net ? yuan(net) : "—"}</td><td class="r num ${ratioCls(ne ? r.buy_each / ne : 0)}" data-ratio>${ne ? r3(r.buy_each / ne) : "—"}</td></tr>`;
     }).join("")}</tbody></table></div>
@@ -518,6 +532,10 @@ document.addEventListener("input", (ev) => {
     const p = el.closest(".card").querySelector(".row.between p");
     if (p) p.innerHTML = `预计花费 <b class="mono">${yuan(t.cash)}</b>，到手余额 <b class="mono">${yuan(t.net)}</b>（目标 ${yuan(S.plan.target)}），综合比例 <b class="mono ${ratioCls(t.ratio)}">${r3(t.ratio)}</b>`;
   }
+  if (el.matches("[data-buy-qty],[data-buy-price]")) {
+    const tr = el.closest("tr");
+    S.buyDraft[tr.dataset.line] = { qty: $("[data-buy-qty]", tr).value, price: $("[data-buy-price]", tr).value };
+  }
   if (el.matches("[data-buy-price]")) {
     const tr = el.closest("tr"), l = S.batch.lines.find((x) => x.id == tr.dataset.line);
     $("[data-buy-ratio]", tr).textContent = l && l.plan_net_each ? r3(Number(el.value) / l.plan_net_each) : "—";
@@ -557,9 +575,16 @@ document.addEventListener("change", async (ev) => {
   }
 });
 
+function clearDraft(id) {
+  const next = {};
+  for (const k of Object.keys(S.buyDraft)) if (k !== String(id)) next[k] = S.buyDraft[k];
+  S.buyDraft = next;
+}
+
 async function refreshBatch(data) {
   S.batch = data;
   S.receipt = S.waitInfo = S.suggest = S.sell = null;
+  if (!data || data.status !== "buy") S.buyDraft = {};
   $("#navDot").hidden = !(data && !["done", "cancelled"].includes(data.status));
   if (data && data.status === "done") { S.lastDone = data; S.batch = null; S.plan = null; }
   if (data && data.status === "cancelled") { S.batch = null; }
@@ -587,6 +612,7 @@ const ACTIONS = {
     const lines = S.plan.lines.filter((l) => l.qty > 0);
     const data = await api("batch", { target: S.plan.target, lines });
     S.plan = null; toast(`已创建第 ${data.id} 批`); refreshBatch(data);
+    if (data.snapshot && !data.snapshot.ok && S.cfg && S.cfg.steamid64) toast("没能记录下单前的库存：" + data.snapshot.reason, true);
   },
   async "cancel-batch"() {
     if (!(await ask("取消这一批？", "已经下单的饰品不会受影响，只是这一批不再跟踪。这个操作不能撤销。", "取消本批"))) return;
@@ -597,10 +623,24 @@ const ACTIONS = {
     const tr = btn.closest("tr");
     const qty = Number($("[data-buy-qty]", tr).value), price = Number($("[data-buy-price]", tr).value);
     if (qty > 0 && !(price > 0)) throw new Error("请填写实际单价");
-    refreshBatch(await api(`batch/${S.batch.id}/buy`, { line_id: Number(tr.dataset.line), qty, price }));
+    const data = await api(`batch/${S.batch.id}/buy`, { line_id: Number(tr.dataset.line), qty, price });
+    clearDraft(tr.dataset.line);
+    refreshBatch(data);
   },
   async "buy-skip"(btn) {
-    refreshBatch(await api(`batch/${S.batch.id}/buy`, { line_id: Number(btn.closest("tr").dataset.line), skipped: true }));
+    const id = btn.closest("tr").dataset.line;
+    const data = await api(`batch/${S.batch.id}/buy`, { line_id: Number(id), skipped: true });
+    clearDraft(id);
+    refreshBatch(data);
+  },
+  async "snapshot-retry"() {
+    S.busy = { label: "读取库存" }; render();
+    try {
+      const data = await runJob(api(`batch/${S.batch.id}/snapshot`, {}));
+      S.batch = data;
+      if (data.snapshot && data.snapshot.ok) toast(`已记录下单前的库存（${data.snapshot.count} 件）`);
+      else toast(data.snapshot ? data.snapshot.reason : "记录失败", true);
+    } finally { S.busy = false; render(); }
   },
   async "buy-done"() { refreshBatch(await api(`batch/${S.batch.id}/buy/done`, {})); },
   async "receive-check"() {
@@ -654,10 +694,18 @@ const ACTIONS = {
     try { S.sell = await runJob(api(`batch/${S.batch.id}/sell/guess`, {})); }
     finally { S.busy = false; render(); }
   },
+  async "sell-use-gone"() {
+    $$("tr[data-line]").forEach((tr) => {
+      if (tr.dataset.gone !== "") { const i = $("[data-sold]", tr); i.value = tr.dataset.gone; i.dispatchEvent(new Event("input", { bubbles: true })); }
+    });
+    toast("已填入。请对照市场历史，把还挂着没卖的件数减掉。");
+  },
   async "sell-save"() { await saveSales(false); },
   async "sell-finish"() {
     const partial = $$("tr[data-line]").some((tr) => Number($("[data-sold]", tr).value) < Number($("[data-sold]", tr).dataset.max));
-    if (partial && !(await ask("还有没卖出的，确定完成？", "没卖出的饰品会留在你的库存里，本批按已卖出的部分结算。也可以先点“先保存，稍后再记”，撤下重挂后再来。", "标记完成", false))) return;
+    const msg = (partial ? "还有没卖出的饰品，它们会留在你的库存里，本批按已卖出的部分结算。\n\n" : "")
+      + "请确认表格里的件数和成交价已经对照过 Steam“我的市场历史”。挂着没卖的饰品不能算作已卖。";
+    if (!(await ask("确认本批成交记录？", msg, "确认完成", false))) return;
     await saveSales(true);
   },
   async scan() {

@@ -136,6 +136,8 @@ class App:
         if action == "buy":
             return flow.record_buy(bid, int(body["line_id"]), int(body.get("qty") or 0),
                                    float(body.get("price") or 0), bool(body.get("skipped")))
+        if action == "snapshot":
+            return {"job": self.jobs.start("snapshot", lambda p: flow.retry_snapshot(bid))}
         if action == "buy/done":
             return flow.finish_buying(bid)
         if action == "receive/check":
