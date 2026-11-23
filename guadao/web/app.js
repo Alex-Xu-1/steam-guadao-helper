@@ -1153,7 +1153,9 @@ const ACTIONS = {
       const m = $("#profileMsg");
       if (r.cleared) { m.textContent = "已清除。"; return; }
       m.className = "small " + (r.inventory_error ? "" : "ratio-good");
-      m.textContent = r.inventory_error ? `已识别 ID，但库存读取失败：${r.inventory_error}` : `库存可以读取，目前 CS2 库存 ${r.inventory_count} 件。`;
+      m.textContent = r.inventory_error ? `已识别 ID，但库存读取失败：${r.inventory_error}`
+        : r.inventory_count ? `库存可以读取，目前 CS2 库存 ${r.inventory_count} 件。`
+        : "库存是公开的，目前还没有 CS2 物品。第一次买入饰品后，程序就能自动核对收货。";
     } catch (e) { const m = $("#profileMsg"); m.textContent = e.message; m.className = "small ratio-bad"; }
   },
   async "save-config"() {

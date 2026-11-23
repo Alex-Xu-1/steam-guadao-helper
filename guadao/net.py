@@ -21,7 +21,11 @@ _throttle_lock = threading.Lock()
 
 
 class FetchError(RuntimeError):
-    pass
+    """网络请求失败。status 是 HTTP 状态码（拿不到时为 None），调用方可以据此区分限流、无权限等情况。"""
+
+    def __init__(self, msg: str, status: int | None = None) -> None:
+        super().__init__(msg)
+        self.status = status
 
 
 def _throttle(host: str, min_interval: float) -> None:
@@ -73,7 +77,8 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             last_err = exc
             time.sleep(2 * (attempt + 1))
-    raise FetchError(f"请求失败：{_safe(url)}（{last_err}）")
+    status = last_err.code if isinstance(last_err, urllib.error.HTTPError) else None
+    raise FetchError(f"请求失败：{_safe(url)}（{last_err}）", status=status)
 
 
 def get_json(url: str, *, cache_seconds: float = 0, min_interval: float = 0.0, refresh: bool = False,

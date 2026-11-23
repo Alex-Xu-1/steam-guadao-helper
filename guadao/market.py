@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import math
+import json
 import re
 import urllib.parse
 from dataclasses import asdict, dataclass, field
@@ -492,15 +493,38 @@ def resolve_steamid(profile: str) -> str:
     return m.group(1)
 
 
+RATE_LIMITED = "Steam 暂时限制了库存查询（请求太频繁），请过几分钟再试。"
+
+
+def inventory_public(steamid: str) -> bool:
+    """库存是否公开：读 Steam 社区物品库存（appid 753）。能读到就说明库存公开。
+
+    用 JSON 接口而不是库存网页：Steam 会对程序发出的网页请求返回空内容。"""
+    url = f"https://steamcommunity.com/inventory/{steamid}/753/6?count=1"
+    try:
+        data = get_json(url, min_interval=6, retries=0)
+    except FetchError as exc:
+        if exc.status == 429:
+            raise FetchError(RATE_LIMITED, status=429) from exc
+        return False
+    return isinstance(data, dict) and data.get("success") == 1
+
+
 def inventory(steamid: str) -> list[dict[str, Any]]:
     url = f"https://steamcommunity.com/inventory/{steamid}/730/2?l=schinese&count=2000"
     try:
         data = get_json(url, min_interval=6, retries=1)
     except FetchError as exc:
-        raise FetchError("读取库存失败。请确认 Steam 隐私设置里“库存”为公开，稍后再试。") from exc
-    # 只有 Steam 明确返回成功时才相信结果；null 或 success≠1 一律当失败，不能当成空库存
+        if exc.status == 429:
+            raise FetchError(RATE_LIMITED, status=429) from exc
+        data = None
+    # 只有 Steam 明确返回成功时才相信结果；null 或 success≠1 一律当失败，不能直接当成空库存。
+    # 但 Steam 对“库存公开、只是还没有 CS2 物品”的账号也返回 401 + null，和“库存不公开”一模一样，
+    # 所以失败时再读一下 Steam 社区物品库存来区分（2026-11-23 实测）。
     if not isinstance(data, dict) or data.get("success") != 1:
-        raise FetchError("Steam 没有返回库存数据（可能被限流或库存不公开），请稍后再试。")
+        if inventory_public(steamid):
+            return []  # 库存公开，只是还没有任何 CS2 物品
+        raise FetchError("读取库存失败：Steam 不允许查看这个库存。请确认 Steam 隐私设置里“库存”为“公开”（不是“仅好友”），保存后过几分钟再试。")
     if "assets" not in data:
         if int(data.get("total_inventory_count") or 0) == 0:
             return []

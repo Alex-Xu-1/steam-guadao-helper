@@ -111,6 +111,52 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(market.FetchError, msg=repr(bad)):
                 market.inventory("76561190000000000")
 
+    def test_public_inventory_without_cs2_items(self):
+        # 2026-11-23 实测：库存公开但没有 CS2 物品时，CS2 接口返回 401 + null；Steam 社区物品库存（753）能正常读
+        def fake(url, **kw):
+            if "/730/" in url:
+                raise market.FetchError("401", status=401)
+            return {"success": 1, "total_inventory_count": 45, "assets": []}
+        market.get_json = fake
+        self.assertEqual(market.inventory("76561190000000000"), [])
+
+    def test_private_inventory(self):
+        def fake(url, **kw):
+            raise market.FetchError("403", status=403)
+        market.get_json = fake
+        with self.assertRaises(market.FetchError) as cm:
+            market.inventory("76561190000000000")
+        self.assertIn("隐私设置", str(cm.exception))
+
+    def test_rate_limited(self):
+        def fake(url, **kw):
+            raise market.FetchError("429", status=429)
+        market.get_json = fake
+        with self.assertRaises(market.FetchError) as cm:
+            market.inventory("76561190000000000")
+        self.assertEqual(cm.exception.status, 429)
+        self.assertIn("过几分钟", str(cm.exception))
+        # 730 失败、753 被限流：也提示限流，而不是误报“库存不公开”
+        def fake2(url, **kw):
+            raise market.FetchError("x", status=401 if "/730/" in url else 429)
+        market.get_json = fake2
+        with self.assertRaises(market.FetchError) as cm:
+            market.inventory("76561190000000000")
+        self.assertEqual(cm.exception.status, 429)
+
+    def test_fetch_error_carries_status(self):
+        import urllib.error
+        orig = net.urllib.request.urlopen
+
+        def boom(req, timeout=0):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+        net.urllib.request.urlopen = boom
+        self.addCleanup(setattr, net.urllib.request, "urlopen", orig)
+        with self.assertRaises(net.FetchError) as cm:
+            net.get("https://example.com/x?key=secret", retries=0)
+        self.assertEqual(cm.exception.status, 401)
+        self.assertNotIn("secret", str(cm.exception))
+
     def test_really_empty_inventory(self):
         self._with({"success": 1, "total_inventory_count": 0})
         self.assertEqual(market.inventory("76561190000000000"), [])

@@ -58,7 +58,8 @@ def run_init() -> None:
             if "inventory_error" in r:
                 ui.warn(r["inventory_error"])
             else:
-                ui.say(ui.green(f"库存可以读取，目前 CS2 库存 {r['inventory_count']} 件。"))
+                n = r["inventory_count"]
+                ui.say(ui.green(f"库存可以读取，目前 CS2 库存 {n} 件。" if n else "库存是公开的，目前还没有 CS2 物品。"))
         except FetchError as exc:
             ui.warn(str(exc))
     cfg = load_config()
