@@ -65,7 +65,7 @@ def isolate(test_case, steamid="76561190000000000"):
     from guadao import history
     history._state.update(next_at=0.0, backoff=0.0, last_error="", last_name="", last_ok="")
     from guadao import backtest
-    backtest._state.update(next_at=0.0, last_error="", last_count=0, last_ok="")
+    backtest._state.update(next_at=0.0, last_error="", last_count=0, last_ok="", fu_next_at=0.0, fu_done=0, fu_missed=0, fu_error="")
     # 日志写到临时目录；测试结束先关文件再删目录
     log.setup(d / "logs")
     test_case.addCleanup(log.shutdown)

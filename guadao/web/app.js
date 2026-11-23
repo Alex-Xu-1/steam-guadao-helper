@@ -1030,13 +1030,13 @@ function backtestCard() {
       <button class="btn" data-act="backtest-run" ${S.busy ? "disabled" : ""}>运行回测</button></div>
     <p class="small muted">程序每小时记一次 SkinPan 的第三方价、Steam 到手和 7 天走势（不碰 Steam），用来回放“那天按某种排序挑饰品，8 天后实际到手多少”，比较现在的排序和风险调整排序。回测通过、你批准后才会改变选饰品的方式。</p>
     <div class="progress"><i style="width:${pct}%"></i></div>
-    <p class="small">已积累 <b>${st.days}</b> 天（${st.items || 0} 种饰品，${(st.rows || 0).toLocaleString()} 条快照）；需要至少 ${need} 天出第一份结果，${st.good + 8} 天以上更可靠。${st.last_error ? ` <span class="ratio-meh">上次记录失败：${esc(st.last_error)}</span>` : ""}</p>
+    <p class="small">已积累 <b>${st.days}</b> 天（${st.items || 0} 种饰品，${(st.rows || 0).toLocaleString()} 条快照）；需要至少 ${need} 天出第一份结果，${st.good + 8} 天以上更可靠。已跟踪掉榜饰品 ${st.followups || 0} 次${st.fu_today ? `，今天还有 ${st.fu_today} 件待跟踪（每 15 分钟一件）` : ""}。${st.last_error ? ` <span class="ratio-meh">上次记录失败：${esc(st.last_error)}</span>` : ""}</p>
     ${R ? `<div class="note ${R.better ? "ok" : ""}">${esc(R.verdict)}</div>
-      ${R.strategies.length ? `<div class="tablewrap"><table><thead><tr><th>排序方式</th><th class="r">决策日</th><th class="r">计划比例</th><th class="r">8 天后实际比例</th><th class="r">平均到手变化</th><th class="r">最差一次</th><th class="r">亏 5% 以上</th></tr></thead><tbody>
+      ${R.strategies.length ? `<div class="tablewrap"><table><thead><tr><th>排序方式</th><th class="r">决策日</th><th class="r">计划比例</th><th class="r" title="掉榜又没跟踪到的饰品按悲观估计（比当天第 200 名再差 10%）">8 天后实际比例</th>${R.strategies.some((r) => r.missing > 0) ? `<th class="r" title="同样的饰品按乐观估计（当天第 200 名）">乐观估计</th><th class="r">没跟踪到</th>` : ""}<th class="r">平均到手变化</th><th class="r">最差一次</th><th class="r">亏 5% 以上</th></tr></thead><tbody>
       ${R.strategies.map((r, i) => `<tr${R.best === r.name ? ' class="done"' : ""}><td>${esc(r.name)}</td><td class="r num">${r.n}</td><td class="r num">${r3(r.plan_ratio)}</td>
-        <td class="r num ${ratioCls(r.real_ratio)}">${r3(r.real_ratio)}</td><td class="r num">${(r.drift * 100).toFixed(1)}%</td>
+        <td class="r num ${ratioCls(r.real_ratio)}">${r3(r.real_ratio)}</td>${R.strategies.some((x) => x.missing > 0) ? `<td class="r num">${r3(r.real_ratio_opt)}</td><td class="r num">${(r.missing * 100).toFixed(0)}%</td>` : ""}<td class="r num">${(r.drift * 100).toFixed(1)}%</td>
         <td class="r num">${(r.worst_drift * 100).toFixed(1)}%</td><td class="r num">${(r.loss_rate * 100).toFixed(0)}%</td></tr>`).join("")}</tbody></table></div>
-      <p class="small muted">比例越低越好。k 是“波动扣分”的力度：有效比例 = 比例 ÷ (1 + 预期涨跌 − k × 7 天波动)。</p>` : ""}` : ""}</div>`;
+      <p class="small muted">比例越低越好。k 是“波动扣分”的力度：有效比例 = 比例 ÷ (1 + 预期涨跌 − k × 7 天波动)。快照只记比例最好的前 200 件；第 8 天跌出榜单的饰品会单独跟踪查价，没跟踪到的按悲观估计算，避免只看“留下来的”而把结果算得太好。</p>` : ""}` : ""}</div>`;
 }
 
 function trackCard(tr) {

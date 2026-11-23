@@ -128,3 +128,72 @@ class BacktestTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SurvivorshipTests(unittest.TestCase):
+    """掉榜饰品：跟踪查询 + 没跟踪到时的悲观/乐观估计。"""
+
+    def setUp(self):
+        isolate(self)
+        self.cfg = flow.get_config()
+        self.cfg.update(min_ratio=0.5, max_ratio=0.95, min_steam_volume_24h=10, kinds_per_batch=2)
+        self.con = flow._con()
+
+    def _snap(self, day, name, ratio, net=100.0, src="mine", sigma=0.01):
+        self.con.execute("INSERT INTO skinpan_snapshots(ts,name,market,pay_usd,sale_usd,net_usd,ratio,volume,change7,sigma7,src)"
+                         " VALUES (?,?,?,?,?,?,?,?,?,?,?)", (f"{day} 10:00:00", name, "buff163", ratio * net, net * 1.15, net,
+                                                             ratio, 50, 0.0, sigma, src))
+
+    def test_followup_due_lists_dropouts(self):
+        today = date.today()
+        d0 = (today - timedelta(days=backtest.HOLD_DAYS)).isoformat()
+        for n in ("stay", "gone"):
+            self._snap(d0, n, 0.8)
+        self._snap(today.isoformat(), "stay", 0.8)
+        self.con.commit()
+        self.assertEqual(backtest.followup_due(), [("gone", "buff163")])
+
+    def test_followup_one_and_tick_pacing(self):
+        today = date.today()
+        d0 = (today - timedelta(days=backtest.HOLD_DAYS)).isoformat()
+        for n in ("g1", "g2"):
+            self._snap(d0, n, 0.8)
+        self._snap(today.isoformat(), "other", 0.8)
+        self.con.commit()
+        market.get_json = lambda url, **kw: {"rows": [row("g1", ratio=0.9)]} if "g1" in url else {"rows": []}
+        self.assertEqual(backtest.followup_tick(now=0), "g1")
+        self.assertIsNone(backtest.followup_tick(now=10))                     # 15 分钟一件
+        self.assertEqual(backtest.followup_tick(now=backtest.FOLLOWUP_EVERY + 1), "g2")  # 搜不到也记一下
+        self.assertEqual(backtest.followup_due(), [])
+        self.assertEqual(backtest.status()["followups"], 1)
+
+    def _crash_scenario(self, followed):
+        """“wild”饰品比例更好，第 2 天起跌出榜单（Steam 价跌 15%）；“calm”一直在榜。"""
+        start = date.today() - timedelta(days=29)
+        for i in range(30):
+            d = (start + timedelta(days=i)).isoformat()
+            for j in range(3):
+                self._snap(d, f"calm{j}", 0.80, sigma=0.01)
+            # wild 每天都以新的名字进榜（模拟“一直有看起来更划算的”），进榜当天之后就掉榜
+            for j in range(3):
+                self._snap(d, f"wild{i}_{j}", 0.75, sigma=0.08)
+                if followed:
+                    exit_d = (start + timedelta(days=i + backtest.HOLD_DAYS)).isoformat()
+                    self._snap(exit_d, f"wild{i}_{j}", 0.75 / 0.85, net=85.0, src="followup")
+        self.con.commit()
+
+    def test_dropouts_not_silently_excluded(self):
+        self._crash_scenario(followed=False)
+        r = backtest.run(self.cfg)
+        base = r["strategies"][0]
+        self.assertGreater(base["missing"], 0.9)          # 只看比例会挑到掉榜的
+        self.assertGreater(base["real_ratio"], 0.80)      # 悲观估计下它更差（以前会被直接排除，看起来很好）
+        self.assertLess(base["real_ratio_opt"], base["real_ratio"])
+
+    def test_followed_dropouts_use_real_exit(self):
+        self._crash_scenario(followed=True)
+        r = backtest.run(self.cfg)
+        base = r["strategies"][0]
+        self.assertEqual(base["missing"], 0.0)
+        self.assertAlmostEqual(base["real_ratio"], 0.75 / 0.85, places=3)  # 跌了 15%
+        self.assertTrue(r["better"])                         # 风险调整排序避开了它们（波动 0.08 vs 0.01）

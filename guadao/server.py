@@ -379,6 +379,7 @@ class App:
     def snapshot_tick(self) -> None:
         """SkinPan 每小时快照（回测用）。不碰 Steam。"""
         backtest.tick()
+        backtest.followup_tick()
 
     def history_tick(self) -> None:
         """价格历史：每次最多取一件饰品的历史，自己控制节奏（饰品页限流很严）。"""
