@@ -94,6 +94,8 @@ class App:
         self._notices_lock = threading.Lock()
         self._last_auto_scan = 0.0
         self._basket_retry_at = 0.0
+        self.restoring = False
+        self._clientlog_seen: dict[str, float] = {}
         self._last_backup_check = 0.0
         self._last_watch = 0.0
         self._last_wish = 0.0
@@ -129,7 +131,8 @@ class App:
             limit = int(body.get("limit") or load_config().get("scan_limit") or 25)
             if body.get("limit") and limit != load_config().get("scan_limit"):
                 flow.update_config({"scan_limit": limit})  # 记住用户选的复核件数
-            return {"job": self.jobs.start(f"scan:{limit}", lambda p: flow.scan(limit=limit, progress=p))}
+            # 手动扫描和后台自动扫描用同一个 kind：同时只跑一个，避免两边一起请求 Steam
+            return {"job": self.jobs.start("scan", lambda p: flow.scan(limit=limit, progress=p))}
         if head == "plan":
             target = float(body.get("target") or 0)
             engine = body.get("engine") or "default"
@@ -203,6 +206,13 @@ class App:
             # 界面里的报错：只记文本，截断，防止刷爆日志
             msg = str(body.get("message", ""))[:1000]
             extra = str(body.get("stack", ""))[:2000]
+            key = f"{body.get('page', '')}|{msg}"
+            now_t = time.time()
+            if now_t - self._clientlog_seen.get(key, 0) < 60:
+                return {"ok": True, "dedup": True}  # 同一个错误 60 秒内只记一次
+            self._clientlog_seen[key] = now_t
+            if len(self._clientlog_seen) > 200:
+                self._clientlog_seen.clear()
             log.warning("界面错误 [%s] %s%s", str(body.get("page", ""))[:30], msg, ("\n" + extra) if extra else "")
             return {"ok": True}
         if head == "logs":
@@ -215,7 +225,8 @@ class App:
                 if body.get("reveal", True):
                     ui.open_file(out.parent)
                 return {"path": str(out), "name": out.name}
-            return {"tail": logmod.tail(int(query.get("n", 200))), "dir": str(logmod.log_dir or "")}
+            n = max(1, min(2000, int(query.get("n", 200))))
+            return {"tail": logmod.tail(n), "dir": str(logmod.log_dir or "")}
         if head == "backup":
             sub = parts[1] if len(parts) > 1 else ""
             if method == "POST" and sub == "create":
@@ -224,7 +235,11 @@ class App:
                 busy = self.jobs.running()
                 if busy:
                     raise flow.FlowError("还有后台任务在运行（" + "、".join(busy) + "），等它结束再恢复")
-                out = backup.restore(str(body.get("name", "")))
+                self.restoring = True
+                try:
+                    out = backup.restore(str(body.get("name", "")))
+                finally:
+                    self.restoring = False
                 return {**out, "backups": backup.list_backups()}
             if method == "POST" and sub == "reveal":
                 ui.open_file(backup.backup_dir())
@@ -306,6 +321,8 @@ class App:
     def background(self) -> None:
         while True:
             time.sleep(30)
+            if self.restoring:
+                continue  # 正在从备份恢复账本，这一轮后台任务跳过
             # 每项任务单独处理异常：一项出错不影响其他几项
             for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick, self.basket_tick, self.backup_tick):
                 try:
@@ -353,13 +370,21 @@ class App:
         hours = float(cfg.get("auto_scan_hours") or 2)
         if not cfg.get("auto_scan") or time.time() - self._last_auto_scan <= hours * 3600:
             return
+        if "scan" in self.jobs.running():
+            return  # 用户正在手动扫描，下一轮再说
         self._last_auto_scan = time.time()
+        # 放进 Jobs 在单独线程里跑：复核遇到限流可能要冷却几分钟，不能卡住保护期到期通知等其他后台任务
+        self.jobs.start("scan", lambda p: self.auto_scan_job(cfg, p))
+
+    def auto_scan_job(self, cfg: dict[str, Any], progress=None) -> list[dict[str, Any]]:
+        rows = flow.scan(cfg, progress=progress)
         # 只看 Steam 实时复核过的结果：限流时降级的 SkinPan 数据偏乐观，不能拿来提醒“到价”
-        good = [g for g in flow.scan(cfg, limit=15) if not g.get("unverified")]
+        good = [g for g in rows if not g.get("unverified")]
         if good and good[0]["verified_ratio"] <= float(cfg.get("alert_below") or 0.78):
             g = good[0]
             self.notify("alert", "挂刀助手：比例到价",
                         f"{g['name_zh']} 比例 {g['verified_ratio']:.3f}，低于你设的 {cfg['alert_below']}")
+        return rows
 
     WATCH_INTERVAL = 30 * 60
     WISH_INTERVAL = 30 * 60  # 每 30 分钟看一眼；价格快照和史低内部按“每天一次”节流，在线人数按“每小时一次”

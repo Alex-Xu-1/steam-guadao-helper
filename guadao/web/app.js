@@ -19,6 +19,19 @@ const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const yuan = (v) => (v === null || v === undefined || v === "" || isNaN(v)) ? "—" : "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const r3 = (v) => (v === null || v === undefined || isNaN(v) || !isFinite(v)) ? "—" : Number(v).toFixed(3);
+// 买入平台：名称、商品页链接、另一个平台作为比价
+function buyPlatform() {
+  const m = (S.cfg && S.cfg.buy_market) || "buff163";
+  return { buff163: { key: m, name: "BUFF", other: "悠悠" }, youpin: { key: m, name: "悠悠有品", other: "BUFF" },
+           c5game: { key: m, name: "C5", other: "BUFF" } }[m] || { key: "buff163", name: "BUFF", other: "悠悠" };
+}
+function buyLinks(l, plat) {
+  const main = plat.key === "youpin" ? l.youpin_url : plat.key === "buff163" ? l.buff_url : null;
+  const other = plat.key === "youpin" ? l.buff_url : l.youpin_url || (plat.key === "c5game" ? l.buff_url : null);
+  return `<div class="row" style="margin-top:6px">${main ? `<button class="btn sm" data-open="${esc(main)}">打开${plat.name}</button>`
+      : `<span class="small muted">在${plat.name}搜索这个名字</span>`}${other ? `<button class="btn ghost sm" data-open="${esc(other)}">${plat.other}比价</button>` : ""}</div>`;
+}
+
 // 买入平台的实时价来源（BUFF / 悠悠）；C5 等没有公开接口的平台返回空字符串
 const liveSrc = () => ({ buff163: "BUFF", youpin: "悠悠" }[(S.cfg && S.cfg.buy_market) || "buff163"] || "");
 const ratioCls = (v) => !v ? "" : v <= 0.80 ? "ratio-good" : v <= 0.85 ? "ratio-mid" : v <= 0.90 ? "ratio-meh" : "ratio-bad";
@@ -42,7 +55,7 @@ async function runJob(startPromise, onProgress) {
     const j = await api("jobs/" + job);
     if (onProgress) onProgress(j);
     if (j.state === "done") return j.result;
-    if (j.state === "error") throw new Error(j.error);
+    if (j.state === "error") { const err = new Error(j.error); err.fromApi = true; throw err; }  // 后台已记过日志
   }
 }
 
@@ -61,8 +74,10 @@ function reportError(message, stack) {
   } catch (_) { /* 上报失败就算了 */ }
 }
 window.addEventListener("error", (ev) => reportError(ev.message, ev.error && ev.error.stack));
-window.addEventListener("unhandledrejection", (ev) => { const r = ev.reason || {}; if (!r.fromApi) reportError(r.message || r, r.stack); });
-const fail = (e) => { if (e && !e.fromApi && !e.userInput) reportError(e.message || e, e.stack); toast((e && e.message) || String(e), true); };
+window.addEventListener("unhandledrejection", (ev) => { const r = ev.reason; if (isBug(r)) reportError(r.message, r.stack); });
+// 只上报程序错误（TypeError、ReferenceError 等）。普通 Error 是我们自己抛给用户看的提示（没填单价之类），不算程序错误
+const isBug = (e) => e instanceof Error && !e.fromApi && !e.userInput && e.constructor !== Error;
+const fail = (e) => { if (isBug(e)) reportError(e.message, e.stack); toast((e && e.message) || String(e), true); };
 
 function setConn(ok) {
   const c = $("#conn");
@@ -219,7 +234,8 @@ function countdown(sec) {
 function spark(idx) {
   if (!idx || idx.length < 2) return `<p class="empty">记录两次以上才会出现走势。App 在后台每小时自动记一次市场基准，也可以去“行情”页扫描。</p>`;
   const vals = idx.map((r) => r.median), best = idx.map((r) => r.best);
-  const lo = Math.min(...best) - 0.01, hi = Math.max(...vals) + 0.01;
+  const mlo = Math.min(...vals), okBest = best.filter((v) => v >= mlo - 0.08);  // 虚线的异常值不压扁图
+  const lo = Math.min(mlo, ...okBest) - 0.01, hi = Math.max(...vals) + 0.01;
   const W = 600, H = 70, x = (i) => 8 + i * (W - 16) / (idx.length - 1), y = (v) => H - 8 - (v - lo) / (hi - lo) * (H - 16);
   const path = (arr) => arr.map((v, i) => (i ? "L" : "M") + x(i).toFixed(1) + " " + y(v).toFixed(1)).join(" ");
   const last = idx[idx.length - 1];
@@ -227,7 +243,7 @@ function spark(idx) {
       <path d="${path(vals)}" fill="none" stroke="var(--accent)" stroke-width="2"/>
       <path d="${path(best)}" fill="none" stroke="var(--muted)" stroke-width="1.2" stroke-dasharray="4 4"/>
       <circle cx="${x(idx.length - 1)}" cy="${y(last.median)}" r="3.5" fill="var(--accent)"/></svg>
-    <p class="small muted">实线：中位比例（最新 <b class="mono">${r3(last.median)}</b>）　虚线：最低比例（最新 <b class="mono">${r3(last.best)}</b>）　共 ${idx.length} 个点</p>`;
+    <p class="small muted">${esc(idx[0].ts.slice(5, 16))} → ${esc(last.ts.slice(5, 16))}　实线：中位比例（最新 <b class="mono">${r3(last.median)}</b>）　虚线：最低比例（最新 <b class="mono">${r3(last.best)}</b>）　共 ${idx.length} 个点</p>`;
 }
 
 // ---------------- 当前批次 ----------------
@@ -255,7 +271,9 @@ function viewPlan() {
   let html = "";
   if (S.lastDone) {
     const s = S.lastDone.summary;
-    html += `<div class="note ok">第 ${S.lastDone.id} 批已完成：现金支出 ${yuan(s.cash)}，到手 ${yuan(s.net)}，实际比例 ${r3(s.ratio)}，相当于省下 ${yuan(s.saved)}。账本已自动导出（CSV 和 Excel）。</div>`;
+    html += `<div class="note ok">第 ${S.lastDone.id} 批已完成：现金支出 ${yuan(s.cash)}，到手 ${yuan(s.net)}。${s.unsold
+      ? `已卖部分比例 ${r3(s.ratio)}（相当于省下 ${yuan(s.saved)}）；还有 ${s.unsold} 件没卖出或没到货，按全部现金算比例是 <b>${r3(s.cash_ratio)}</b>。`
+      : `实际比例 ${r3(s.ratio)}，相当于省下 ${yuan(s.saved)}。`}账本已自动导出（CSV 和 Excel）。</div>`;
     if (S.poor && S.poor.length) {
       html += `<div class="card flat"><h3>这些饰品这次表现不好，要加入黑名单吗？</h3><p class="small muted">加入后，扫描和选饰品都会自动跳过它们。可以在“准备与设置”里移除。</p>
         ${S.poor.map((x) => `<div class="row between" style="border-top:1px solid var(--line);padding-top:8px"><span>${esc(x.name_zh)}　<span class="small muted">${esc(x.reason)}</span></span>
@@ -330,22 +348,22 @@ function viewBuy(b) {
       ? `<div class="note">还没记录下单前的库存（${esc((b.snapshot && b.snapshot.reason) || "可能是 Steam 限流")}），收货时没法自动核对。请在收到任何饰品之前重试。
           <div class="row" style="margin-top:8px"><button class="btn sm" data-act="snapshot-retry" ${S.busy ? "disabled" : ""}>重新记录库存</button></div></div>`
       : "";
-  return stepCard(2, "在 BUFF 逐件下单", "manual", `${snapNote}
-    <ol class="steps-text"><li>点“打开 BUFF”，确认名称和磨损一致，买最低价或接近最低价的在售商品。</li>
+  const plat = buyPlatform();
+  return stepCard(2, `在${plat.name}逐件下单`, "manual", `${snapNote}
+    <ol class="steps-text"><li>点“打开${plat.name}”，确认名称和磨损一致，买最低价或接近最低价的在售商品。${plat.other ? `想比价可以点“${plat.other}比价”。` : ""}</li>
       <li>付款后，在这里填实际件数和单价，点“记录”。不想买的点“跳过”。</li></ol>
     <div class="note bad"><b>只在平台内付款。</b>任何要你走微信、支付宝私下转账的卖家都不要理。</div>
-    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">计划</th><th>打开</th><th class="r">${liveSrc() ? liveSrc() + " 现价" : "现价"}</th><th class="r">实际件数</th><th class="r">实际单价</th><th class="r">比例</th><th></th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">计划</th><th class="r">${liveSrc() ? liveSrc() + " 现价" : "现价"}</th><th class="r">实际件数</th><th class="r">实际单价</th><th class="r">比例</th><th></th></tr></thead><tbody>
     ${lines.map((l) => {
       const done = !!l.bought_at, skip = done && l.notes === "跳过";
       const dr = !done && S.buyDraft[l.id];
       const q = done ? l.bought_qty : (dr ? dr.qty : l.qty), pr = done ? (l.buy_each ?? "") : (dr ? dr.price : l.plan_buy_each);
       return `<tr class="${skip ? "skip" : done ? "done" : ""}" data-line="${l.id}">
-        <td class="name">${esc(l.name_zh)}<small>${esc(l.name)}</small></td>
+        <td class="name">${esc(l.name_zh)}<small>${esc(l.name)}</small>${buyLinks(l, plat)}</td>
         <td class="r num">${l.qty} × ${yuan(l.plan_buy_each)}</td>
-        <td><div class="row"><button class="btn sm" data-open="${esc(l.buff_url)}">打开 BUFF</button>${l.youpin_url ? `<button class="btn ghost sm" data-open="${esc(l.youpin_url)}">悠悠比价</button>` : ""}</div></td>
-        <td class="r num">${(() => { const bq = S.buffQuotes && S.buffQuotes[l.id]; return bq ? `${yuan(bq.price)}<small class="muted" style="display:block">比例 ${r3(bq.ratio)} · 在售 ${bq.sell_num}</small>` : "—"; })()}</td>
+        <td class="r num">${(() => { const bq = S.buffQuotes && S.buffQuotes[l.id]; return bq ? `<span title="在售 ${bq.sell_num} 件">${yuan(bq.price)}</span><small class="muted" style="display:block">比例 ${r3(bq.ratio)}</small>` : "—"; })()}</td>
         <td class="r"><input type="number" min="0" step="1" value="${q}" data-buy-qty style="width:70px"></td>
-        <td class="r"><input type="number" min="0" step="0.01" value="${pr}" data-buy-price></td>
+        <td class="r"><input type="number" min="0" step="0.01" value="${pr}" data-buy-price style="width:84px"></td>
         <td class="r num" data-buy-ratio>${l.plan_net_each ? r3((Number(pr) || 0) / l.plan_net_each) : "—"}</td>
         <td><div class="row"><button class="btn ${done && !skip ? "" : "primary"} sm" data-act="buy-save">${done && !skip ? "已记录 ✓" : "记录"}</button><button class="btn ghost sm" data-act="buy-skip">跳过</button></div></td></tr>`;
     }).join("")}</tbody></table></div>
@@ -519,7 +537,7 @@ function indexCard() {
     <div class="grid g4">
       <div class="stat"><span>最新中位比例</span><b>${r3(st.latest)}</b></div>
       <div class="stat"><span>区间平均</span><b>${r3(st.avg)}</b></div>
-      <div class="stat"><span>区间最低</span><b>${r3(st.low)}</b></div>
+      <div class="stat"><span>区间中位最低</span><b>${r3(st.low)}</b></div>
       <div class="stat"><span>区间最高</span><b>${r3(st.high)}</b></div>
     </div>
     <p>${trend}</p>
@@ -529,18 +547,28 @@ function indexCard() {
   </div>`;
 }
 
+// 整齐的刻度步长：让纵轴大约 4–6 格
+function niceStep(span) {
+  for (const s of [0.005, 0.01, 0.02, 0.025, 0.05, 0.1, 0.2]) if (span / s <= 6) return s;
+  return 0.5;
+}
+
 function indexChart(pts) {
   const W = 760, H = 220, L = 46, R = 12, T = 12, B = 28;
   const ts = pts.map((p) => new Date(p.ts.replace(" ", "T")).getTime());
-  const vals = pts.flatMap((p) => [p.best, p.median]);
-  let lo = Math.min(...vals), hi = Math.max(...vals);
-  const padv = Math.max(0.01, (hi - lo) * 0.15); lo -= padv; hi += padv;
+  // 纵轴只按中位线定范围：最低比例那条虚线偶尔有异常值，会把整张图压扁；超出范围的部分裁掉
+  const meds = pts.map((p) => p.median);
+  const mlo = Math.min(...meds);
+  const bests = pts.map((p) => p.best).filter((v) => v >= mlo - 0.08);  // 比中位线低 0.08 以上的当作异常值，不撑大纵轴
+  let lo = Math.min(mlo, ...bests), hi = Math.max(...meds);
+  const padv = Math.max(0.01, (hi - lo) * 0.25); lo -= padv; hi += padv;
+  const step = niceStep(hi - lo); lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
   const t0 = ts[0], t1 = ts[ts.length - 1] === t0 ? t0 + 1 : ts[ts.length - 1];
   const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R), y = (v) => T + (hi - v) / (hi - lo) * (H - T - B);
   const line = (key) => pts.map((p, i) => (i ? "L" : "M") + x(ts[i]).toFixed(1) + " " + y(p[key]).toFixed(1)).join(" ");
   const area = line("median") + ` L${x(ts[ts.length - 1]).toFixed(1)} ${H - B} L${x(t0).toFixed(1)} ${H - B} Z`;
   const ticks = [];
-  for (let k = 0; k <= 4; k++) { const v = lo + (hi - lo) * k / 4; ticks.push(`<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${v.toFixed(2)}</text>`); }
+  for (let v = lo; v <= hi + step / 2; v += step) { ticks.push(`<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${v.toFixed(step < 0.01 ? 3 : 2)}</text>`); }
   const fmt = (t) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
   const xt = [t0, (t0 + t1) / 2, t1].map((t, i) => `<text x="${x(t)}" y="${H - 8}" text-anchor="${["start", "middle", "end"][i]}" font-size="11" fill="var(--muted)">${fmt(t)}</text>`).join("");
   const last = pts[pts.length - 1];
@@ -548,7 +576,8 @@ function indexChart(pts) {
     ${ticks.join("")}
     <path d="${area}" fill="var(--accent-soft)"/>
     <path d="${line("median")}" fill="none" stroke="var(--accent)" stroke-width="2"/>
-    <path d="${line("best")}" fill="none" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
+    <defs><clipPath id="idxClip"><rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}"/></clipPath></defs>
+    <path d="${line("best")}" clip-path="url(#idxClip)" fill="none" stroke="var(--muted)" stroke-width="1.3" stroke-dasharray="4 4"/>
     <circle cx="${x(ts[ts.length - 1])}" cy="${y(last.median)}" r="4" fill="var(--accent)"/>
     ${xt}</svg>
     <p class="small muted">实线：中位比例　虚线：最低比例　共 ${pts.length} 个点。数值越低，同样的现金换到的余额越多。</p>`;
@@ -563,7 +592,7 @@ function pMarket() {
     ${indexCard()}
     <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
     ${s.prog ? progressBar(s.prog) : ""}
-    ${s.rows === null ? `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>` : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
+    ${s.rows === null ? (s.running ? "" : `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>`) : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
     ${s.rows.some((r) => r.unverified) ? `<p class="note">带 * 的饰品因为 Steam 限流没能实时复核，用的是 SkinPan 的数据（成交量为估计值），下单前请在 Steam 市场页看一眼。</p>` : ""}
     <div class="tablewrap"><table><thead><tr><th></th><th>饰品</th><th class="r">第三方价</th><th class="r">Steam 保守价</th><th class="r">到手</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">7 日走势</th><th>查看</th></tr></thead><tbody>
     ${s.rows.map((r, i) => `<tr><td><input type="checkbox" data-pick="${i}" ${s.selected.has(i) ? "checked" : ""} aria-label="选择"></td>
@@ -596,12 +625,15 @@ function adviceCard(a, compact) {
 
 function orderTable(o) {
   return `<h3 style="margin-top:14px">购买顺序建议</h3>
-    <p class="small muted">已在或接近史低（不高于史低 5%）的现在就买；其余等${o.sale ? esc(o.sale) : "大促"}，按能省多少排。
-      预算 ${yuan(o.budget)} = 钱包余额${o.counts_arrival ? " + 赶得上大促的这批预计到账" : ""}。</p>
-    <div class="tablewrap"><table><thead><tr><th>#</th><th>游戏</th><th>什么时候买</th><th class="r">预计花费</th><th>说明</th><th class="r">预算</th></tr></thead><tbody>
+    <p class="small muted">已在或接近史低（不高于史低 5%）的现在就买；其余等${o.sale ? esc(o.sale) : "大促"}，按能省多少排；没有史低数据的无法判断，排在最后。</p>
+    <div class="grid g3">
+      <div class="stat"><span>现在可用（钱包）</span><b>${yuan(o.wallet)}</b></div>
+      <div class="stat"><span>大促前到账${o.arrival_eta ? `（约 ${esc(o.arrival_eta.slice(5))}）` : ""}</span><b>${o.counts_arrival ? yuan(o.incoming) : "—"}</b></div>
+      <div class="stat"><span>大促时可用</span><b>${yuan(o.budget)}</b></div></div>
+    <div class="tablewrap"><table><thead><tr><th>#</th><th>游戏</th><th>什么时候买</th><th class="r">预计花费</th><th>说明</th><th class="r">用哪笔钱</th></tr></thead><tbody>
     ${o.rows.map((r, i) => `<tr class="${r.fits ? "" : "skip"}"><td class="num">${i + 1}</td><td class="name">${esc(r.name)}</td>
-      <td><span class="tag ${r.when === "now" ? "auto" : "manual"}">${r.when === "now" ? "现在买" : "等大促"}</span></td>
-      <td class="r num">${yuan(r.cost)}</td><td class="small">${esc(r.why)}</td><td class="r">${r.fits ? "✓" : `<span class="ratio-bad">不够</span>`}</td></tr>`).join("")}
+      <td><span class="tag ${r.when === "now" ? "auto" : r.when === "sale" ? "manual" : "grey"}">${{ now: "现在买", sale: "等大促", unknown: "无法判断" }[r.when]}</span></td>
+      <td class="r num">${yuan(r.cost)}</td><td class="small">${esc(r.why)}</td><td class="r small">${r.fits ? (r.pool === "now" ? "钱包 ✓" : "大促时 ✓") : `<span class="ratio-bad">不够</span>`}</td></tr>`).join("")}
     </tbody></table></div>
     ${o.short > 0 ? `<p class="small">按这个顺序，预算还差 <b>${yuan(o.short)}</b>（标灰的几项）。</p>` : `<p class="small">预算够买完全部，还剩 ${yuan(o.left)}。</p>`}`;
 }
@@ -772,7 +804,7 @@ function pLedger() {
     ${L.batches.length ? L.batches.map((b) => `<details class="batch" ${S.batch && S.batch.id === b.id ? "open" : ""}><summary>
         <b>第 ${b.id} 批</b><span class="muted">${esc(b.created_at.slice(0, 16))} · 目标 ${yuan(b.target_cny)}</span>
         <span class="tag ${b.status === "done" ? "auto" : b.status === "cancelled" ? "grey" : "manual"}">${esc(b.status_zh)}</span>
-        <span class="num">${yuan(b.summary.cash)} → ${yuan(b.summary.net)}</span><span class="num ${ratioCls(b.summary.ratio)}">${r3(b.summary.ratio)}</span></summary>
+        <span class="num">${yuan(b.summary.cash)} → ${yuan(b.summary.net)}</span><span class="num ${ratioCls(b.summary.ratio)}" title="${b.summary.unsold ? `已卖部分比例；含 ${b.summary.unsold} 件未卖出/未到货的全部现金比例 ${r3(b.summary.cash_ratio)}` : "实际比例"}">${r3(b.summary.ratio)}${b.summary.unsold ? "*" : ""}</span></summary>
       <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">买入</th><th class="r">单价</th><th class="r">收到</th><th class="r">挂单价</th><th class="r">卖出</th><th class="r">到手</th><th class="r">比例</th></tr></thead><tbody>
       ${b.lines.map((l) => `<tr><td class="name">${esc(l.name_zh)}<small>${esc(l.notes || "")}</small></td><td class="r num">${l.bought_qty || 0}/${l.qty}</td><td class="r num">${yuan(l.buy_each)}</td>
         <td class="r num">${l.received_qty || 0}</td><td class="r num">${yuan(l.list_price_each)}</td><td class="r num">${l.sold_qty || 0}</td><td class="r num">${yuan(l.net_total)}</td>
@@ -879,7 +911,7 @@ function pSetup() {
     <div class="card"><div class="row between"><h2>日志与诊断</h2>
         <div class="row"><button class="btn" data-act="logs-export">导出诊断包</button><button class="btn ghost" data-act="logs-reveal">打开日志文件夹</button><button class="btn ghost" data-act="logs-tail">查看最近日志</button></div></div>
       <p class="small muted">程序会把扫描、复核、限流、后台任务和出错情况记在 <span class="mono">data/logs/guadao.log</span>（自动滚动，最多约 10 MB）。遇到问题时点“导出诊断包”，把生成的 zip 发给开发者即可。日志和诊断包里不含 ITAD Key、页面令牌和完整的 Steam ID。</p>
-      ${S.logTail ? `<pre class="logtail">${esc(S.logTail.join("\n")) || "（还没有日志）"}</pre>` : ""}</div>
+      ${S.logTail ? `<p class="small muted">最新的在最上面。<button class="btn link" data-act="logs-tail">刷新</button></p><pre class="logtail">${esc(S.logTail.slice().reverse().join("\n")) || "（还没有日志）"}</pre>` : ""}</div>
     <div class="card flat"><h2>常用链接</h2>
       <div class="row">${[["SkinPan 挂刀行情", "https://skinpan.com/zh/steam-balance"], ["网易 BUFF", "https://buff.163.com/market/csgo"], ["悠悠有品", "https://www.youpin898.com/"], ["Steam 社区市场", "https://steamcommunity.com/market/"], ["挂刀充值手册", "https://claude.ai/artifact/Tj6vMYVCqtGfqgNrJTN3dY"]]
         .map(([t, u]) => `<button class="btn sm" data-open="${u}">${t}</button>`).join("")}</div>
@@ -912,7 +944,9 @@ document.addEventListener("click", async (ev) => {
     if (t.dataset.indexSeries) { S.indexSeries = t.dataset.indexSeries; return render(); }
     if (t.dataset.backupRestore) {
       const name = t.dataset.backupRestore;
-      if (!(await ask("从备份恢复？", `账本和设置会换成备份“${name}”里的内容（ITAD Key 保留现在的）。恢复前会先自动备份当前状态，恢复错了可以再恢复回来。`, "恢复"))) return;
+      const info = ((S.backups && S.backups.backups) || []).find((b) => b.name === name);
+      const label = info ? `${info.created.slice(5, 19)} 的${{ auto: "每日自动", manual: "手动", "before-restore": "恢复前自动" }[info.kind] || ""}备份` : name;
+      if (!(await ask("从备份恢复？", `账本和设置会换成“${label}”里的内容（ITAD Key 保留现在的）。恢复前会先自动备份当前状态，恢复错了可以再恢复回来。`, "恢复"))) return;
       const r = await api("backup/restore", { name });
       S.backups = { backups: r.backups, keep_auto: S.backups ? S.backups.keep_auto : 14 };
       S.cfg = await api("config"); S.batch = null; S.ledger = null;

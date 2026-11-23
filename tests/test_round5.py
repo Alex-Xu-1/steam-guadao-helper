@@ -62,7 +62,7 @@ class BasketIndexTests(unittest.TestCase):
         d = flow.index_data(30)
         self.assertEqual(d["stats"]["count"], 1)
         self.assertEqual(d["basket"]["stats"]["count"], 1)
-        self.assertAlmostEqual(d["basket"]["points"][0]["best"], 0.70)
+        self.assertAlmostEqual(d["basket"]["points"][0]["best"], 0.703)  # 第 10 百分位，不是最小值
         self.assertIn("50", d["basket_rule"])
 
     def test_advice_prefers_basket_stats(self):
@@ -71,7 +71,7 @@ class BasketIndexTests(unittest.TestCase):
             ledger.record_index(con, [r, r, r], "skinpan+steam")
         for _ in range(3):
             flow.record_basket(force=True)
-        self.assertAlmostEqual(wish.advice()["index"]["latest_best"], 0.70)
+        self.assertAlmostEqual(wish.advice()["index"]["latest_best"], 0.703)
 
     def test_too_few_samples_not_recorded(self):
         market.skinpan_candidates = lambda cfg, pages=2, size=100: []
@@ -209,7 +209,7 @@ class SaleTimingTests(unittest.TestCase):
             ledger.connect().execute("UPDATE wishlist SET low_price=? WHERE appid=?", (low, appid)).connection.commit()
         o = wish.advice()["order"]
         self.assertEqual([r["name"] for r in o["rows"]], ["史低中", "等大促", "无史低"])
-        self.assertEqual([r["when"] for r in o["rows"]], ["now", "sale", "sale"])
+        self.assertEqual([r["when"] for r in o["rows"]], ["now", "sale", "unknown"])
         self.assertEqual(o["rows"][1]["cost"], 120.0)
         # 预算 150：先买 100，剩 50；120 买不起；50 刚好
         self.assertEqual([r["fits"] for r in o["rows"]], [True, False, True])

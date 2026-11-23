@@ -232,11 +232,16 @@ def batch_summary(con: sqlite3.Connection, bid: int) -> dict[str, Any]:
     cash = sum((r["buy_each"] or 0) * (r["bought_qty"] or 0) for r in rows)
     net = sum(r["net_total"] or 0 for r in rows)
     sold_cost = sum((r["buy_each"] or 0) * (r["sold_qty"] or 0) for r in rows)
+    unsold = sum(max(0, (r["bought_qty"] or 0) - (r["sold_qty"] or 0)) for r in rows)
     return {
         "cash": round(cash, 2),
         "net": round(net, 2),
+        # 已卖部分的比例：卖掉的那些饰品的成本 ÷ 到手
         "ratio": round(sold_cost / net, 4) if net else None,
         "saved": round(net - sold_cost, 2) if net else None,
+        # 全部现金 ÷ 到手：把没到货、没卖出的也算成本，批次结束后这才是真实花费
+        "cash_ratio": round(cash / net, 4) if net else None,
+        "unsold": unsold,
     }
 
 
@@ -342,13 +347,15 @@ def export_xlsx(con: sqlite3.Connection, path: Path | None = None) -> Path:
     return write(path, [summary, batches, detail])
 
 
-def record_index(con: sqlite3.Connection, ratios: list[float], source: str) -> dict[str, Any] | None:
+def record_index(con: sqlite3.Connection, ratios: list[float], source: str,
+                 best_q: float = 0.0) -> dict[str, Any] | None:
+    """best_q=0 时“最低比例”取最小值；市场基准用 0.1（第 10 百分位），不让单个异常行把它拉成 0.47。"""
     rs = sorted(r for r in ratios if r)
     if not rs:
         return None
     def q(p: float) -> float:
         return rs[min(len(rs) - 1, int(p * (len(rs) - 1) + 0.5))]
-    row = {"ts": now(), "n": len(rs), "best": rs[0], "p25": q(0.25), "median": q(0.5), "source": source}
+    row = {"ts": now(), "n": len(rs), "best": q(best_q), "p25": q(0.25), "median": q(0.5), "source": source}
     con.execute("INSERT INTO market_index(ts,n,best,p25,median,source) VALUES (:ts,:n,:best,:p25,:median,:source)", row)
     con.commit()
     return row

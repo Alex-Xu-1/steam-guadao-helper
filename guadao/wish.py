@@ -411,12 +411,21 @@ def batch_arrival(bid: int, prot: int) -> dict[str, Any]:
         eta = today + timedelta(days=prot + 1)
     elif st == "wait" and b.get("unlock_at"):
         eta = max(today, datetime.fromisoformat(b["unlock_at"]).date()) + timedelta(days=1)
+    elif st == "wait":  # 没有解锁时间（旧数据）：按收货后一整个保护期算
+        eta = today + timedelta(days=prot + 1)
     else:
         eta = today + timedelta(days=1)
     net = 0.0
     for l in b["lines"]:
         sold = l.get("sold_qty") or 0
-        have = (l.get("received_qty") or l.get("bought_qty") or (l.get("qty") if st == "buy" else 0)) or 0
+        # 按阶段取“手上有几件”，不能用 or 串：收货记成 0 件、下单时跳过（0 件）都是真实的 0
+        if st == "buy":
+            have = (l.get("bought_qty") or 0) if l.get("bought_at") else (l.get("qty") or 0)
+        elif st == "receive":
+            have = l.get("bought_qty") or 0
+        else:
+            rec = l.get("received_qty")
+            have = rec if rec is not None else (l.get("bought_qty") or 0)
         net += l.get("net_total") or 0
         net += max(0, have - sold) * (l.get("plan_net_each") or 0)
     return {"batch": bid, "status": st, "eta": eta.isoformat(), "net": round(net, 2)}
@@ -427,41 +436,55 @@ NEAR_LOW = 1.05  # 现价不高于史低的 105% 就算“接近史低”，不�
 
 def purchase_order(view: dict[str, Any], arrival: dict[str, Any] | None,
                    sale: dict[str, Any] | None) -> dict[str, Any]:
-    """大促购买顺序：已在（或接近）史低的现在就买；其余等大促，按“大促能省多少”从多到少排。
+    """大促购买顺序：已在（或接近）史低的现在就买；其余等大促，按“大促能省多少”从多到少排；没有史低数据的无法判断。
 
-    预算 = 钱包余额 + 赶得上大促的那批的预计到账。按顺序累加，超出预算的标记出来。
+    两个预算池：“现在买”只能用钱包里现有的余额；“等大促”用钱包剩下的 + 赶得上大促的那批预计到账。
     """
     wallet = float(view.get("wallet") or 0)
-    budget = wallet + (arrival["net"] if arrival and arrival.get("in_time") else 0.0)
-    now, later = [], []
+    incoming = arrival["net"] if arrival and arrival.get("in_time") else 0.0
+    now, later, unknown = [], [], []
     for g in view.get("items") or []:
         p = g.get("price")
         if not p:
             continue
         low = g.get("low_price")
         row = {"appid": g["appid"], "name": g["name"], "price": p, "low": low, "est": g["sale_est"]}
-        if low is not None and p <= low * NEAR_LOW:
+        if low is None:
+            row["when"] = "unknown"
+            row["why"] = "没有史低数据，无法判断要不要等（设置 ITAD Key 后可以判断）"
+            unknown.append(row)
+        elif p <= low * NEAR_LOW:
             row["when"] = "now"
             row["why"] = "已是史低" if g.get("at_low") else f"离史低只差 ¥{p - low:.0f}"
             now.append(row)
         else:
             row["when"] = "sale"
             row["save"] = round(p - row["est"], 2)
-            row["why"] = f"大促预计 ¥{row['est']:.0f}，省 ¥{row['save']:.0f}" if row["save"] > 0 else "没有史低数据，按现价算"
+            row["why"] = f"大促预计 ¥{row['est']:.0f}，省 ¥{row['save']:.0f}"
             later.append(row)
     now.sort(key=lambda r: r["price"])
     later.sort(key=lambda r: -(r.get("save") or 0))
-    left = budget
-    rows = now + later
-    for r in rows:
-        cost = r["price"] if r["when"] == "now" else r["est"]
-        r["cost"] = round(cost, 2)
-        r["fits"] = left >= cost - 0.001
+    unknown.sort(key=lambda r: r["price"])
+    left_now = wallet
+    for r in now:
+        r["cost"] = round(r["price"], 2)
+        r["pool"] = "now"
+        r["fits"] = left_now >= r["cost"] - 0.001
         if r["fits"]:
-            left -= cost
+            left_now -= r["cost"]
+    left_sale = left_now + incoming
+    for r in later + unknown:
+        r["cost"] = round(r["est"] if r["when"] == "sale" else r["price"], 2)
+        r["pool"] = "sale"
+        r["fits"] = left_sale >= r["cost"] - 0.001
+        if r["fits"]:
+            left_sale -= r["cost"]
+    rows = now + later + unknown
     short = round(sum(r["cost"] for r in rows if not r["fits"]), 2)
-    return {"rows": rows, "budget": round(budget, 2), "left": round(left, 2), "short": short,
-            "counts_arrival": bool(arrival and arrival.get("in_time")), "sale": sale["name"] if sale else None}
+    return {"rows": rows, "budget": round(wallet + incoming, 2), "wallet": round(wallet, 2),
+            "incoming": round(incoming, 2), "arrival_eta": arrival.get("eta") if arrival else None,
+            "left": round(left_sale, 2), "short": short,
+            "counts_arrival": bool(incoming), "sale": sale["name"] if sale else None}
 
 
 # ======================= C2/C3 愿望单视图、已购买 =======================
@@ -506,6 +529,9 @@ def default_ratio() -> float | None:
     r = con.execute("SELECT id FROM batches WHERE status='done' ORDER BY done_at DESC LIMIT 1").fetchone()
     if r:
         s = ledger.batch_summary(con, r["id"])
+        # 有没卖掉/没到货的饰品时，用“全部现金 ÷ 到手”更保守，不会把游戏的真实花费算低
+        if s["unsold"] and s["cash_ratio"]:
+            return s["cash_ratio"]
         if s["ratio"]:
             return s["ratio"]
     # 累计比例：所有已完成批次里，已卖部分成本 ÷ 到手余额（只用一条 SQL，不调用 dashboard）

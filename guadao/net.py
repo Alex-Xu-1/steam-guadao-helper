@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -75,7 +76,11 @@ def _throttle(host: str, min_interval: float) -> None:
 def _safe(url: str) -> str:
     """报错信息里只保留网址的主机和路径，去掉查询参数，避免把任何参数（比如 Key）带进日志或界面。"""
     u = urllib.parse.urlparse(url)
-    return f"{u.netloc}{u.path}"
+    path = u.path
+    if u.netloc.endswith("steamcommunity.com"):
+        # /id/<自定义名>、/profiles/<ID>、/inventory/<ID> 都能定位到用户，日志里不需要
+        path = re.sub(r"^/(id|profiles|inventory)/[^/]+", r"/\1/***", path)
+    return f"{u.netloc}{path}"
 
 
 def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: int = 2,

@@ -431,7 +431,7 @@ class ServerReviewTests(unittest.TestCase):
         self.addCleanup(setattr, flow, "scan", orig)
         flow.scan = lambda cfg=None, limit=25, progress=None: [
             {"name_zh": "假的", "verified_ratio": 0.5, "unverified": True}]
-        self.app.auto_scan_tick()
+        self.app.auto_scan_job(flow.get_config())
         self.assertEqual(self.app.notices, [])
 
     def test_shutdown_route_and_stale_instance(self):

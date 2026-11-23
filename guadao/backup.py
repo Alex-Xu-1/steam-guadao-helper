@@ -84,12 +84,13 @@ def _info(p: Path) -> dict[str, Any]:
 def list_backups() -> list[dict[str, Any]]:
     d = backup_dir()
     files = [p for p in d.iterdir() if p.is_file() and NAME_RE.match(p.name)]
-    return [_info(p) for p in sorted(files, key=lambda p: p.name, reverse=True)]
+    # 按修改时间排：同一秒内的第二个备份（文件名带 -1-）按名字排会排错
+    return [_info(p) for p in sorted(files, key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)]
 
 
 def _prune() -> None:
     autos = [p for p in backup_dir().iterdir() if NAME_RE.match(p.name) and p.name.endswith("-auto.zip")]
-    for p in sorted(autos, key=lambda p: p.name, reverse=True)[KEEP_AUTO:]:
+    for p in sorted(autos, key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)[KEEP_AUTO:]:
         p.unlink(missing_ok=True)
 
 
@@ -143,9 +144,12 @@ def restore(name: str) -> dict[str, Any]:
         before = create("before-restore")
         dst = ledger.connect()
         try:
-            src.backup(dst)                     # 原地覆盖：其他线程之后打开的连接直接看到新数据
-            dst.executescript(ledger.SCHEMA)    # 旧备份可能缺后来加的表和列，补上
-            ledger._migrate(dst)
+            with flow._db_lock:                 # 和业务写入互斥
+                src.backup(dst)                 # 原地覆盖：其他线程之后打开的连接直接看到新数据
+                dst.executescript(ledger.SCHEMA)  # 旧备份可能缺后来加的表和列，补上
+                ledger._migrate(dst)
+        except sqlite3.OperationalError as exc:
+            raise BackupError(f"账本正忙（{exc}），请稍后再试。当前状态已备份为 {before['name']}") from exc
         finally:
             dst.close()
             src.close()

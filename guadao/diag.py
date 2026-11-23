@@ -45,6 +45,15 @@ def _summary() -> dict[str, Any]:
     return {"rows": counts, "recent_index": idx, "recent_batches": batches}
 
 
+def _tail_bytes(path: Path, n: int) -> str:
+    """只读文件最后 n 个字节，文件很大时不整个读进内存。"""
+    with path.open("rb") as f:
+        f.seek(0, 2)
+        size = f.tell()
+        f.seek(max(0, size - n))
+        return f.read().decode("utf-8", errors="replace")
+
+
 def export(dest_dir: Path | None = None) -> Path:
     dest_dir = dest_dir or paths.EXPORTS
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -60,6 +69,6 @@ def export(dest_dir: Path | None = None) -> Path:
             z.writestr(f"logs/{f.name}", redact(f.read_text(encoding="utf-8", errors="replace")))
         app_log = paths.DATA / "app.log"
         if app_log.exists():
-            z.writestr("logs/app.log", redact(app_log.read_text(encoding="utf-8", errors="replace")[-200_000:]))
+            z.writestr("logs/app.log", redact(_tail_bytes(app_log, 200_000)))
     log.info("已导出诊断包 %s", path.name)
     return path

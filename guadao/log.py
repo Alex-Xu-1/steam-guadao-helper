@@ -26,11 +26,18 @@ MAX_BYTES = 2 * 1024 * 1024
 BACKUPS = 4
 FILE_NAME = "guadao.log"
 
+# 边界不用 \b：Python 把汉字也当成“单词字符”，“资料7656…读取失败”这种紧挨中文的内容 \b 匹配不到
+_NB = r"(?<![0-9A-Za-z])"
+_NA = r"(?![0-9A-Za-z])"
 _REDACT = [
     (re.compile(r"([?&]t=)[\w\-]+"), r"\1***"),
     (re.compile(r"(X-Guadao-Token['\"]?\s*[:=]\s*['\"]?)[\w\-]+", re.I), r"\1***"),
-    (re.compile(r"\b[0-9a-fA-F]{32,}\b"), "<hex已隐藏>"),
-    (re.compile(r"\b7656119\d{6}(\d{4})\b"), r"7656119…\1"),
+    (re.compile(_NB + r"[0-9a-fA-F]{32,}" + _NA), "<hex已隐藏>"),
+    (re.compile(_NB + r"7656119\d{6}(\d{4})" + _NA), r"7656119…\1"),
+    # 自定义个人资料链接 steamcommunity.com/id/<名字> 能直接定位到人，整段隐藏
+    (re.compile(r"(steamcommunity\.com/id/)[^/\s?#\"']+", re.I), r"\1***"),
+    # 本机路径里的 macOS 用户名
+    (re.compile(r"/Users/[^/\s\"']+"), "~"),
 ]
 
 

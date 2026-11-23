@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from guadao import ledger, log, market, net, paths, ui  # noqa: E402
 
 # 导入时保存的真实函数，测试想用真实实现（只替换更底层的请求）时从这里取
-ORIGINAL = {name: getattr(market, name) for name in ("steam_reviews", "steam_players", "store_prices", "buff_quote", "itad_lookup")}
+ORIGINAL = {name: getattr(market, name) for name in ("steam_reviews", "steam_players", "store_prices", "buff_quote", "itad_lookup", "steam_overview")}
 ORIGINAL_NET_GET = net.get
 
 

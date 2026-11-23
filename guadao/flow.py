@@ -851,7 +851,8 @@ BASKET_CFG = {"buy_market": "buff163", "min_price_cny": 30.0, "max_price_cny": 3
 BASKET_SIZE = 50
 BASKET_MIN = 10
 BASKET_EVERY = 3600  # 秒；每小时最多记一个点
-BASKET_RULE = "BUFF · 高流动性 · ¥30–300 · 比例最低的 50 件（SkinPan 数据）"
+BASKET_RANGE = (0.55, 1.2)  # 超出这个范围的比例当作数据错误，不计入
+BASKET_RULE = "BUFF · 高流动性 · ¥30–300 · 比例最低的 50 件（SkinPan 数据，去掉离群值；虚线是第 10 百分位）"
 
 
 def record_basket(force: bool = False) -> dict[str, Any] | None:
@@ -865,15 +866,23 @@ def record_basket(force: bool = False) -> dict[str, Any] | None:
     if not force and last and (datetime.now() - datetime.fromisoformat(last)).total_seconds() < BASKET_EVERY:
         return None
     cands = market.skinpan_candidates(BASKET_CFG, pages=1, size=BASKET_SIZE)
-    ratios = [c.skinpan_ratio for c in cands if c.skinpan_ratio and c.skinpan_ratio > 0]
+    raw = [c.skinpan_ratio for c in cands if c.skinpan_ratio and c.skinpan_ratio > 0]
+    # SkinPan 里偶尔有价格错误或几乎没成交的行（实测出现过 0.476），正常挂刀比例不会低于 0.55
+    ratios = [r for r in raw if BASKET_RANGE[0] <= r <= BASKET_RANGE[1]]
+    if len(raw) != len(ratios):
+        log.info("市场基准去掉 %d 个离群值：%s", len(raw) - len(ratios),
+                 ", ".join(f"{r:.3f}" for r in sorted(set(raw) - set(ratios))[:5]))
     if len(ratios) < BASKET_MIN:
+        log.info("市场基准这次不记点：有效样本 %d 个，少于 %d 个", len(ratios), BASKET_MIN)
         return None
     with _db_lock:
-        return ledger.record_index(con, ratios, "basket")
+        row = ledger.record_index(con, ratios, "basket", best_q=0.1)
+    log.info("市场基准记一个点：n=%d 中位 %.4f p10 %.4f", row["n"], row["median"], row["best"])
+    return row
 
 
 # 战绩：同一种饰品在以前各批里，实际到手和计划到手差多少（主要是交易保护期 7 天里的跌价）
-TRACK_MIN_SOLD = 2       # 至少收到过这么多件才评价战绩
+TRACK_MIN_RECEIVED = 2   # 至少收到过这么多件才评价战绩
 TRACK_DEMOTE = 0.05      # 平均少到手超过 5%，或者有一成以上没卖出，生成清单时排到后面
 
 
@@ -887,7 +896,8 @@ def track_record() -> dict[str, dict[str, Any]]:
     for l in rows:
         t = out.setdefault(l["name"], {"name": l["name"], "name_zh": l["name_zh"], "batches": 0, "received": 0,
                                        "sold": 0, "plan_net": 0.0, "net": 0.0, "cost": 0.0, "days": []})
-        t["batches"] += 1
+        t.setdefault("_bids", set()).add(l["batch_id"])
+        t["batches"] = len(t["_bids"])
         t["received"] += l["received_qty"] or 0
         sold = l["sold_qty"] or 0
         if sold and l["net_total"] and l["plan_net_each"]:
@@ -908,6 +918,7 @@ def track_record() -> dict[str, dict[str, Any]]:
         t["avg_days"] = round(sum(t["days"]) / len(t["days"]), 1) if t["days"] else None
         t["loss"] = round(t["plan_net"] - t["net"], 2)
         del t["days"]
+        t.pop("_bids", None)
         t["plan_net"], t["net"], t["cost"] = round(t["plan_net"], 2), round(t["net"], 2), round(t["cost"], 2)
         t["poor"] = _track_penalty(t) > 0
     return out
@@ -915,7 +926,7 @@ def track_record() -> dict[str, dict[str, Any]]:
 
 def _track_penalty(t: dict[str, Any]) -> float:
     """0 表示没问题；大于 0 时数值越大越差。卖出件数太少的不评价，避免一次偶然就被冤枉。"""
-    if (t.get("received") or 0) < TRACK_MIN_SOLD:
+    if (t.get("received") or 0) < TRACK_MIN_RECEIVED:
         return 0.0
     p = 0.0
     if t.get("drift") is not None and t["drift"] < -TRACK_DEMOTE:
@@ -934,9 +945,10 @@ def rank_by_track(good: list[market.Candidate]) -> tuple[list[market.Candidate],
         if pen > 0:
             demoted[c.name] = c.name_zh or c.name
         return (c.verified_ratio or c.skinpan_ratio or 9) * (1 + pen)
-    keyed = [(key(c), i, c) for i, c in enumerate(good)]
-    keyed.sort(key=lambda x: (x[0], x[1]))
-    return [c for _, _, c in keyed], demoted
+    # 没拿到 Steam 实时价的（未复核）一律排在复核过的后面：SkinPan 价格偏乐观，只在复核过的凑不够时才用
+    keyed = [(("未复核" in c.notes), key(c), i, c) for i, c in enumerate(good)]
+    keyed.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [c for _, _, _, c in keyed], demoted
 
 
 def drift_stats() -> dict[str, Any]:

@@ -187,6 +187,9 @@ def steam_overview(name: str) -> dict[str, Any]:
     data = get_json(url, cache_seconds=20 * 60, min_interval=STEAM_INTERVAL, retries=0)
     if not data or not data.get("success"):
         raise FetchError(f"Steam 没有返回价格：{name}", kind="noprice")
+    if not data.get("lowest_price") and not data.get("median_price"):
+        # 实测：名字不存在或没人挂单时 Steam 也回 success: true，只是没有价格
+        raise FetchError(f"Steam 上没有这件的价格：{name}", kind="noprice")
     vol = data.get("volume")
     return {
         "low": parse_cny(data.get("lowest_price")),
@@ -197,6 +200,7 @@ def steam_overview(name: str) -> dict[str, Any]:
 
 # Steam 限流时的冷却：第 1、2、3 次 429 分别等 60、120、180 秒后继续；再被限流就把剩下的标为“未复核”
 STEAM_COOLDOWNS = (60, 120, 180)
+COOL_RESET_AFTER = 5      # 冷却后连续成功这么多次，冷却档位退回一档（零散的限流不累计到放弃）
 VERIFY_BUDGET = 10 * 60   # 一次复核最多花这么多秒（含冷却），超出后剩下的不再请求 Steam
 MAX_NET_FAILS = 3         # 连续这么多次网络错误（不是限流）就认为断网，剩下的不再请求
 _sleep = time.sleep       # 测试里替换，免得真的等
@@ -231,6 +235,8 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
     checked: list[Candidate] = []
     good: list[Candidate] = []
     cool_i = 0
+    ok_streak = 0
+    total_429 = 0
     net_fails = 0
     give_up = ""
     t_start = _clock()
@@ -254,13 +260,23 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
             try:
                 ov = steam_overview(c.name)
                 net_fails = 0
+                ok_streak += 1
+                if cool_i and ok_streak >= COOL_RESET_AFTER:
+                    cool_i -= 1
+                    ok_streak = 0
                 break
             except FetchError as exc:
                 if exc.kind == "ratelimit":
+                    total_429 += 1
+                    ok_streak = 0
                     if cool_i >= len(STEAM_COOLDOWNS):
-                        give_up = f"Steam 连续限流 {cool_i + 1} 次"
+                        give_up = f"Steam 短时间内限流 {cool_i + 1} 次（本次复核共 {total_429} 次）"
                         break
                     wait = STEAM_COOLDOWNS[cool_i]
+                    if _clock() - t_start + wait > VERIFY_BUDGET:
+                        # 等完也超出预算，就别白等了
+                        give_up = f"Steam 限流，再等 {wait} 秒会超过 {VERIFY_BUDGET // 60} 分钟的复核时间上限"
+                        break
                     cool_i += 1
                     counts["限流冷却次数"] += 1
                     log.warning("Steam 限流（第 %d 次），冷却 %d 秒后继续：%s", cool_i, wait, c.name)
@@ -273,6 +289,7 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
                         left -= step
                     continue
                 if exc.kind == "noprice":
+                    net_fails = 0
                     counts["Steam无价格"] += 1
                     log.info("Steam 没有这件的价格，跳过复核：%s", c.name)
                     break
