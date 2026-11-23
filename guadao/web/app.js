@@ -28,10 +28,10 @@ async function api(path, body) {
   if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
   let res;
   try { res = await fetch("/api/" + path, opt); }
-  catch (e) { setConn(false); throw new Error("连接不上挂刀助手后台。请关掉窗口重新打开 App。"); }
+  catch (e) { setConn(false); const err = new Error("连接不上挂刀助手后台。请按 ⌘Q 退出后重新打开 App。"); err.fromApi = true; throw err; }
   setConn(true);
   const j = await res.json().catch(() => ({ error: "后台返回了无法识别的内容" }));
-  if (!res.ok || j.error) throw new Error(j.error || ("请求失败 " + res.status));
+  if (!res.ok || j.error) { const err = new Error(j.error || ("请求失败 " + res.status)); err.fromApi = true; throw err; }
   return j.data;
 }
 
@@ -53,7 +53,16 @@ function toast(msg, err = false) {
   $("#toasts").appendChild(el);
   setTimeout(() => el.remove(), err ? 7000 : 3500);
 }
-const fail = (e) => toast(e.message || String(e), true);
+// 界面里的报错：后台接口返回的错误（e.fromApi）后台已经记过日志，其余的上报到日志，方便排查
+function reportError(message, stack) {
+  try {
+    fetch("/api/clientlog", { method: "POST", headers: { "X-Guadao-Token": TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ message: String(message || "").slice(0, 1000), stack: String(stack || "").slice(0, 2000), page: (typeof S !== "undefined" && S.page) || "" }) }).catch(() => {});
+  } catch (_) { /* 上报失败就算了 */ }
+}
+window.addEventListener("error", (ev) => reportError(ev.message, ev.error && ev.error.stack));
+window.addEventListener("unhandledrejection", (ev) => { const r = ev.reason || {}; if (!r.fromApi) reportError(r.message || r, r.stack); });
+const fail = (e) => { if (e && !e.fromApi && !e.userInput) reportError(e.message || e, e.stack); toast((e && e.message) || String(e), true); };
 
 function setConn(ok) {
   const c = $("#conn");
@@ -501,7 +510,7 @@ function indexCard() {
   const head = `<div class="row between"><h2>挂刀指数</h2><div class="row">${sw}<span style="width:8px"></span>${btns}</div></div>`;
   if (!d || d.points.length < 2) {
     return `<div class="card">${head}
-      <p class="empty">${basket ? "市场基准由后台每小时自动记录，开着 App（关掉窗口也行）攒两个点就能看到走势。" : "每次扫描（包括后台自动扫描）都会记一个点。扫描两次以上就能看到走势。"}</p>${rule}</div>`;
+      <p class="empty">${basket ? "市场基准由后台每小时自动记录，开着 App（关掉窗口也行）攒两个点就能看到走势。" : "每次扫描（包括后台自动扫描）记一个点；但 Steam 复核成功不足 3 件的扫描（比如被限流）不记，免得未复核的数据带偏走势。可以先看“市场基准”。"}</p>${rule}</div>`;
   }
   const st = d.stats;
   const trend = st.vs_avg < -0.005 ? `<span class="ratio-good">比平均低 ${Math.abs(st.vs_avg).toFixed(3)}，是倒余额的好时机</span>`
@@ -549,7 +558,7 @@ function pMarket() {
   const s = S.scan, c = S.cfg || {};
   return `<div class="page">
     <div class="page-head"><div><h1>行情</h1><p class="sub">从 SkinPan 取 BUFF 高流动性候选，再逐个用 Steam 人民币实时价复核（每件约 3.5 秒，避免被限流）。</p></div>
-      <div class="row"><select id="scanLimit"><option value="15">复核 15 件（约 1 分钟）</option><option value="25" selected>复核 25 件（约 1.5 分钟）</option><option value="40">复核 40 件（约 2.5 分钟）</option></select>
+      <div class="row"><select id="scanLimit">${[[15, "约 1 分钟"], [25, "约 1.5 分钟"], [40, "约 2.5 分钟"]].map(([v, t]) => `<option value="${v}" ${Number((S.cfg && S.cfg.scan_limit) || 25) === v ? "selected" : ""}>复核 ${v} 件（${t}）</option>`).join("")}</select>
       <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "扫描中…" : "扫描"}</button></div></div>
     ${indexCard()}
     <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
@@ -867,6 +876,10 @@ function pSetup() {
         : `<p class="muted">黑名单是空的。</p>`}
     </div>
     ${backupCard()}
+    <div class="card"><div class="row between"><h2>日志与诊断</h2>
+        <div class="row"><button class="btn" data-act="logs-export">导出诊断包</button><button class="btn ghost" data-act="logs-reveal">打开日志文件夹</button><button class="btn ghost" data-act="logs-tail">查看最近日志</button></div></div>
+      <p class="small muted">程序会把扫描、复核、限流、后台任务和出错情况记在 <span class="mono">data/logs/guadao.log</span>（自动滚动，最多约 10 MB）。遇到问题时点“导出诊断包”，把生成的 zip 发给开发者即可。日志和诊断包里不含 ITAD Key、页面令牌和完整的 Steam ID。</p>
+      ${S.logTail ? `<pre class="logtail">${esc(S.logTail.join("\n")) || "（还没有日志）"}</pre>` : ""}</div>
     <div class="card flat"><h2>常用链接</h2>
       <div class="row">${[["SkinPan 挂刀行情", "https://skinpan.com/zh/steam-balance"], ["网易 BUFF", "https://buff.163.com/market/csgo"], ["悠悠有品", "https://www.youpin898.com/"], ["Steam 社区市场", "https://steamcommunity.com/market/"], ["挂刀充值手册", "https://claude.ai/artifact/Tj6vMYVCqtGfqgNrJTN3dY"]]
         .map(([t, u]) => `<button class="btn sm" data-open="${u}">${t}</button>`).join("")}</div>
@@ -1018,7 +1031,8 @@ async function refreshBatch(data) {
 const ACTIONS = {
   async "make-plan"() {
     const target = Number($("#target").value), engine = $("#engine").value;
-    if (!(target > 0)) throw new Error("请输入目标余额");
+    if (!(target > 0)) throw Object.assign(new Error("请输入目标余额"), { userInput: true });
+    S.planTarget = target;  // 生成过程中页面会重绘，输入框要保持用户填的数
     S.planBusy = { label: engine === "hangdao" ? "steam-hangdao-calc 拉取行情中" : "复核 Steam 实时价", progress: 0, total: 0 };
     S.plan = null; render();
     try {
@@ -1221,6 +1235,7 @@ const ACTIONS = {
   },
   async scan() {
     const limit = Number($("#scanLimit").value);
+    if (S.cfg) S.cfg.scan_limit = limit;  // 后台也会记住，下次打开仍是这个件数
     S.scan.running = true; S.scan.prog = { label: "读取 SkinPan 候选", progress: 0, total: 0 }; S.scan.selected = new Set(); render();
     try {
       S.scan.rows = await runJob(api("scan", { limit }), (j) => {
@@ -1237,6 +1252,12 @@ const ACTIONS = {
     S.plan = null; go("batch");
     setTimeout(() => toast("填好目标余额，点“生成购物清单”，会直接使用这些扫描结果"), 300);
   },
+  async "logs-export"() {
+    const r = await api("logs/export", { reveal: true });
+    toast("已导出 " + r.name + "，已在访达中显示");
+  },
+  async "logs-reveal"() { await api("logs/reveal", {}); },
+  async "logs-tail"() { S.logTail = (await api("logs?n=80")).tail; render(); },
   async "backup-create"() {
     const r = await api("backup/create", {});
     S.backups = { backups: r.backups, keep_auto: S.backups ? S.backups.keep_auto : 14 };

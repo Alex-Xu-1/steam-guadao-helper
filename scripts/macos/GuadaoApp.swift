@@ -185,7 +185,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     @objc func openLog() {
-        if let root = config?.root { NSWorkspace.shared.open(URL(fileURLWithPath: root + "/data/app.log")) }
+        // 详细运行日志在 data/logs/（guadao.log）；app.log 只是外壳记下的启动输出
+        guard let root = config?.root else { return }
+        let dir = root + "/data/logs"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(URL(fileURLWithPath: dir))
     }
 
     // 服务退出或连不上时，从头再启动一次（会自动请旧版本的服务退出）

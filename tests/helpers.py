@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from guadao import ledger, market, net, paths, ui  # noqa: E402
+from guadao import ledger, log, market, net, paths, ui  # noqa: E402
 
 # 导入时保存的真实函数，测试想用真实实现（只替换更底层的请求）时从这里取
 ORIGINAL = {name: getattr(market, name) for name in ("steam_reviews", "steam_players", "store_prices", "buff_quote", "itad_lookup")}
@@ -56,9 +56,15 @@ def isolate(test_case, steamid="76561190000000000"):
         (net, "get"): net.get, (market, "get_text"): market.get_text,
         (paths, "DATA"): paths.DATA, (paths, "CACHE"): paths.CACHE, (paths, "EXPORTS"): paths.EXPORTS,
         (paths, "REMINDERS"): paths.REMINDERS, (paths, "config_warning"): paths.config_warning,
+        (market, "_sleep"): market._sleep, (paths, "LOGS"): paths.LOGS,
     }
     for (mod, name), val in saved.items():
         test_case.addCleanup(setattr, mod, name, val)
+    market._sleep = lambda seconds: None  # 限流冷却不真的等
+    # 日志写到临时目录；测试结束先关文件再删目录
+    log.setup(d / "logs")
+    test_case.addCleanup(log.shutdown)
+    paths.LOGS = d / "logs"
     fake = FakeSteam()
     ledger.DB_PATH, ledger.EXPORTS = d / "t.db", d
     net.CACHE = d / "cache"  # 网络缓存也放进临时目录，测试不会污染真实的 data/cache

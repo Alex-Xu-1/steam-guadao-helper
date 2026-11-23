@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from . import fees
+from .log import log
 from .net import FetchError, drop_cache, get_json, get_text, post_json
 
 SKINPAN_API = "https://skinpan.com/api/steam-balance"
@@ -182,9 +183,10 @@ def skinpan_candidates(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> 
 
 def steam_overview(name: str) -> dict[str, Any]:
     url = STEAM_OVERVIEW + "?" + urllib.parse.urlencode({"appid": 730, "currency": 23, "market_hash_name": name})
-    data = get_json(url, cache_seconds=20 * 60, min_interval=STEAM_INTERVAL, retries=1)
+    # 不在这里重试：遇到 429 由 verify() 统一冷却，避免每件都各等一遍
+    data = get_json(url, cache_seconds=20 * 60, min_interval=STEAM_INTERVAL, retries=0)
     if not data or not data.get("success"):
-        raise FetchError(f"Steam 没有返回价格：{name}")
+        raise FetchError(f"Steam 没有返回价格：{name}", kind="noprice")
     vol = data.get("volume")
     return {
         "low": parse_cny(data.get("lowest_price")),
@@ -193,30 +195,102 @@ def steam_overview(name: str) -> dict[str, Any]:
     }
 
 
+# Steam 限流时的冷却：第 1、2、3 次 429 分别等 60、120、180 秒后继续；再被限流就把剩下的标为“未复核”
+STEAM_COOLDOWNS = (60, 120, 180)
+VERIFY_BUDGET = 10 * 60   # 一次复核最多花这么多秒（含冷却），超出后剩下的不再请求 Steam
+MAX_NET_FAILS = 3         # 连续这么多次网络错误（不是限流）就认为断网，剩下的不再请求
+_sleep = time.sleep       # 测试里替换，免得真的等
+_clock = time.time
+
+
 def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progress=None,
-           exclude: set[str] | None = None) -> list[Candidate]:
-    """用 Steam 实时人民币价复核。保守价 = min(最低挂单价, 24h 中位成交价)。exclude 是黑名单里的饰品名。"""
+           exclude: set[str] | None = None, enough: int | None = None) -> list[Candidate]:
+    """用 Steam 实时人民币价复核。保守价 = min(最低挂单价, 24h 中位成交价)。exclude 是黑名单里的饰品名。
+
+    progress(i, n, 候选, 说明) —— 说明为空表示正常复核；限流冷却时是“Steam 限流，等待 N 秒”。
+    enough：已经有这么多件通过筛选就提前结束（生成清单时用，扫描页不用）。
+    """
     lo_r, hi_r = cfg["min_ratio"], cfg["max_ratio"]
     exclude = exclude or set()
-    pool = [c for c in cands if c.trend_change > -0.08 and c.name not in exclude]
-    # 先排除 SkinPan 比例明显不在区间里的，减少请求
-    pool = [c for c in pool if lo_r - 0.15 <= c.skinpan_ratio <= hi_r + 0.05][: limit]
+    stats = {"候选": len(cands), "黑名单": 0, "7日跌幅过大": 0, "SkinPan比例不在区间": 0}
+    pool = []
+    for c in cands:
+        if c.name in exclude:
+            stats["黑名单"] += 1
+        elif c.trend_change <= -0.08:
+            stats["7日跌幅过大"] += 1
+        elif not (lo_r - 0.15 <= c.skinpan_ratio <= hi_r + 0.05):  # 先排除明显不在区间里的，减少请求
+            stats["SkinPan比例不在区间"] += 1
+        else:
+            pool.append(c)
+    stats["超出复核件数"] = max(0, len(pool) - limit)
+    pool = pool[:limit]
+    log.info("复核开始：%s；本次复核 %d 件（条件：比例 %.2f–%.2f，24h 成交 ≥ %s）",
+             "，".join(f"{k} {v}" for k, v in stats.items()), len(pool), lo_r, hi_r, cfg["min_steam_volume_24h"])
+
     checked: list[Candidate] = []
-    fails = 0
+    good: list[Candidate] = []
+    cool_i = 0
+    net_fails = 0
+    give_up = ""
+    t_start = _clock()
+    counts = {"复核成功": 0, "未复核": 0, "Steam无价格": 0, "限流冷却次数": 0}
+
+    def passes(c: Candidate) -> bool:
+        return (c.verified_ratio is not None and lo_r <= c.verified_ratio <= hi_r
+                and (c.steam_vol_24h or 0) >= cfg["min_steam_volume_24h"])
+
     for i, c in enumerate(pool, 1):
+        if enough and len(good) >= enough:
+            log.info("已有 %d 件通过筛选，提前结束复核（跳过剩下 %d 件）", len(good), len(pool) - i + 1)
+            break
         if progress:
-            progress(i, len(pool), c)
+            progress(i, len(pool), c, "")
         ov = None
-        if fails < 2:
+        while not give_up:
+            if _clock() - t_start > VERIFY_BUDGET:
+                give_up = f"复核超过 {VERIFY_BUDGET // 60} 分钟"
+                break
             try:
                 ov = steam_overview(c.name)
-                fails = 0
-            except FetchError:
-                fails += 1
+                net_fails = 0
+                break
+            except FetchError as exc:
+                if exc.kind == "ratelimit":
+                    if cool_i >= len(STEAM_COOLDOWNS):
+                        give_up = f"Steam 连续限流 {cool_i + 1} 次"
+                        break
+                    wait = STEAM_COOLDOWNS[cool_i]
+                    cool_i += 1
+                    counts["限流冷却次数"] += 1
+                    log.warning("Steam 限流（第 %d 次），冷却 %d 秒后继续：%s", cool_i, wait, c.name)
+                    left = wait
+                    while left > 0:
+                        if progress:
+                            progress(i, len(pool), c, f"Steam 限流，等待 {left} 秒后继续")
+                        step = min(5, left)
+                        _sleep(step)
+                        left -= step
+                    continue
+                if exc.kind == "noprice":
+                    counts["Steam无价格"] += 1
+                    log.info("Steam 没有这件的价格，跳过复核：%s", c.name)
+                    break
+                net_fails += 1
+                log.warning("复核失败（%s）：%s", exc.kind, c.name)
+                if net_fails >= MAX_NET_FAILS:
+                    give_up = f"连续 {net_fails} 次网络错误"
+                break
+        if give_up and ov is None and "未复核原因" not in counts:
+            counts["未复核原因"] = give_up
+            log.warning("不再请求 Steam：%s。剩下的饰品用 SkinPan 数据（标“未复核”）", give_up)
         if ov is None:
-            # Steam 限流时降级：用 SkinPan 记录的 Steam 价，成交量用 SkinPan 的活跃度估计
+            # 降级：用 SkinPan 记录的 Steam 价，成交量用 SkinPan 的活跃度估计
             ov = {"low": c.skinpan_steam_cny, "median": None, "volume": int(c.volume * 3)}
             c.notes.append("未复核")
+            counts["未复核"] += 1
+        else:
+            counts["复核成功"] += 1
         c.steam_low_cny, c.steam_median_cny, c.steam_vol_24h = ov["low"], ov["median"], ov["volume"]
         prices = [p for p in (ov["low"], ov["median"]) if p]
         if not prices:
@@ -230,12 +304,13 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
         if ov["low"] and ov["median"] and ov["low"] > ov["median"] * 1.25:
             c.notes.append("最低挂单价远高于成交中位价，按中位价计算")
         checked.append(c)
-    good = [
-        c for c in checked
-        if c.verified_ratio is not None
-        and lo_r <= c.verified_ratio <= hi_r
-        and (c.steam_vol_24h or 0) >= cfg["min_steam_volume_24h"]
-    ]
+        if passes(c):
+            good.append(c)
+    out_ratio = sum(1 for c in checked if c.verified_ratio is not None and not lo_r <= c.verified_ratio <= hi_r)
+    low_vol = sum(1 for c in checked if c.verified_ratio is not None and lo_r <= c.verified_ratio <= hi_r
+                  and (c.steam_vol_24h or 0) < cfg["min_steam_volume_24h"])
+    log.info("复核结束：%s；通过 %d 件，比例不在区间 %d 件，成交量不足 %d 件，用时 %.0f 秒",
+             "，".join(f"{k} {v}" for k, v in counts.items()), len(good), out_ratio, low_vol, _clock() - t_start)
     good.sort(key=lambda c: c.verified_ratio or 9)
     return good
 

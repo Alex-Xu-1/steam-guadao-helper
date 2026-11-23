@@ -141,3 +141,5 @@ dialog::backdrop{background:rgba(10,15,20,.45)}
 dialog h3{margin-bottom:8px}
 dialog p{color:var(--muted);margin-bottom:18px;white-space:pre-line}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+
+.logtail{max-height:320px;overflow:auto;font:11px/1.5 ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;white-space:pre-wrap;word-break:break-all}

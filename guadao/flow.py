@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from . import fees, ledger, market, ui
+from .log import log
 from .net import FetchError
 from . import paths
 from .paths import load_config, save_config
@@ -40,21 +41,27 @@ def _row(r) -> dict[str, Any]:
 
 # ======================= 行情 =======================
 
-def scan(cfg: dict[str, Any] | None = None, limit: int = 25,
-         progress: Callable[[int, int, str], None] | None = None) -> list[dict[str, Any]]:
+def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
+         progress: Callable[[int, int, str], None] | None = None, enough: int | None = None) -> list[dict[str, Any]]:
     cfg = cfg or load_config()
+    limit = int(limit or cfg.get("scan_limit") or 25)
+    log.info("扫描开始：平台 %s，单价 ¥%s–¥%s，复核 %d 件%s", cfg.get("buy_market"), cfg["min_price_cny"],
+             cfg["max_price_cny"], limit, f"，凑够 {enough} 件即停" if enough else "")
     cands = market.skinpan_candidates(cfg)
 
-    def cb(i: int, n: int, c: market.Candidate) -> None:
+    def cb(i: int, n: int, c: market.Candidate, note: str = "") -> None:
         if progress:
-            progress(i, n, c.name_zh)
+            progress(i, n, f"{note}{PHASE_SEP}{c.name_zh}" if note else c.name_zh)
 
-    good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names())
+    good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names(), enough=enough)
     # 挂刀指数只用 Steam 实时复核过的比例：限流时降级用的 SkinPan 数据偏乐观，会把“好时机”的判断带偏
     verified = [c.verified_ratio for c in good if c.verified_ratio and "未复核" not in c.notes]
     if len(verified) >= MIN_INDEX_SAMPLES:
         with _db_lock:
             ledger.record_index(_con(), verified, "skinpan+steam")
+        log.info("挂刀指数记一个点（我的筛选）：%d 件复核通过的饰品", len(verified))
+    else:
+        log.info("挂刀指数这次不记点：复核通过的只有 %d 件，少于 %d 件", len(verified), MIN_INDEX_SAMPLES)
     market.marketplace_ids()  # 扫描在后台任务里运行，可以等商品 ID 表加载，好给出商品页链接
     out = []
     for c in good:
@@ -93,7 +100,8 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             used_engine = "default"
     if used_engine != "hangdao":
         if candidates is None:
-            candidates = scan(cfg, progress=progress)
+            # 生成清单时，通过筛选的饰品凑够每批种类数的 2 倍就够挑了，不必复核满
+            candidates = scan(cfg, progress=progress, enough=max(4, int(cfg.get("kinds_per_batch", 4)) * 2))
         banned = blacklist_names()
         good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
         good, demoted = rank_by_track(good)
@@ -130,6 +138,8 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     elif lines and t["net"] > target * 1.3:
         notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，比目标 ¥{target:.0f} 多出不少：符合条件的饰品单价都偏高。"
                         "可以删掉一些件数，或者在设置里调低单件最高价。")
+    log.info("购物清单：目标 ¥%.0f，引擎 %s，%d 种饰品，现金 ¥%.2f → 到手 ¥%.2f（比例 %s）%s", target, used_engine,
+             len(lines), t["cash"], t["net"], t.get("ratio"), "，" + "；".join(notes) if notes else "")
     return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t, "split": split}
 
 
@@ -1020,16 +1030,16 @@ def get_config() -> dict[str, Any]:
 
 
 NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_price_cny": float,
-           "min_steam_volume_24h": int, "kinds_per_batch": int, "pad_percent": int, "protection_days": int,
+           "min_steam_volume_24h": int, "kinds_per_batch": int, "scan_limit": int, "pad_percent": int, "protection_days": int,
            "auto_scan_hours": float, "alert_below": float, "wallet_cny": float}
 
 
 FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
-            "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种",
+            "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种", "scan_limit": "复核件数",
             "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
             "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额"}
 LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
-          "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10),
+          "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10), "scan_limit": (5, 60),
           "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2),
           "wallet_cny": (0, 100000)}
 BUY_MARKETS = {"buff163", "youpin", "c5game"}

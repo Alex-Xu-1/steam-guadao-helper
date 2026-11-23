@@ -7,16 +7,22 @@ import mimetypes
 import secrets
 import threading
 import time
-import traceback
 import urllib.parse
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, backup, flow, market, ui, wish
+from . import __version__, backup, diag, flow, market, ui, wish
+from . import log as logmod
+from .log import log
 from .net import FetchError
 from .paths import WEB, load_config
+from . import paths as _paths
+
+
+def paths_logs():
+    return _paths.LOGS
 
 ALLOWED_OPEN_HOSTS = (
     "steamcommunity.com", "store.steampowered.com", "help.steampowered.com",
@@ -51,13 +57,16 @@ class Jobs:
             job.update(progress=i, total=n, current=cur)
 
         def run() -> None:
+            log.info("任务开始 %s（%s）", kind, jid)
             try:
                 job["result"] = fn(progress)
                 job["state"] = "done"
+                log.info("任务完成 %s，用时 %.1f 秒", kind, time.time() - job["started"])
             except (flow.FlowError, FetchError) as exc:
                 job["error"], job["state"] = str(exc), "error"
+                log.warning("任务失败 %s，用时 %.1f 秒：%s", kind, time.time() - job["started"], exc)
             except Exception as exc:  # pragma: no cover
-                traceback.print_exc()
+                log.exception("任务出错 %s", kind)
                 job["error"], job["state"] = f"程序出错：{exc}", "error"
 
         threading.Thread(target=run, daemon=True).start()
@@ -117,7 +126,9 @@ class App:
                 raise flow.FlowError("任务不存在或已过期")
             return job
         if head == "scan":
-            limit = int(body.get("limit") or 25)
+            limit = int(body.get("limit") or load_config().get("scan_limit") or 25)
+            if body.get("limit") and limit != load_config().get("scan_limit"):
+                flow.update_config({"scan_limit": limit})  # 记住用户选的复核件数
             return {"job": self.jobs.start(f"scan:{limit}", lambda p: flow.scan(limit=limit, progress=p))}
         if head == "plan":
             target = float(body.get("target") or 0)
@@ -188,6 +199,23 @@ class App:
             if sub == "delete":
                 return wish.delete_sale(int(body["id"]))
             return wish.list_sales(include_past=True)
+        if head == "clientlog" and method == "POST":
+            # 界面里的报错：只记文本，截断，防止刷爆日志
+            msg = str(body.get("message", ""))[:1000]
+            extra = str(body.get("stack", ""))[:2000]
+            log.warning("界面错误 [%s] %s%s", str(body.get("page", ""))[:30], msg, ("\n" + extra) if extra else "")
+            return {"ok": True}
+        if head == "logs":
+            sub = parts[1] if len(parts) > 1 else ""
+            if method == "POST" and sub == "reveal":
+                ui.open_file(logmod.log_dir or paths_logs())
+                return {"ok": True}
+            if method == "POST" and sub == "export":
+                out = diag.export()
+                if body.get("reveal", True):
+                    ui.open_file(out.parent)
+                return {"path": str(out), "name": out.name}
+            return {"tail": logmod.tail(int(query.get("n", 200))), "dir": str(logmod.log_dir or "")}
         if head == "backup":
             sub = parts[1] if len(parts) > 1 else ""
             if method == "POST" and sub == "create":
@@ -283,13 +311,14 @@ class App:
                 try:
                     task()
                 except Exception:
-                    traceback.print_exc()
+                    log.exception("后台任务出错：%s", getattr(task, "__name__", task))
             if self.idle_timeout and time.time() - self.last_ping > self.idle_timeout and self.httpd:
                 print("窗口已关闭，退出。")
                 threading.Thread(target=self.httpd.shutdown, daemon=True).start()
                 return
 
     def notify(self, kind: str, title: str, message: str, **extra: Any) -> None:
+        log.info("通知 [%s] %s", kind, message)
         ui.notify(title, message)
         with self._notices_lock:
             self.notices.append({"kind": kind, "message": message, **extra})
@@ -352,7 +381,7 @@ class App:
             try:
                 msgs += step()
             except Exception:
-                traceback.print_exc()  # 一项失败不影响另外两项
+                log.exception("愿望单后台任务出错")  # 一项失败不影响另外两项
         msgs = list(dict.fromkeys(msgs))
         self._notify_all({"alerts": msgs})
         return msgs
@@ -414,14 +443,21 @@ class App:
                         except ValueError:
                             return self._json(400, {"error": "请求格式不对"})
                 query = dict(urllib.parse.parse_qsl(u.query))
+                t0 = time.time()
+                # 心跳和任务进度轮询太频繁，成功时不记
+                quiet = u.path in ("/api/ping", "/api/state") or u.path.startswith("/api/jobs/")
                 try:
                     self._json(200, {"data": app.route(method, u.path, body, query)})
+                    if not quiet:
+                        log.debug("API %s %s → 200 %.0fms", method, u.path, (time.time() - t0) * 1000)
                 except (flow.FlowError, FetchError) as exc:
+                    log.info("API %s %s → 400 %s", method, u.path, exc)
                     self._json(400, {"error": str(exc)})
                 except (KeyError, ValueError, TypeError) as exc:
+                    log.warning("API %s %s → 400 参数不对：%r", method, u.path, exc)
                     self._json(400, {"error": f"参数不对：{exc}"})
                 except Exception as exc:  # pragma: no cover
-                    traceback.print_exc()
+                    log.exception("API %s %s → 500", method, u.path)
                     self._json(500, {"error": f"程序出错：{exc}"})
 
             def _static(self, path: str) -> None:

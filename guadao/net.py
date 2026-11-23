@@ -15,8 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from .paths import CACHE, ensure_dirs
+from .log import log
 
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+# Steam 社区（市场价格、库存）对“自称浏览器、却没有浏览器其他特征”的请求几乎每次都回 429。
+# 2026-11-23 实测：同一 IP 交替请求，浏览器 UA → 429，如实说明是本程序的 UA → 200。所以对这些主机如实报身份。
+APP_UA = "guadao/1 (local Steam balance helper; public market data only)"
+HONEST_UA_HOSTS = ("steamcommunity.com",)
 
 # 这些请求头里放着 Key：重定向到别的主机时一律去掉，不把 Key 转发给第三方
 SENSITIVE_HEADERS = {"itad-api-key", "authorization", "cookie"}
@@ -77,39 +82,52 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
         headers: dict[str, str] | None = None, data: bytes | None = None) -> bytes:
     """GET；传了 data 时用 POST 发送（JSON）。"""
     host = urllib.parse.urlparse(url).netloc
-    hdrs = {"User-Agent": UA, "Accept": "application/json,text/plain,*/*", "Accept-Encoding": "gzip"}
+    honest = any(host == h or host.endswith("." + h) for h in HONEST_UA_HOSTS)
+    hdrs = {"User-Agent": APP_UA if honest else UA, "Accept": "application/json,text/plain,*/*", "Accept-Encoding": "gzip"}
     if data is not None:
         hdrs["Content-Type"] = "application/json"
     if headers:
         hdrs.update(headers)
     last_err: Exception | None = None
+    where = _safe(url)
+    method = "POST" if data is not None else "GET"
     for attempt in range(retries + 1):
         _throttle(host, min_interval)
+        t0 = time.time()
         try:
-            req = urllib.request.Request(url, headers=hdrs, data=data, method="POST" if data is not None else "GET")
+            req = urllib.request.Request(url, headers=hdrs, data=data, method=method)
             with _opener.open(req, timeout=timeout) as resp:
                 body = resp.read()
                 if resp.headers.get("Content-Encoding") == "gzip":
                     body = gzip.decompress(body)
+                log.debug("%s %s → %s %d 字节 %.0fms%s", method, where, resp.status, len(body),
+                          (time.time() - t0) * 1000, f"（第 {attempt + 1} 次）" if attempt else "")
                 return body
         except urllib.error.HTTPError as exc:
             last_err = exc
+            ms = (time.time() - t0) * 1000
             if exc.code == 429:
+                wait = 15 * (attempt + 1)
+                log.warning("%s %s → 429 限流 %.0fms（第 %d/%d 次）%s", method, where, ms, attempt + 1, retries + 1,
+                            f"，等 {wait} 秒重试" if attempt < retries else "，不再重试")
                 if attempt < retries:
-                    time.sleep(15 * (attempt + 1))
+                    time.sleep(wait)
                 continue
             if exc.code >= 500:
+                log.warning("%s %s → %s %.0fms（第 %d/%d 次）", method, where, exc.code, ms, attempt + 1, retries + 1)
                 if attempt < retries:
                     time.sleep(3 * (attempt + 1))
                 continue
+            log.warning("%s %s → %s %.0fms", method, where, exc.code, ms)
             break
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             # ValueError：gzip 内容损坏等
             last_err = exc
+            log.warning("%s %s → 网络错误 %s（第 %d/%d 次）", method, where, exc, attempt + 1, retries + 1)
             if attempt < retries:
                 time.sleep(2 * (attempt + 1))
     status = last_err.code if isinstance(last_err, urllib.error.HTTPError) else None
-    raise FetchError(f"请求失败：{_safe(url)}（{last_err}）", status=status)
+    raise FetchError(f"请求失败：{where}（{last_err}）", status=status)
 
 
 def cache_path(key_material: bytes) -> Path:
@@ -157,6 +175,7 @@ def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: 
     if not refresh and cache_seconds > 0:
         hit, data = _read_cache(path, cache_seconds)
         if hit:
+            log.debug("缓存命中 %s", _safe(url))
             return data
     try:
         data = _parse(fetch(), url)
@@ -164,6 +183,7 @@ def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: 
         if stale_ok:
             hit, data = _read_cache(path, None)  # 请求失败时用过期缓存，总比没有强
             if hit:
+                log.warning("请求失败，改用过期缓存 %s", _safe(url))
                 return data
         raise
     if cache_seconds > 0:

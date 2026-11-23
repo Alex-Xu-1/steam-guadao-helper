@@ -23,6 +23,8 @@ import webbrowser
 from pathlib import Path
 
 from . import __version__
+from . import paths as _paths
+from .log import log, setup as setup_logging
 from .paths import DATA, LOCK_PATH, ensure_dirs
 from .server import App, serve_forever
 
@@ -110,6 +112,7 @@ def _watch_parent(app: App) -> None:
         time.sleep(5)
         if os.getppid() != parent:
             print("父进程已退出，服务随之退出。", flush=True)
+            log.info("父进程已退出，服务随之退出")
             if app.httpd:
                 app.httpd.shutdown()
             return
@@ -126,10 +129,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=0)
     args = ap.parse_args(argv)
     ensure_dirs()
+    logfile = setup_logging(_paths.LOGS)
+    log.info("==== 挂刀助手 %s 启动（%s，Python %s，代码 %s）日志：%s", __version__,
+             "原生 App" if args.no_window else "Chrome 窗口", sys.version.split()[0], code_fingerprint(), logfile)
     signal.signal(signal.SIGTERM, _on_sigterm)
 
     url = existing_instance()
     if url:
+        log.info("已有同版本实例在运行，直接连上")
         print("挂刀助手已经在运行，打开窗口：", url)
         if not args.no_window:
             open_window(url)
@@ -149,7 +156,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # 没装 Chrome、用普通浏览器标签页打开时上面的参数无效，所以超时也放宽到 3 分钟
         serve_forever(port=args.port, idle_timeout=None if args.no_window else IDLE_TIMEOUT, on_ready=ready)
+    except Exception:
+        log.exception("服务异常退出")
+        raise
     finally:
+        log.info("==== 服务退出")
         try:
             info = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
             if info.get("pid") == os.getpid():

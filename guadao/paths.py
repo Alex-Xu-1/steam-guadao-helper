@@ -13,6 +13,7 @@ DATA = ROOT / "data"
 CACHE = DATA / "cache"
 EXPORTS = DATA / "exports"
 REMINDERS = DATA / "reminders"
+LOGS = DATA / "logs"
 DB_PATH = DATA / "ledger.db"
 CONFIG_PATH = DATA / "config.json"
 VENDOR_HANGDAO = ROOT / "vendor" / "steam-hangdao-calc"
@@ -29,6 +30,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_price_cny": 300.0,
     "min_steam_volume_24h": 10,
     "kinds_per_batch": 4,
+    # 每次扫描复核几件（行情页的下拉框，选了就记住）
+    "scan_limit": 25,
     "pad_percent": 8,
     # 交易保护期（天）
     "protection_days": 7,
