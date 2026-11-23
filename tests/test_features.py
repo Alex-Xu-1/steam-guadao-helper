@@ -47,8 +47,7 @@ class BuffQuoteTests(unittest.TestCase):
         cfg = flow.get_config()
         lines = [dict(l) for l in PLAN_LINES]
         quotes = {PLAN_LINES[0]["name"]: {"price": 70.0, "sell_num": 5, "buy_max": None, "goods_id": 1}}
-        market.buff_quote = lambda name: quotes.get(name)
-        self.addCleanup(setattr, market, "buff_quote", market.__dict__["buff_quote"])
+        market.buff_quote = lambda name, fresh=False: quotes.get(name)  # isolate() 负责测试后恢复
         notes = flow.apply_buff_quotes(lines, cfg)
         self.assertTrue(lines[0]["buff_live"])
         self.assertEqual(lines[0]["buy_each"], 70.0)
@@ -56,6 +55,88 @@ class BuffQuoteTests(unittest.TestCase):
         self.assertAlmostEqual(lines[0]["ratio"], 70.0 / 80.0, places=3)
         self.assertFalse(lines[1]["buff_live"])
         self.assertTrue(any("1/2" in n for n in notes))
+
+
+class ReviewFixTests(unittest.TestCase):
+    """最终审查发现的问题的回归测试。"""
+
+    def setUp(self):
+        self.fake, self.dir = isolate(self)
+
+    def test_buff_quote_is_restored_between_tests(self):
+        # 上面的测试替换过 buff_quote；isolate() 应该已经把它恢复成真正的函数
+        self.assertEqual(market.buff_quote.__module__, "guadao.market")
+
+    def test_blacklist_applies_to_hangdao_engine(self):
+        from guadao import engines
+        orig = engines.hangdao_plan
+        self.addCleanup(setattr, engines, "hangdao_plan", orig)
+        engines.hangdao_plan = lambda target, cfg: ([dict(l) for l in PLAN_LINES], ["引擎：测试"])
+        flow.blacklist_add(PLAN_LINES[1]["name"], PLAN_LINES[1]["name_zh"])
+        p = flow.make_plan(300, "hangdao")
+        self.assertEqual([l["name"] for l in p["lines"]], [PLAN_LINES[0]["name"]])
+        self.assertTrue(any("黑名单" in n for n in p["notes"]))
+
+    def test_manual_refresh_bypasses_cache_but_updates_it(self):
+        from guadao import net
+        market.marketplace_ids = lambda: {"AK": {"buff163_goods_id": 1}}
+        prices = iter(["100", "120"])
+        orig_get = net.get
+        self.addCleanup(setattr, net, "get", orig_get)
+        net.get = lambda url, **kw: json.dumps({"code": "OK", "data": {"sell_min_price": next(prices), "sell_num": 1}}).encode()
+        market.get_json = net.get_json
+        self.assertEqual(market.buff_quote("AK")["price"], 100.0)      # 第一次请求，写入缓存
+        self.assertEqual(market.buff_quote("AK")["price"], 100.0)      # 读缓存，不再请求
+        self.assertEqual(market.buff_quote("AK", fresh=True)["price"], 120.0)  # 手动刷新，绕过缓存
+        self.assertEqual(market.buff_quote("AK")["price"], 120.0)      # 缓存已更新为最新值
+
+    def test_batch_refresh_asks_for_fresh_quotes(self):
+        seen = []
+        market.buff_quote = lambda name, fresh=False: seen.append(fresh) or {"price": 1.0, "sell_num": 1, "buy_max": None, "goods_id": 1}
+        b = flow.create_batch(300, PLAN_LINES)
+        flow.buff_quotes_for_batch(b["id"])
+        self.assertEqual(seen, [True, True])
+
+    def test_watch_state_survives_restart(self):
+        b = to_sell(self.fake)
+        for l in b["lines"]:
+            self.fake.take(l["name"], l["qty"])
+        self.fake.prices[PLAN_LINES[1]["name"]] = {"low": 80.0, "median": 85.0, "volume": 5}
+        orig = server.ui.notify
+        self.addCleanup(setattr, server.ui, "notify", orig)
+        sent = []
+        server.ui.notify = lambda t, m: sent.append(m)
+        self.assertEqual(len(server.App(token="a").watch_tick(force=True)), 1)
+        # 模拟 App 重启：全新的 App 对象，内存里没有任何状态
+        self.assertEqual(server.App(token="b").watch_tick(force=True), [])
+        self.assertEqual(len(sent), 1)
+
+    def test_manual_watch_saves_state(self):
+        b = to_sell(self.fake)
+        for l in b["lines"]:
+            self.fake.take(l["name"], l["qty"])
+        self.fake.prices[PLAN_LINES[1]["name"]] = {"low": 80.0, "median": 85.0, "volume": 5}
+        cur, msgs = flow.check_listings(b["id"])      # 用户在界面上点“现在检查”
+        self.assertEqual(len(msgs), 1)
+        _, msgs = flow.check_listings(b["id"])        # 之后的后台检查不应重复提醒
+        self.assertEqual(msgs, [])
+
+    def test_index_ignores_rows_without_median(self):
+        con = ledger.connect()
+        con.execute("INSERT INTO market_index(ts,n,best,p25,median,source) VALUES ('2026-11-20 10:00:00',0,NULL,NULL,NULL,'old')")
+        con.execute("INSERT INTO market_index(ts,n,best,p25,median,source) VALUES ('2026-11-21 10:00:00',5,0.7,0.72,0.75,'t')")
+        con.commit()
+        d = flow.index_data(None)
+        self.assertEqual(d["stats"]["count"], 1)
+        self.assertEqual(d["stats"]["avg"], 0.75)
+        con.execute("DELETE FROM market_index WHERE median IS NOT NULL")
+        con.commit()
+        self.assertEqual(flow.index_data(None)["stats"], {"count": 0})
+
+    def test_phase_separator_shared_with_frontend(self):
+        from pathlib import Path
+        js = (Path(flow.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertIn(f'const PHASE_SEP = "{flow.PHASE_SEP}";', js)
 
 
 class BlacklistTests(unittest.TestCase):

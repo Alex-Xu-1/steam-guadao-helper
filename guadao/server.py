@@ -75,7 +75,6 @@ class App:
         self.notices: list[dict[str, Any]] = []
         self._last_auto_scan = 0.0
         self._last_watch = 0.0
-        self._watch_state: dict[int, dict[int, dict[str, Any]]] = {}
 
     # ---------- 路由 ----------
 
@@ -164,11 +163,8 @@ class App:
         if action == "buff":
             return {"job": self.jobs.start("buff", lambda p: flow.buff_quotes_for_batch(bid))}
         if action == "watch":
-            def run_watch(p):
-                cur = flow.listing_watch(bid)
-                self._watch_state[bid] = {r["line_id"]: r for r in cur["rows"]}
-                return cur
-            return {"job": self.jobs.start("watch", run_watch)}
+            # 手动检查时用户已经在看结果表，不再发系统通知，但同样保存状态，避免之后重复提醒
+            return {"job": self.jobs.start("watch", lambda p: flow.check_listings(bid)[0])}
         if action == "list/update":
             return flow.update_list_price(bid, int(body["line_id"]), float(body.get("price") or 0))
         if action == "poor":
@@ -250,9 +246,7 @@ class App:
         bid = flow.active_batch_id()
         if not bid or flow.get_batch(bid)["status"] != "sell":
             return []
-        cur = flow.listing_watch(bid)
-        msgs = flow.watch_alerts(self._watch_state.get(bid, {}), cur)
-        self._watch_state[bid] = {r["line_id"]: r for r in cur["rows"]}
+        _, msgs = flow.check_listings(bid)
         for m in msgs:
             ui.notify("挂刀助手：挂单监控", m)
             self.notices.append({"kind": "watch", "batch": bid, "message": m})

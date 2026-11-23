@@ -277,6 +277,22 @@ function calcTotals(lines) {
   return { cash, net, ratio: net ? cash / net : null };
 }
 
+// 后端的 current 可以写成“阶段⟫项目”（flow.PHASE_SEP），例如“查询 BUFF 实时价⟫P90 | 二西莫夫”；
+// 没有阶段前缀时用调用方给的默认阶段名
+const PHASE_SEP = "⟫";
+function jobPhase(j, fallback) {
+  const cur = j.current || "";
+  const k = cur.indexOf(PHASE_SEP);
+  return k > 0 ? { label: cur.slice(0, k), current: cur.slice(k + 1) } : { label: fallback, current: cur };
+}
+
+function paintProgress(pg) {
+  const bar = $(".progress i");
+  if (bar && pg.total) bar.style.width = Math.round(pg.progress / pg.total * 100) + "%";
+  const lab = bar && bar.closest("div").nextElementSibling;
+  if (lab) lab.textContent = `${pg.label}${pg.total ? `　${pg.progress}/${pg.total}` : ""}　${pg.current || ""}`;
+}
+
 function progressBar(pg) {
   const pct = pg.total ? Math.round(pg.progress / pg.total * 100) : 5;
   return `<div><div class="progress"><i style="width:${pct}%"></i></div>
@@ -755,9 +771,8 @@ const ACTIONS = {
     try {
       const cands = engine === "default" && S.scan.rows && S.scan.useForPlan ? S.scan.useForPlan : undefined;
       S.plan = await runJob(api("plan", { target, engine, candidates: cands }), (j) => {
-        S.planBusy = { label: "复核 Steam 实时价", progress: j.progress, total: j.total, current: j.current };
-        const bar = $(".progress i"); if (bar && j.total) bar.style.width = Math.round(j.progress / j.total * 100) + "%";
-        const lab = bar && bar.closest("div").nextElementSibling; if (lab) lab.textContent = `复核 Steam 实时价　${j.progress}/${j.total}　${j.current || ""}`;
+        S.planBusy = { ...jobPhase(j, "复核 Steam 实时价"), progress: j.progress, total: j.total };
+        paintProgress(S.planBusy);
       });
       S.lastDone = null;
     } finally { S.planBusy = null; S.scan.useForPlan = null; render(); }
@@ -918,11 +933,8 @@ const ACTIONS = {
     S.scan.running = true; S.scan.prog = { label: "读取 SkinPan 候选", progress: 0, total: 0 }; S.scan.selected = new Set(); render();
     try {
       S.scan.rows = await runJob(api("scan", { limit }), (j) => {
-        S.scan.prog = { label: "复核 Steam 实时价", progress: j.progress, total: j.total, current: j.current };
-        if (S.page === "market") {
-          const bar = $(".progress i"); if (bar && j.total) bar.style.width = Math.round(j.progress / j.total * 100) + "%";
-          const lab = bar && bar.closest("div").nextElementSibling; if (lab) lab.textContent = `复核 Steam 实时价　${j.progress}/${j.total}　${j.current || ""}`;
-        }
+        S.scan.prog = { ...jobPhase(j, "复核 Steam 实时价"), progress: j.progress, total: j.total };
+        if (S.page === "market") paintProgress(S.scan.prog);
       });
       toast(`扫描完成，${S.scan.rows.length} 件符合条件`);
     } finally { S.scan.running = false; S.scan.prog = null; if (S.page === "market") render(); }

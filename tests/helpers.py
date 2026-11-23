@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from guadao import ledger, market, paths, ui  # noqa: E402
+from guadao import ledger, market, net, paths, ui  # noqa: E402
 
 
 class FakeSteam:
@@ -43,11 +43,15 @@ def isolate(test_case, steamid="76561190000000000"):
         (paths, "CONFIG_PATH"): paths.CONFIG_PATH, (ui, "REMINDERS"): ui.REMINDERS,
         (ui, "open_file"): ui.open_file, (market, "steam_overview"): market.steam_overview,
         (market, "inventory"): market.inventory, (market, "marketplace_ids"): market.marketplace_ids,
+        (market, "buff_quote"): market.buff_quote, (market, "get_json"): market.get_json,
+        (net, "CACHE"): net.CACHE,
     }
     for (mod, name), val in saved.items():
         test_case.addCleanup(setattr, mod, name, val)
     fake = FakeSteam()
     ledger.DB_PATH, ledger.EXPORTS = d / "t.db", d
+    net.CACHE = d / "cache"  # 网络缓存也放进临时目录，测试不会污染真实的 data/cache
+    net.CACHE.mkdir()
     paths.CONFIG_PATH, ui.REMINDERS = d / "config.json", d
     ui.open_file = lambda p: None
     market.steam_overview = fake.overview

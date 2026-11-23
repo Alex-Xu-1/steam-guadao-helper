@@ -288,17 +288,18 @@ BUFF_INFO = "https://buff.163.com/api/market/goods/info"
 BUFF_INTERVAL = 2.5
 
 
-def buff_quote(name: str) -> dict[str, Any] | None:
+def buff_quote(name: str, fresh: bool = False) -> dict[str, Any] | None:
     """BUFF 在售最低价（人民币）和在售数量。找不到商品 ID 或接口不可用时返回 None。
 
     只调用 BUFF 网页本身也在用的公开商品信息接口，不带任何登录信息。
+    默认缓存 10 分钟（生成清单时避免重复请求）；fresh=True 时不读缓存，用于用户手动刷新。
     """
     gid = (marketplace_ids().get(name) or {}).get("buff163_goods_id")
     if not gid:
         return None
     url = BUFF_INFO + "?" + urllib.parse.urlencode({"game": "csgo", "goods_id": gid})
     try:
-        data = get_json(url, cache_seconds=10 * 60, min_interval=BUFF_INTERVAL, retries=1,
+        data = get_json(url, cache_seconds=10 * 60, refresh=fresh, min_interval=BUFF_INTERVAL, retries=1,
                         headers={"Referer": f"https://buff.163.com/goods/{gid}"})
     except FetchError:
         return None
@@ -312,7 +313,7 @@ def buff_quote(name: str) -> dict[str, Any] | None:
     if price <= 0:
         return None
     return {"price": price, "sell_num": int(d.get("sell_num") or 0),
-            "buy_max": float(d.get("buy_max_price") or 0) or None, "goods_id": gid}
+            "buy_max": float(d.get("buy_max_price") or 0) or None, "goods_id": gid, "fresh": fresh}
 
 
 # ---------- Steam 商店（愿望单） ----------

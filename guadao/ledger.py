@@ -79,6 +79,12 @@ CREATE TABLE IF NOT EXISTS blacklist (
   reason TEXT,
   added_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS watch_state (
+  line_id INTEGER PRIMARY KEY,
+  undercut INTEGER DEFAULT 0,
+  in_inventory INTEGER DEFAULT 0,
+  checked_at TEXT
+);
 CREATE TABLE IF NOT EXISTS wishlist (
   appid INTEGER PRIMARY KEY,
   name TEXT NOT NULL,

@@ -67,11 +67,14 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
     raise FetchError(f"请求失败：{url}（{last_err}）")
 
 
-def get_json(url: str, *, cache_seconds: float = 0, min_interval: float = 0.0, **kw: Any) -> Any:
+def get_json(url: str, *, cache_seconds: float = 0, min_interval: float = 0.0, refresh: bool = False,
+             **kw: Any) -> Any:
+    """refresh=True：不读缓存、直接请求，但仍把新结果写进缓存，后面的调用能拿到最新值。"""
     ensure_dirs()
     key = hashlib.sha1(url.encode()).hexdigest()[:20]
     path = CACHE / f"{key}.json"
-    if cache_seconds > 0 and path.exists() and time.time() - path.stat().st_mtime < cache_seconds:
+    if (not refresh and cache_seconds > 0 and path.exists()
+            and time.time() - path.stat().st_mtime < cache_seconds):
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):

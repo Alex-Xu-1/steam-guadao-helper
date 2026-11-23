@@ -17,6 +17,10 @@ from .paths import load_config, save_config
 
 _db_lock = threading.RLock()
 
+# 进度文字里“阶段”和“当前项目”之间的分隔符，前端 app.js 的 jobPhase() 按它拆分。
+# 用一个饰品名、游戏名里不会出现的字符，避免误拆。
+PHASE_SEP = "⟫"
+
 
 class FlowError(RuntimeError):
     """给用户看的业务错误。"""
@@ -89,6 +93,12 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             notes.append("带 * 的饰品因为 Steam 限流没能实时复核，下单前请在 Steam 市场页看一眼。")
         if cfg.get("buy_market", "buff163") == "buff163":
             notes += apply_buff_quotes(lines, cfg, progress)
+    # 不管用哪个引擎，最后都按黑名单过滤一遍（hangdao 引擎自己不知道黑名单）
+    banned = blacklist_names()
+    dropped = [l.get("name_zh") or l["name"] for l in lines if l["name"] in banned]
+    if dropped:
+        lines = [l for l in lines if l["name"] not in banned]
+        notes.append("已跳过黑名单里的饰品：" + "、".join(dropped) + "。清单可能凑不满目标，可以调大件数或重新生成。")
     for l in lines:
         l["buff_url"] = market.buff_url(l["name"])
         l["youpin_url"] = market.youpin_url(l["name"])
@@ -102,7 +112,7 @@ def apply_buff_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
     got, over = 0, []
     for i, l in enumerate(lines, 1):
         if progress:
-            progress(i, len(lines), f"BUFF 实时价：{l.get('name_zh') or l['name']}")
+            progress(i, len(lines), f"查询 BUFF 实时价{PHASE_SEP}{l.get('name_zh') or l['name']}")
         q = market.buff_quote(l["name"])
         if not q:
             l["buff_live"] = False
@@ -134,7 +144,7 @@ def buff_quotes_for_batch(bid: int) -> dict[str, Any]:
     con, _ = _require(bid, "buy")
     out = {}
     for l in ledger.batch_lines(con, bid):
-        q = market.buff_quote(l["name"])
+        q = market.buff_quote(l["name"], fresh=True)  # 用户点“刷新”，必须绕过缓存
         if q:
             out[l["id"]] = {**q, "ratio": round(q["price"] / l["plan_net_each"], 4) if l["plan_net_each"] else None}
     return {"quotes": out}
@@ -526,6 +536,30 @@ def update_list_price(bid: int, line_id: int, price: float) -> dict[str, Any]:
     return get_batch(bid)
 
 
+def load_watch_state(bid: int) -> dict[int, dict[str, Any]]:
+    """上一次挂单监控的结果，存在账本里，App 重启后不会把已经提醒过的情况再提醒一遍。"""
+    rows = _con().execute(
+        "SELECT w.* FROM watch_state w JOIN lines l ON l.id=w.line_id WHERE l.batch_id=?", (bid,)).fetchall()
+    return {r["line_id"]: {"undercut": bool(r["undercut"]), "in_inventory": r["in_inventory"] or 0} for r in rows}
+
+
+def save_watch_state(cur: dict[str, Any]) -> None:
+    with _db_lock:
+        con = _con()
+        for r in cur["rows"]:
+            con.execute("INSERT OR REPLACE INTO watch_state(line_id,undercut,in_inventory,checked_at) VALUES (?,?,?,?)",
+                        (r["line_id"], int(bool(r.get("undercut"))), int(r.get("in_inventory") or 0), cur["checked_at"]))
+        con.commit()
+
+
+def check_listings(bid: int) -> tuple[dict[str, Any], list[str]]:
+    """检查一次挂单，和账本里存的上一次结果比较，返回（本次结果，新出现的提醒），并保存本次结果。"""
+    cur = listing_watch(bid)
+    msgs = watch_alerts(load_watch_state(bid), cur)
+    save_watch_state(cur)
+    return cur, msgs
+
+
 def watch_alerts(prev: dict[int, dict[str, Any]], cur: dict[str, Any]) -> list[str]:
     """和上一次检查比，返回新出现的情况（被压价、回到库存），用来发通知。"""
     msgs = []
@@ -676,10 +710,11 @@ def index_data(days: float | None = 30) -> dict[str, Any]:
         rows = con.execute("SELECT * FROM market_index WHERE ts>=? ORDER BY ts", (since,)).fetchall()
     else:
         rows = con.execute("SELECT * FROM market_index ORDER BY ts").fetchall()
-    pts = [_row(r) for r in rows]
+    # 旧数据或手动导入的数据可能缺中位数或最低值，这样的点不画、不统计
+    pts = [_row(r) for r in rows if r["median"] is not None and r["best"] is not None]
     stats: dict[str, Any] = {"count": len(pts)}
     if pts:
-        meds = [p["median"] for p in pts if p["median"]]
+        meds = [p["median"] for p in pts]
         stats.update(latest=pts[-1]["median"], latest_best=pts[-1]["best"], avg=round(sum(meds) / len(meds), 4),
                      low=min(meds), high=max(meds), first_ts=pts[0]["ts"], last_ts=pts[-1]["ts"])
         by_wd: dict[int, list[float]] = {}
