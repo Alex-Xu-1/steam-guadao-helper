@@ -176,6 +176,7 @@ class App:
                 return flow.wishlist_search(body.get("term", ""))
             if sub == "add":
                 flow.wishlist_add(int(body["appid"]), body.get("name", ""), body.get("price"), body.get("initial"))
+                threading.Thread(target=self._reviews_soon, daemon=True).start()  # 新加的游戏马上补评测
                 return wish.wishlist_view()
             if sub == "remove":
                 flow.wishlist_remove(int(body["appid"]))
@@ -460,14 +461,21 @@ class App:
         msgs: list[str] = []
         for step in (lambda: wish.snapshot_prices(force=False).get("alerts") or [],
                      lambda: wish.sync_itad(force=False).get("alerts") or [],
+                     lambda: (wish.sync_reviews(), [])[-1],
                      lambda: (wish.record_players(force=False), wish.prune_history(), [])[-1]):
             try:
                 msgs += step()
             except Exception:
-                log.exception("愿望单后台任务出错")  # 一项失败不影响另外两项
+                log.exception("愿望单后台任务出错")  # 一项失败不影响其他几项
         msgs = list(dict.fromkeys(msgs))
         self._notify_all({"alerts": msgs})
         return msgs
+
+    def _reviews_soon(self) -> None:
+        try:
+            wish.sync_reviews(limit=5)
+        except Exception:
+            log.exception("新游戏评测查询出错")
 
     def watch_tick(self, force: bool = False) -> list[str]:
         """挂单监控：等待成交的批次每 30 分钟检查一次，新出现被压价或回到库存时发通知。"""

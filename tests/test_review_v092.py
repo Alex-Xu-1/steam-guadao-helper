@@ -5,7 +5,7 @@ from datetime import date, timedelta
 
 from helpers import isolate
 
-from guadao import flow, history, market, server
+from guadao import flow, history, ledger, market, paths, server, wish
 
 
 def good(name, ratio, vol, net=100.0):
@@ -73,6 +73,60 @@ class MoveTests(unittest.TestCase):
         d0 = (today - timedelta(days=30)).isoformat()
         self.assertIsNotNone(history.move("m", d0, (today - timedelta(days=11)).isoformat()))
         self.assertIsNone(history.move("m", d0, today.isoformat()))   # 卖出日的数据还没有：不显示
+
+
+class ReviewSyncTests(unittest.TestCase):
+    """愿望单评测：后台自动补齐、每周更新、没查到一天后重试、只有总数时叫“好评率未知”。"""
+
+    def setUp(self):
+        isolate(self)
+        self.calls = []
+        market.steam_reviews = lambda appid: self.calls.append(("steam", appid)) or {"desc": "", "pct": None, "total": 4088}
+        orig = market.itad_steam_reviews
+        self.addCleanup(setattr, market, "itad_steam_reviews", orig)
+        market.itad_steam_reviews = lambda iid, key: self.calls.append(("itad", iid)) or {"desc": "特别好评", "pct": 88, "total": 4100}
+        for a in (1, 2):
+            flow.wishlist_add(a, f"G{a}", 50.0, 50.0, fetch=False)
+
+    def _row(self, a):
+        return ledger.connect().execute("SELECT * FROM wishlist WHERE appid=?", (a,)).fetchone()
+
+    def test_label_unknown_pct(self):
+        self.assertEqual(market.review_label(None, 4088), "好评率未知")
+        self.assertEqual(market.review_label(None, 3), "评测数量不足")
+
+    def test_fills_without_opening_detail_and_waits_a_week(self):
+        self.assertEqual(wish.sync_reviews(), 2)              # 没有 ITAD Key：只有总数
+        self.assertEqual(wish.review_label_of(dict(self._row(1))), "好评率未知")
+        self.calls.clear()
+        self.assertEqual(wish.sync_reviews(), 0)
+        self.assertEqual(self.calls, [])                      # 一周内不再请求
+
+    def test_itad_fills_pct(self):
+        paths.update_config(lambda c: c.update(itad_key="0123456789abcdef0123456789abcdef"))
+        con = ledger.connect()
+        con.execute("UPDATE wishlist SET itad_id='x1' WHERE appid=1")
+        con.commit()
+        wish.sync_reviews()
+        self.assertEqual(self._row(1)["reviews_pct"], 88)
+        self.assertIn(("itad", "x1"), self.calls)
+
+    def test_failure_retried_next_day(self):
+        market.steam_reviews = lambda appid: None
+        wish.sync_reviews()
+        self.assertEqual(wish.reviews_due(), [])               # 不会每 30 分钟重试
+        con = ledger.connect()
+        con.execute("UPDATE wishlist SET reviews_updated=datetime(reviews_updated, '-2 days')")
+        con.commit()
+        self.assertEqual(len(wish.reviews_due()), 2)
+
+    def test_count_only_does_not_overwrite_pct(self):
+        con = ledger.connect()
+        con.execute("UPDATE wishlist SET reviews_pct=92, reviews_desc='特别好评', reviews_total=800, reviews_updated='2020-01-01 00:00:00'")
+        con.commit()
+        wish.sync_reviews()
+        r = self._row(1)
+        self.assertEqual((r["reviews_pct"], r["reviews_total"]), (92, 4088))
 
 
 class ThreadTests(unittest.TestCase):

@@ -808,7 +808,7 @@ function wishDetailCard() {
   const { game: g, itad, snapshots, players_history: ph } = D.data;
   const rv = g.reviews_total ? (g.reviews_pct != null
       ? `${reviewTag(g.reviews_label, g.reviews_tier)}<span style="display:block;font-size:13px">${g.reviews_pct}% 好评 · ${g.reviews_total.toLocaleString()} 篇</span>`
-      : `${g.reviews_total.toLocaleString()} 篇评测<span class="small muted" style="display:block">好评率需要 ITAD Key</span>`) : "—";
+      : `${reviewTag(g.reviews_label, g.reviews_tier)}<span style="display:block;font-size:13px">${g.reviews_total.toLocaleString()} 篇评测${D.data.has_key ? "" : " · 好评率需要 ITAD Key"}</span>`) : "—";
   const fc = D.data.forecast || {};
   const ratio = S.wish.default_ratio;
   return `<div class="card" id="wishDetail"><div class="row between"><h2>${esc(g.name)}</h2>
@@ -886,20 +886,20 @@ function eventsBoard(E, compact) {
   const evs = E.events.filter((e) => e.risk_to >= E.today);
   const rows = [];
   let yy = 24;
-  const label = (txt, y, hot) => `<text x="0" y="${y + 15}" font-size="11.5" fill="${hot ? "var(--bad)" : "var(--ink)"}"><title>${esc(txt)}</title>${esc(txt.length > 12 ? txt.slice(0, 11) + "…" : txt)}</text>`;
+  const label = (txt, y, hot) => `<text x="0" y="${y + 15}" font-size="11.5" fill="${hot ? "var(--bad)" : "var(--ink)"}"${txt.length > 12 ? ` data-tip="${esc(txt)}"` : ""}>${esc(txt.length > 12 ? txt.slice(0, 11) + "…" : txt)}</text>`;
   // 推荐开始
-  rows.push(label("推荐开始日期", yy) + E.ranges.map((r) => `<rect x="${x(r.from)}" y="${yy + 4}" width="${Math.max(3, x(r.to) - x(r.from) + (W - L - R) / days)}" height="14" rx="3" fill="var(--ok)" opacity="${r.before_sale ? .85 : .45}"><title>${r.from} → ${r.to}${r.catches ? `（能赶上${r.catches}）` : ""}</title></rect>`).join(""));
+  rows.push(label("推荐开始日期", yy) + E.ranges.map((r) => `<rect x="${x(r.from)}" y="${yy + 4}" width="${Math.max(3, x(r.to) - x(r.from) + (W - L - R) / days)}" height="14" rx="3" fill="var(--ok)" opacity="${r.before_sale ? .85 : .45}" data-tip="${esc(`推荐开始：${r.from} → ${r.to}${r.catches ? `（能赶上${r.catches}）` : ""}`)}"/>`).join(""));
   yy += rowH;
   if (E.active) {
     const a = E.active;
-    rows.push(label(`第 ${a.id} 批`, yy) + `<rect x="${x(a.from)}" y="${yy + 4}" width="${Math.max(3, x(a.unlock) - x(a.from))}" height="14" rx="3" fill="var(--muted)" opacity=".55"><title>买入 + 交易保护期：${a.from} → ${a.unlock}</title></rect>
-      <rect x="${x(a.unlock)}" y="${yy + 4}" width="${Math.max(4, x(a.sell_to) - x(a.unlock))}" height="14" rx="3" fill="${a.risks.length ? "var(--bad)" : "var(--accent)"}"><title>预计卖出：${a.unlock} → ${a.sell_to}${a.risks.length ? "，碰上 " + a.risks.join("、") : ""}</title></rect>`);
+    rows.push(label(`第 ${a.id} 批`, yy) + `<rect x="${x(a.from)}" y="${yy + 4}" width="${Math.max(3, x(a.unlock) - x(a.from))}" height="14" rx="3" fill="var(--muted)" opacity=".55" data-tip="${esc(`买入 + 交易保护期：${a.from} → ${a.unlock}`)}"/>
+      <rect x="${x(a.unlock)}" y="${yy + 4}" width="${Math.max(4, x(a.sell_to) - x(a.unlock))}" height="14" rx="3" fill="${a.risks.length ? "var(--bad)" : "var(--accent)"}" data-tip="${esc(`预计卖出：${a.unlock} → ${a.sell_to}${a.risks.length ? "，碰上 " + a.risks.join("、") : ""}`)}"/>`);
     yy += rowH;
   }
   for (const e of evs) {
     const c = KIND_COLOR[e.kind] || "#888";
-    rows.push(label(e.name + (e.risk_from <= E.today ? "（风险期中）" : ""), yy, e.risk_from <= E.today) + `<rect x="${x(e.risk_from)}" y="${yy + 4}" width="${Math.max(3, x(e.risk_to) - x(e.risk_from) + (W - L - R) / days)}" height="14" rx="3" fill="${c}" opacity=".28"><title>风险期 ${e.risk_from} → ${e.risk_to}：${esc(e.why || "")}</title></rect>
-      <rect x="${x(e.start_local)}" y="${yy + 4}" width="${Math.max(3, x(e.end_local) - x(e.start_local) + (W - L - R) / days)}" height="14" rx="3" fill="${c}"><title>${esc(e.name)} ${e.start_local_time} → ${e.end_local}</title></rect>`);
+    rows.push(label(e.name + (e.risk_from <= E.today ? "（风险期中）" : ""), yy, e.risk_from <= E.today) + `<rect x="${x(e.risk_from)}" y="${yy + 4}" width="${Math.max(3, x(e.risk_to) - x(e.risk_from) + (W - L - R) / days)}" height="14" rx="3" fill="${c}" opacity=".28" data-tip="${esc(`${e.name} 风险期：${e.risk_from} → ${e.risk_to}${e.why ? "\n" + e.why : ""}`)}"/>
+      <rect x="${x(e.start_local)}" y="${yy + 4}" width="${Math.max(3, x(e.end_local) - x(e.start_local) + (W - L - R) / days)}" height="14" rx="3" fill="${c}" data-tip="${esc(`${e.name}：${e.start_local_time} → ${e.end_local}`)}"/>`);
     yy += rowH;
   }
   const H = yy + 8;
@@ -908,14 +908,15 @@ function eventsBoard(E, compact) {
     const d = new Date(t0 + i * 864e5);
     if (d.getDate() === 1) months.push(`<line x1="${x(fmtDay(d))}" x2="${x(fmtDay(d))}" y1="14" y2="${H}" stroke="var(--line)"/><text x="${x(fmtDay(d)) + 3}" y="12" font-size="11" fill="var(--muted)">${d.getMonth() + 1} 月</text>`);
   }
-  const svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="活动与挂刀周期">
+  // 日期提示用自己画的浮层：原生 App 的 WKWebView 不显示 SVG <title> 的系统提示
+  const svg = `<div class="ev-wrap"><svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block" role="img" aria-label="活动与挂刀周期">
     ${months.join("")}<line x1="${L}" x2="${L}" y1="14" y2="${H}" stroke="var(--accent)" stroke-width="2"/><text x="${L + 3}" y="${H - 2}" font-size="10.5" fill="var(--accent)">今天</text>
-    ${rows.join("")}</svg>`;
+    ${rows.join("")}</svg><div class="pc-tip ev-tip" hidden></div></div>`;
   const tc = E.today_check;
   return `<div class="card"><div class="row between"><h2>活动与挂刀周期</h2><span class="small muted">未来 ${days} 天 · 一批约 ${E.lead_days} 天（保护期 ${E.protection_days} 天 + 准备 2 天）· 时区 ${esc(E.tz || "")}</span></div>
     <div class="note ${tc.risks.length ? "" : "ok"}">${E.lines.map((l) => `<div>${esc(l)}</div>`).join("")}</div>
     ${svg}
-    <p class="small muted"><span class="lg" style="background:var(--ok)"></span>推荐开始（深色：赶得上最近的${E.next_sale ? esc(E.next_sale.name) : "大促"}；浅色：赶得上之后的大促）　<span class="lg" style="background:#A66BD6;opacity:.4"></span>浅色是风险期，深色是活动本身　鼠标停在色块上看日期。${compact ? `<button class="btn link" data-go="wishlist">编辑活动日历</button>` : ""}</p></div>`;
+    <p class="small muted"><span class="lg" style="background:var(--ok)"></span>推荐开始（深色：赶得上最近的${E.next_sale ? esc(E.next_sale.name) : "大促"}；浅色：赶得上之后的大促）　<span class="lg" style="background:#A66BD6;opacity:.4"></span>浅色是风险期，深色是活动本身　鼠标停在色块上（或点一下）看日期。${compact ? `<button class="btn link" data-go="wishlist">编辑活动日历</button>` : ""}</p></div>`;
 }
 
 function sortedWish(items) {
@@ -1632,3 +1633,29 @@ if (!TOKEN) {
   ping();
   route();
 }
+
+
+// 活动看板的日期浮层：事件委托在 document 上，页面重绘后不用重新绑定
+(function bindEventTips() {
+  const show = (el, ev) => {
+    const wrap = el.closest(".ev-wrap"), tip = wrap && wrap.querySelector(".ev-tip");
+    if (!tip) return;
+    tip.textContent = el.getAttribute("data-tip");
+    tip.hidden = false;
+    const box = wrap.getBoundingClientRect();
+    let x = ev.clientX - box.left + 12, y = ev.clientY - box.top + 14;
+    x = Math.min(x, box.width - tip.offsetWidth - 4);
+    if (y + tip.offsetHeight > box.height + 40) y = ev.clientY - box.top - tip.offsetHeight - 10;
+    tip.style.left = Math.max(0, x) + "px";
+    tip.style.top = y + "px";
+  };
+  const hideAll = () => document.querySelectorAll(".ev-tip").forEach((t) => { t.hidden = true; });
+  document.addEventListener("pointermove", (ev) => {
+    const el = ev.target.closest && ev.target.closest(".ev-wrap [data-tip]");
+    if (el) show(el, ev); else hideAll();
+  });
+  document.addEventListener("click", (ev) => {
+    const el = ev.target.closest && ev.target.closest(".ev-wrap [data-tip]");
+    if (el) show(el, ev);
+  });
+})();

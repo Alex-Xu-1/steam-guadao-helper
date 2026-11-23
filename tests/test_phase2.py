@@ -85,7 +85,7 @@ class ReviewLabelTests(unittest.TestCase):
     def test_tiers(self):
         cases = [((96, 877115), "好评如潮"), ((96, 300), "特别好评"), ((85, 40), "好评"), ((75, 100), "多半好评"),
                  ((50, 100), "褒贬不一"), ((30, 100), "多半差评"), ((10, 600), "差评如潮"), ((10, 100), "特别差评"),
-                 ((10, 20), "差评"), ((90, 5), "评测数量不足"), ((None, 100), "评测数量不足")]
+                 ((10, 20), "差评"), ((90, 5), "评测数量不足"), ((None, 100), "好评率未知"), ((None, 5), "评测数量不足")]
         for (pct, n), label in cases:
             self.assertEqual(market.review_label(pct, n), label, (pct, n))
             self.assertIn(market.REVIEW_TIERS[label], ("pos", "mix", "neg", "none"))

@@ -190,21 +190,10 @@ def game_detail(appid: int) -> dict[str, Any]:
     since = (datetime.now() - timedelta(days=30)).replace(microsecond=0).isoformat(sep=" ")
     out["players_history"] = [dict(r) for r in _con().execute(
         "SELECT ts, players FROM player_history WHERE appid=? AND ts>=? ORDER BY ts", (g["appid"], since))]
-    # 评测每天最多查一次，结果存在 wishlist 表里
-    # 每天最多查一次 Steam；没有好评率而又有 ITAD Key 时，再用 ITAD 补（ITAD 本身缓存 1 天）
-    stale = not g["reviews_updated"] or g["reviews_updated"][:10] != _today()
-    rv = market.steam_reviews(g["appid"]) if stale else None
-    if (g.get("reviews_pct") is None and (not rv or rv.get("pct") is None)) and out["has_key"] and g["itad_id"]:
-        rv = market.itad_steam_reviews(g["itad_id"], itad_key()) or rv
-    if rv is None and stale:
-        rv = {"desc": g.get("reviews_desc"), "pct": g.get("reviews_pct"), "total": g.get("reviews_total")}  # 只记“今天查过了”
-    if rv:
-            with flow._db_lock:
-                con = _con()
-                con.execute("UPDATE wishlist SET reviews_desc=?, reviews_pct=?, reviews_total=?, reviews_updated=? WHERE appid=?",
-                            (rv["desc"], rv["pct"], rv["total"], ledger.now(), g["appid"]))
-                con.commit()
-            g.update(reviews_desc=rv["desc"], reviews_pct=rv["pct"], reviews_total=rv["total"])
+    # 评测：打开详情时每天最多查一次（后台每周自动更新一次，见 sync_reviews）
+    if not g["reviews_updated"] or g["reviews_updated"][:10] != _today():
+        rv = fetch_reviews(g, out["has_key"])
+        _save_reviews(g, rv, retry_soon=False)  # 详情里没查到就算“今天查过了”，同一天再打开不重复请求
     # 当前在线人数：实时查一次
     players = market.steam_players(g["appid"])
     if players is not None:
@@ -218,6 +207,75 @@ def game_detail(appid: int) -> dict[str, Any]:
         log.exception("史低预估出错：%s", g["appid"])
         out["forecast"] = {"ok": False, "reason": "预估时出错，详见日志", "last_low": None}
     return out
+
+
+REVIEWS_EVERY_DAYS = 7     # 评测后台每周更新一次（好评率变化很慢）
+REVIEWS_RETRY_DAYS = 1     # 两个来源都没查到（断网、接口故障）时，一天后再试
+
+
+def fetch_reviews(g: dict[str, Any], has_key: bool | None = None) -> dict[str, Any] | None:
+    """先查 Steam 自己的评测接口（精确比例）；它在部分网络下会跳回商店首页、只能拿到总数，
+    这时有 ITAD Key 就用 ITAD 的 Steam 好评率补上。都没查到返回 None。"""
+    rv = market.steam_reviews(g["appid"])
+    has_key = bool(itad_key()) if has_key is None else has_key
+    if (not rv or rv.get("pct") is None) and has_key and g.get("itad_id"):
+        rv = market.itad_steam_reviews(g["itad_id"], itad_key()) or rv
+    return rv
+
+
+def _save_reviews(g: dict[str, Any], rv: dict[str, Any] | None, retry_soon: bool = True) -> None:
+    """存评测结果。没查到时保留旧值；retry_soon=True（后台）时把更新时间记成“一天后到期重试”的样子。"""
+    if rv or not retry_soon:
+        stamp = ledger.now()
+        rv = rv or {"desc": g.get("reviews_desc"), "pct": g.get("reviews_pct"), "total": g.get("reviews_total")}
+        vals = (rv.get("desc"), rv.get("pct"), rv.get("total"))
+        if vals[1] is None and g.get("reviews_pct") is not None:
+            vals = (g.get("reviews_desc"), g.get("reviews_pct"), rv.get("total") or g.get("reviews_total"))  # 别用“只有总数”覆盖已有的好评率
+    else:
+        back = REVIEWS_EVERY_DAYS - REVIEWS_RETRY_DAYS
+        stamp = (datetime.now() - timedelta(days=back)).replace(microsecond=0).isoformat(sep=" ")
+        vals = (g.get("reviews_desc"), g.get("reviews_pct"), g.get("reviews_total"))
+    with flow._db_lock:
+        con = _con()
+        con.execute("UPDATE wishlist SET reviews_desc=?, reviews_pct=?, reviews_total=?, reviews_updated=? WHERE appid=?",
+                    (*vals, stamp, g["appid"]))
+        con.commit()
+    g.update(reviews_desc=vals[0], reviews_pct=vals[1], reviews_total=vals[2], reviews_updated=stamp)
+
+
+def reviews_due() -> list[dict[str, Any]]:
+    """该更新评测的游戏：从没查过的排最前，其次是满一周的，再次是“只有总数没有好评率”、有 ITAD ID 可补、今天还没试过的。"""
+    week_ago = (datetime.now() - timedelta(days=REVIEWS_EVERY_DAYS)).replace(microsecond=0).isoformat(sep=" ")
+    out = []
+    for g in _items():
+        u = g["reviews_updated"]
+        if not u:
+            out.append((0, g))
+        elif u < week_ago:
+            out.append((1, g))
+        elif g["reviews_pct"] is None and g["itad_id"] and u[:10] != _today() and itad_key():
+            out.append((2, g))
+    return [g for _, g in sorted(out, key=lambda x: (x[0], x[1]["reviews_updated"] or ""))]
+
+
+def sync_reviews(progress: Progress = None, limit: int | None = None) -> int:
+    """后台补齐/更新愿望单的评测：每个游戏 1–2 个请求（Steam 评测接口 + 需要时 ITAD）。返回更新了几个。"""
+    due = reviews_due()[:limit] if limit else reviews_due()
+    has_key = bool(itad_key())
+    n = 0
+    for i, g in enumerate(due, 1):
+        if progress:
+            progress(i, len(due), f"更新评测{flow.PHASE_SEP}{g['name']}")
+        try:
+            rv = fetch_reviews(g, has_key)
+        except Exception:
+            log.exception("评测查询出错：%s", g["appid"])
+            rv = None
+        _save_reviews(g, rv)
+        n += 1 if rv else 0
+    if due:
+        log.info("愿望单评测：检查 %d 个，更新 %d 个", len(due), n)
+    return n
 
 
 def review_label_of(g: dict[str, Any]) -> str | None:
@@ -673,6 +731,10 @@ def refresh_all(force: bool = True, progress: Progress = None) -> dict[str, Any]
     """价格快照 + 史低。手动刷新时 force=True。"""
     a = snapshot_prices(force=force, progress=progress)
     b = sync_itad(force=force, progress=progress)
+    try:
+        sync_reviews(progress=progress)  # 只查到期的（新加的、满一周的），不是每次全部重查
+    except Exception:
+        log.exception("愿望单评测更新出错")
     alerts = list(dict.fromkeys((a.get("alerts") or []) + (b.get("alerts") or [])))
     v = wishlist_view()
     v["alerts"] = alerts

@@ -774,12 +774,15 @@ def itad_steam_reviews(itad_id: str, key: str) -> dict[str, Any] | None:
 
 # Steam 官方的评测分级（按好评率和评测数）
 REVIEW_TIERS = {"好评如潮": "pos", "特别好评": "pos", "好评": "pos", "多半好评": "pos", "褒贬不一": "mix",
-                "多半差评": "neg", "差评": "neg", "特别差评": "neg", "差评如潮": "neg", "评测数量不足": "none"}
+                "多半差评": "neg", "差评": "neg", "特别差评": "neg", "差评如潮": "neg", "评测数量不足": "none",
+                "好评率未知": "none"}
 
 
 def review_label(pct: int | None, total: int | None) -> str:
-    if pct is None or not total or total < 10:
+    if not total or total < 10:
         return "评测数量不足"
+    if pct is None:
+        return "好评率未知"  # 只拿到了评测总数（商店接口的退路），没有好评率；不能说成“评测数量不足”
     if pct >= 80:
         if pct >= 95 and total >= 500:
             return "好评如潮"
