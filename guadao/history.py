@@ -2,7 +2,8 @@
 
 数据来源：Steam 饰品页（不登录）内嵌的公开价格历史——美元成交中位价 + 成交笔数，2014 年起按天，最近几天按小时。
 饰品页有自己的、比价格接口严格得多的限流（2026-11-23 实测：连续请求 5–6 页就被 429 锁住），所以：
-- 只在后台慢慢取：两页之间至少 POLL_GAP 秒；遇到 429 暂停 30 分钟，再遇到翻倍，最多 6 小时；
+- 只在后台慢慢取：两页之间至少 POLL_GAP 秒；遇到 429（或“软限流”：200 但页面里没有任何价格历史数据）
+  暂停 2 小时，再遇到翻倍，最多 24 小时；节奏存在账本里，重启 App 不会重置；
 - 每件饰品最多每周更新一次（历史里本来就有过去每一天的数据）；
 - 只取“候选池”：最近复核过、比例合格的前 40 件 + 账本里买过的饰品。
 
@@ -29,7 +30,23 @@ BACKOFF_START = 2 * 3600
 BACKOFF_MAX = 24 * 3600
 MIN_DAYS_FOR_STATS = 30
 
-_state = {"next_at": 0.0, "backoff": 0.0, "last_error": "", "last_name": "", "last_ok": ""}
+_state = {"next_at": 0.0, "backoff": 0.0, "last_error": "", "last_name": "", "last_ok": "", "loaded": False}
+PERSIST = ("next_at", "backoff")
+
+
+def _load_state() -> None:
+    """节奏和退避时间存在账本里：重启 App 后接着等，不会一启动就再撞一次饰品页限流。"""
+    if _state["loaded"]:
+        return
+    saved = ledger.get_state("history", {}) or {}
+    for k in PERSIST:
+        if k in saved:
+            _state[k] = saved[k]
+    _state["loaded"] = True
+
+
+def _save_state() -> None:
+    ledger.set_state("history", {k: _state[k] for k in PERSIST})
 
 
 def _con():
@@ -64,7 +81,7 @@ def pool() -> list[str]:
         "SELECT name, MIN(verified_ratio) r FROM item_prices WHERE ts>=? AND verified_ratio BETWEEN ? AND ? "
         "GROUP BY name ORDER BY r LIMIT ?", (since, cfg["min_ratio"], cfg["max_ratio"], POOL_SIZE)).fetchall()
     names = [r["name"] for r in rows]
-    for r in con.execute("SELECT DISTINCT name FROM lines ORDER BY id DESC LIMIT 60"):
+    for r in con.execute("SELECT name FROM lines GROUP BY name ORDER BY MAX(id) DESC LIMIT 60"):
         if r["name"] not in names:
             names.append(r["name"])
     return names
@@ -118,16 +135,21 @@ def _mark_error(name: str, msg: str) -> None:
 
 
 def tick(now: float | None = None) -> str | None:
-    """后台每 30 秒调用一次：到时间了就取一件饰品的历史。返回这次取的饰品名（没取返回 None）。"""
+    """网络后台线程每 30 秒调用一次：到时间了就取一件饰品的历史。返回这次取的饰品名（没取返回 None）。"""
+    _load_state()
     now = now if now is not None else time.time()
     if now < _state["next_at"]:
         return None
     names = due()
     if not names:
         _state["next_at"] = now + 30 * 60  # 都是新的，半小时后再看候选池有没有变化
+        _save_state()
         return None
     name = names[0]
     _state["last_name"] = name
+    # 请求前就先推后下一次：后面不管出什么异常（包括数据库锁这类非网络错误），都不会 30 秒后又请求一个 4 MB 的页面
+    _state["next_at"] = now + POLL_GAP
+    _save_state()
     try:
         pts = market.fetch_price_history(name)
     except FetchError as exc:
@@ -135,9 +157,9 @@ def tick(now: float | None = None) -> str | None:
             _state["backoff"] = min(BACKOFF_MAX, _state["backoff"] * 2 if _state["backoff"] else BACKOFF_START)
             _state["next_at"] = now + _state["backoff"]
             _state["last_error"] = f"Steam 饰品页限流，{int(_state['backoff'] // 60)} 分钟后再试"
+            _save_state()
             log.warning("价格历史：%s（%s）", _state["last_error"], name)
         else:
-            _state["next_at"] = now + POLL_GAP
             _state["last_error"] = str(exc)
             _mark_error(name, str(exc))
             # 拿不到的饰品（页面改版、名字特殊）记一下时间，一周内不再反复请求
@@ -148,12 +170,14 @@ def tick(now: float | None = None) -> str | None:
             log.warning("价格历史取不到：%s（%s）", name, exc)
         return None
     n = store(name, pts)
-    _state.update(backoff=0.0, next_at=now + POLL_GAP, last_error="", last_ok=ledger.now())
+    _state.update(backoff=0.0, last_error="", last_ok=ledger.now())
+    _save_state()
     log.info("价格历史：%s，%d 天（%s 起）", name, n, min(_aggregate_days(pts)) if pts else "—")
     return name
 
 
 def status() -> dict[str, Any]:
+    _load_state()
     names = pool()
     left = due(names)
     con = _con()
@@ -195,11 +219,20 @@ def stats(name: str) -> dict[str, Any] | None:
             "daily_purchases": round(sum(vol30) / max(1, len(vol30)), 1), "days": len(s), "last_day": days[-1]}
 
 
+MOVE_MAX_GAP = 2   # 价格历史比要比较的日子旧这么多天以上就不算（不静默截短成“到历史最后一天为止”的涨跌）
+
+
 def move(name: str, d0: str, d1: str) -> float | None:
-    """饰品在 d0 → d1 之间的市场涨跌（按最接近的有数据的日子）。没有数据返回 None。"""
+    """饰品在 d0 → d1 之间的市场涨跌（按不晚于那天、最近的有数据的日子）。
+    没有数据，或者最近的数据比那天早 MOVE_MAX_GAP 天以上（价格历史还没更新到卖出日），返回 None。"""
     con = _con()
     def at(d: str) -> float | None:
-        r = con.execute("SELECT median_usd FROM item_history WHERE name=? AND day<=? ORDER BY day DESC LIMIT 1", (name, d)).fetchone()
-        return r["median_usd"] if r and r["median_usd"] else None
+        r = con.execute("SELECT day, median_usd FROM item_history WHERE name=? AND day<=? ORDER BY day DESC LIMIT 1",
+                        (name, d)).fetchone()
+        if not r or not r["median_usd"]:
+            return None
+        if (date.fromisoformat(d) - date.fromisoformat(r["day"])).days > MOVE_MAX_GAP:
+            return None
+        return r["median_usd"]
     a, b = at(d0[:10]), at(d1[:10])
     return round(b / a - 1, 4) if a and b else None

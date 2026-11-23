@@ -16,11 +16,11 @@ def cand(name, ratio=0.75, volume=50.0):
 
 
 def fake_page(name, prices):
-    """按真实页面的样子拼一段：查询缓存是转义过的 JSON 字符串。"""
+    """按真实页面的样子拼一段：查询缓存先序列化成 JSON，整段再作为 JSON 字符串嵌进脚本（转义两次）。"""
     sep = (",", ":")  # 真实页面里的 JSON 没有空格
     state = json.dumps({"state": {"data": {"ecurrency": 1, "prices": prices}}}, ensure_ascii=False, separators=sep)[:-1] + ","
     key = json.dumps({"queryKey": ["market", "pricehistory", 730, name]}, ensure_ascii=False, separators=sep)[1:-1]
-    blob = (state + key).replace('"', '\\"')
+    blob = json.dumps(state + key, ensure_ascii=False)[1:-1]  # 第二次转义：" → \"，\ → \\
     other = '{\\"state\\":{\\"data\\":{\\"prices\\":[{\\"time\\":1,\\"price_median\\":9,\\"purchases\\":1}]}},' \
             '\\"queryKey\\":[\\"market\\",\\"pricehistory\\",730,\\"别的饰品\\"]'
     return "<html><script>self.__next_f.push([1,\"" + other + "," + blob + "\"])</script></html>"
@@ -40,9 +40,22 @@ class ParseTests(unittest.TestCase):
     def test_parse_embedded_history(self):
         prices = [{"time": 1392940800, "price_median": 41.4, "purchases": 198},
                   {"time": 1795453200, "price_median": 27.46, "purchases": 2}]
-        for name in ("AK-47 | Redline (Field-Tested)", "StatTrak™ P250 | Kintsugi (Field-Tested)", "★ Driver Gloves | Queen Jaguar (Field-Tested)"):
+        for name in ("AK-47 | Redline (Field-Tested)", "StatTrak™ P250 | Kintsugi (Field-Tested)",
+                     "★ Driver Gloves | Queen Jaguar (Field-Tested)", 'Sticker | "Quoted" Team', "Sticker | back\\slash"):
             pts = market.parse_price_history(fake_page(name, prices), name)
             self.assertEqual([p["median"] for p in pts], [41.4, 27.46], name)
+
+    def test_soft_ratelimit_page(self):
+        """限流时的空壳页面（200，但没有任何价格历史键）按限流处理，不把这件饰品标成“取不到”。"""
+        isolate(self)
+        net.get = lambda url, **kw: b"<html><body>empty shell</body></html>"
+        with self.assertRaises(net.FetchError) as cm:
+            market.fetch_price_history("AK-47 | Redline (Field-Tested)")
+        self.assertEqual(cm.exception.kind, "ratelimit")
+        net.get = lambda url, **kw: fake_page("别的", [{"time": 1, "price_median": 1, "purchases": 1}]).encode()
+        with self.assertRaises(net.FetchError) as cm:
+            market.fetch_price_history("AK-47 | Redline (Field-Tested)")
+        self.assertEqual(cm.exception.kind, "badjson")
 
     def test_missing_returns_empty(self):
         self.assertEqual(market.parse_price_history("<html>no data</html>", "x"), [])
@@ -106,8 +119,8 @@ class HistoryQueueTests(unittest.TestCase):
 
     def test_tick_fetches_one_then_waits(self):
         self._seed_pool(["A", "B"])
-        market.fetch_price_history = lambda name: self.fetched.append(name) or daily(60)
         self.addCleanup(setattr, market, "fetch_price_history", market.fetch_price_history)
+        market.fetch_price_history = lambda name: self.fetched.append(name) or daily(60)
         self.assertEqual(history.tick(now=1000), "A")
         self.assertIsNone(history.tick(now=1000 + 10))           # 不到间隔不取下一件
         self.assertEqual(history.tick(now=1000 + history.POLL_GAP + 1), "B")
@@ -124,6 +137,26 @@ class HistoryQueueTests(unittest.TestCase):
         history.tick(now=history._state["next_at"])
         self.assertEqual(history._state["backoff"], history.BACKOFF_START * 2)
         self.assertIn("限流", history.status()["last_error"])
+
+    def test_next_time_pushed_before_request(self):
+        """非网络异常（比如数据库锁）也不会让下一轮 30 秒后又请求饰品页。"""
+        self._seed_pool(["A"])
+        orig = market.fetch_price_history
+        self.addCleanup(setattr, market, "fetch_price_history", orig)
+        market.fetch_price_history = lambda name: (_ for _ in ()).throw(RuntimeError("database is locked"))
+        with self.assertRaises(RuntimeError):
+            history.tick(now=0)
+        self.assertEqual(history._state["next_at"], history.POLL_GAP)
+
+    def test_pacing_survives_restart(self):
+        self._seed_pool(["A"])
+        orig = market.fetch_price_history
+        self.addCleanup(setattr, market, "fetch_price_history", orig)
+        market.fetch_price_history = lambda name: (_ for _ in ()).throw(net.FetchError("429", status=429))
+        history.tick(now=0)
+        history._state.update(next_at=0.0, backoff=0.0, loaded=False)  # 模拟重启：内存里的状态没了
+        self.assertIsNone(history.tick(now=10))
+        self.assertEqual(history._state["backoff"], history.BACKOFF_START)
 
     def test_pool_includes_ledger_items(self):
         flow.create_batch(300, PLAN_LINES)

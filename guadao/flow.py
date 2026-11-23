@@ -121,6 +121,10 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
         good, demoted = rank_by_track(good)
         lines = market.build_plan(good, target, cfg)
+        extra = [l.get("name_zh") or l["name"] for l in lines if l.pop("extra", False)]
+        if extra:
+            notes.append(f"比例最好的 {cfg.get('kinds_per_batch', 4)} 种饰品成交量不够凑满目标（每种最多买日成交量的 1/4），"
+                         "追加了：" + "、".join(extra) + "。")
         used = {l["name"] for l in lines}
         shown = [demoted[n] for n in demoted if n not in used]
         if shown:

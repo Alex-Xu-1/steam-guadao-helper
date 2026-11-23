@@ -150,13 +150,22 @@ def skinpan_query(cfg: dict[str, Any], fx: float | None = None) -> dict[str, Any
             "sort": "ratio.asc"}
 
 
+def skinpan_reject(data: Any) -> str | None:
+    """SkinPan 忙的时候返回 HTTP 200 + {"error":"busy"}（2026-11-23 实测）。这种结果不能当成“0 件”，也不能缓存。"""
+    if isinstance(data, dict) and data.get("error"):
+        return f"SkinPan 正忙（{str(data['error'])[:40]}），稍后再试"
+    return None
+
+
 def skinpan_rows(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> list[dict[str, Any]]:
-    """SkinPan 原始行（美元分）。缓存 15 分钟：扫描、市场基准、快照共用同一份数据。"""
+    """SkinPan 原始行（美元分）。缓存 15 分钟：扫描、市场基准、快照共用同一份数据。
+    SkinPan 正忙时抛 FetchError(kind="busy")，不返回空列表。"""
     q = {**skinpan_query(cfg), "size": size}
     out: list[dict[str, Any]] = []
     for page in range(pages):
         qq = dict(q, page=page) if page else q
-        data = get_json(SKINPAN_API + "?" + urllib.parse.urlencode(qq), cache_seconds=15 * 60, min_interval=1.0)
+        data = get_json(SKINPAN_API + "?" + urllib.parse.urlencode(qq), cache_seconds=15 * 60, min_interval=1.0,
+                        reject=skinpan_reject)
         rows = data.get("rows", []) if isinstance(data, dict) else []
         out.extend(rows)
         if len(rows) < size:
@@ -165,14 +174,17 @@ def skinpan_rows(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> list[d
 
 
 def trend_sigma7(points: list[float] | None) -> float | None:
-    """SkinPan 7 天走势（56 个点，每 3 小时一个，相对现价）→ 7 天波动率估计：3 小时对数收益的标准差 × √56。"""
-    pts = [p for p in (points or []) if isinstance(p, (int, float)) and p > 0]
-    if len(pts) < 20:
+    """SkinPan 7 天走势（56 个点，每 3 小时一个，相对现价）→ 7 天波动率估计：3 小时对数收益的标准差 × √56。
+    缺点（null、0）时只用前后两个点都在的那一对：跨过缺口的两点间隔 6–9 小时，当成 3 小时收益会高估波动。"""
+    def ok(p: Any) -> bool:
+        return isinstance(p, (int, float)) and not isinstance(p, bool) and p > 0
+    pts = list(points or [])
+    rets = [math.log(b / a) for a, b in zip(pts, pts[1:]) if ok(a) and ok(b)]
+    if len(rets) < 19:
         return None
-    rets = [math.log(b / a) for a, b in zip(pts, pts[1:])]
     m = sum(rets) / len(rets)
     var = sum((r - m) ** 2 for r in rets) / len(rets)
-    return round(math.sqrt(var) * math.sqrt(len(rets)), 4)
+    return round(math.sqrt(var) * math.sqrt(56), 4)
 
 
 def candidate_from_row(r: dict[str, Any], fx: float) -> Candidate:
@@ -242,6 +254,7 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
     checked_out：传一个列表进来，复核过的所有饰品（不论是否通过）都会放进去，用来记价格快照。
     """
     capacity = target_net * 1.5 if target_net else None
+    kinds = max(1, int(cfg.get("kinds_per_batch", 4)))
     lo_r, hi_r = cfg["min_ratio"], cfg["max_ratio"]
     exclude = exclude or set()
     stats = {"候选": len(cands), "黑名单": 0, "7日跌幅过大": 0, "SkinPan比例不在区间": 0, "SkinPan成交量太低": 0}
@@ -357,11 +370,11 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
         checked.append(c)
         if passes(c):
             good.append(c)
-            if capacity is not None:
-                # 这件饰品最多能买（日成交量 1/4）件，能贡献多少到手额
-                capacity -= max(1, (c.steam_vol_24h or 4) // 4) * (c.net_each_cny or 0)
-                if capacity <= 0 and len(good) >= (enough or 1):
-                    log.info("通过筛选的饰品已经够凑满目标（%d 件），提前结束复核", len(good))
+            if capacity is not None and len(good) >= (enough or 1):
+                # 清单只用比例最好的前几种（再多留 2 种备用）：只算它们最多能买（日成交量 1/4）件能贡献多少到手额
+                top = sorted(good, key=lambda x: x.verified_ratio or 9)[:kinds + 2]
+                if sum(_cap(x) * (x.net_each_cny or 0) for x in top) >= capacity:
+                    log.info("比例最好的几种饰品已经够凑满目标（通过 %d 件），提前结束复核", len(good))
                     break
     if checked_out is not None:
         checked_out.extend(checked)
@@ -379,15 +392,30 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
 LISTING_URL = "https://steamcommunity.com/market/listings/730/"
 
 
+def _history_keys(name: str) -> list[str]:
+    """价格历史在页面里的查找键。页面把查询缓存序列化成 JSON，再把整段 JSON 作为字符串嵌进脚本，
+    所以键被 JSON 转义了两次：名字里的 " 先变成 \\"，再变成 \\\\\\"。直接按同样的方式生成，不手工拼转义。
+    两层各有“保留非 ASCII 字符 / 转成 \\uXXXX”两种写法，都试一遍。"""
+    keys = []
+    for inner_ascii in (False, True):
+        inner = '"queryKey":["market","pricehistory",730,' + json.dumps(name, ensure_ascii=inner_ascii) + "]"
+        for outer_ascii in (False, True):
+            k = json.dumps(inner, ensure_ascii=outer_ascii)[1:-1]
+            if k not in keys:
+                keys.append(k)
+    return keys
+
+
+HISTORY_MARKER = '\\"pricehistory\\",730'
+
+
 def parse_price_history(html: str, name: str) -> list[dict[str, Any]]:
     """从饰品页里取出价格历史。
 
     新版饰品页把查询结果缓存内嵌在页面里，键是 ["market","pricehistory",730,<饰品名>]，
-    值里有 prices: [{time, price_median, purchases}, ...]（美元，较早的按天，最近几天按小时）。
-    页面里的这段 JSON 是转义过的字符串（\" 形式），所以按转义后的样子查找。找不到返回 []。
+    值里有 prices: [{time, price_median, purchases}, ...]（美元，较早的按天，最近几天按小时）。找不到返回 []。
     """
-    for enc in (json.dumps(name, ensure_ascii=False)[1:-1], json.dumps(name)[1:-1]):
-        key = '\\"queryKey\\":[\\"market\\",\\"pricehistory\\",730,\\"' + enc.replace('"', '\\"') + '\\"]'
+    for key in _history_keys(name):
         k = html.find(key)
         if k < 0:
             continue
@@ -397,7 +425,7 @@ def parse_price_history(html: str, name: str) -> list[dict[str, Any]]:
         if not m:
             return []
         try:
-            raw = json.loads(m.group(1).replace('\\"', '"'))
+            raw = json.loads(json.loads('"' + m.group(1) + '"'))  # 先去掉外层字符串转义，再解析数组
         except ValueError:
             return []
         out = []
@@ -411,21 +439,32 @@ def parse_price_history(html: str, name: str) -> list[dict[str, Any]]:
 
 
 def fetch_price_history(name: str) -> list[dict[str, Any]]:
-    """请求饰品页（约 4 MB，不登录、不带 Cookie）并解析价格历史。和价格接口共用 Steam 的限速。"""
+    """请求饰品页（约 4 MB，不登录、不带 Cookie）并解析价格历史。和价格接口共用 Steam 的限速。
+
+    “软限流”：限流时 Steam 有时返回 200 和一个没有任何价格历史数据的空壳页面。页面里连别的饰品的
+    价格历史键都没有时按限流处理（FetchError kind="ratelimit"），不把这件饰品标成“取不到”。"""
     url = LISTING_URL + urllib.parse.quote(name, safe="()")
     from .net import get
     html = get(url, min_interval=STEAM_INTERVAL, retries=0, timeout=40,
                headers={"Accept": "text/html,application/xhtml+xml"}).decode("utf-8", "replace")
     pts = parse_price_history(html, name)
     if not pts:
+        if HISTORY_MARKER not in html:
+            raise FetchError(f"饰品页没有价格历史数据（可能被限流）：{name}", status=200, kind="ratelimit")
         raise FetchError(f"饰品页里没有找到价格历史：{name}", kind="badjson")
     return pts
 
 
 # ---------- 购物清单 ----------
 
+def _cap(c: Candidate) -> int:
+    """一种饰品最多买几件：Steam 日成交量的 1/4（方便 8 天后卖得掉）。"""
+    return max(1, int(c.steam_vol_24h or 4) // 4)
+
+
 def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """把目标余额平均分到几种饰品上；每种的件数不超过 Steam 日成交量的 1/4，方便卖出。"""
+    """把目标余额平均分到几种饰品上；每种的件数不超过 Steam 日成交量的 1/4，方便卖出。
+    前几种的件数上限加起来凑不满目标时，按比例顺序追加第 kinds+1、+2… 种（行上标 extra=True）。"""
     if not good:
         return []
     pad = 1 + cfg.get("pad_percent", 8) / 100
@@ -433,17 +472,23 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) ->
     kinds = max(1, min(int(cfg.get("kinds_per_batch", 4)), len(good)))
     share = need / kinds
     # 单件到手额远超每种的份额会撑爆预算，跳过；都太贵就只取最便宜的一件
-    picks = [c for c in good if c.net_each_cny and c.net_each_cny <= share * 1.6][:kinds]
+    usable = [c for c in good if c.net_each_cny and c.net_each_cny <= share * 1.6]
+    picks = usable[:kinds]
     if not picks:
         picks = [min((c for c in good if c.net_each_cny), key=lambda c: c.net_each_cny)]
+    extra = set()
+    for c in usable[kinds:]:
+        if sum(_cap(p) * (p.net_each_cny or 0) for p in picks) >= need * 0.97:
+            break
+        picks.append(c)
+        extra.add(c.name)
     share = need / len(picks)
     lines: list[dict[str, Any]] = []
     for c in picks:
         net = c.net_each_cny or 0
         if net <= 0:
             continue
-        cap = max(1, (c.steam_vol_24h or 4) // 4)
-        qty = max(1, min(cap, round(share / net)))
+        qty = max(1, min(_cap(c), round(share / net)))
         lines.append({"cand": c, "qty": qty})
     got = sum(l["qty"] * (l["cand"].net_each_cny or 0) for l in lines)
     # 不够就按比例从好到差补件数
@@ -453,8 +498,7 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) ->
         added = False
         for l in lines:
             c = l["cand"]
-            cap = max(1, (c.steam_vol_24h or 4) // 4)
-            if l["qty"] < cap and got + (c.net_each_cny or 0) <= need * 1.08:
+            if l["qty"] < _cap(c) and got + (c.net_each_cny or 0) <= need * 1.08:
                 l["qty"] += 1
                 got += c.net_each_cny or 0
                 added = True
@@ -487,6 +531,7 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) ->
             "steam_ref": min(p for p in (c.steam_low_cny, c.steam_median_cny) if p),
             "ratio": c.verified_ratio,
             "vol24": c.steam_vol_24h,
+            **({"extra": True} if c.name in extra else {}),
         })
     return out
 

@@ -356,15 +356,29 @@ class App:
             if self.restoring:
                 continue  # 正在从备份恢复账本，这一轮后台任务跳过
             # 每项任务单独处理异常：一项出错不影响其他几项
-            for task in (self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick, self.basket_tick, self.backup_tick, self.history_tick, self.snapshot_tick):
-                try:
-                    task()
-                except Exception:
-                    log.exception("后台任务出错：%s", getattr(task, "__name__", task))
+            self.run_tasks((self.unlock_tick, self.watch_tick, self.wish_tick, self.auto_scan_tick, self.basket_tick,
+                            self.backup_tick))
             if self.idle_timeout and time.time() - self.last_ping > self.idle_timeout and self.httpd:
                 print("窗口已关闭，退出。")
                 threading.Thread(target=self.httpd.shutdown, daemon=True).start()
                 return
+
+    def net_background(self) -> None:
+        """慢的公开数据任务单独一个线程：一次慢请求（4 MB 饰品页、SkinPan 重试）不会拖住保护期到期通知。"""
+        while True:
+            time.sleep(30)
+            if self.restoring:
+                continue
+            self.run_tasks((self.snapshot_tick, self.followup_tick, self.history_tick))
+
+    @staticmethod
+    def run_tasks(tasks) -> None:
+        # 每项任务单独处理异常：一项出错不影响其他几项
+        for task in tasks:
+            try:
+                task()
+            except Exception:
+                log.exception("后台任务出错：%s", getattr(task, "__name__", task))
 
     def notify(self, kind: str, title: str, message: str, **extra: Any) -> None:
         log.info("通知 [%s] %s", kind, message)
@@ -379,6 +393,9 @@ class App:
     def snapshot_tick(self) -> None:
         """SkinPan 每小时快照（回测用）。不碰 Steam。"""
         backtest.tick()
+
+    def followup_tick(self) -> None:
+        """跟踪掉榜的回测候选（每 15 分钟最多一件）。"""
         backtest.followup_tick()
 
     def history_tick(self) -> None:
@@ -556,6 +573,7 @@ def serve_forever(port: int = 0, idle_timeout: float | None = None, on_ready: Ca
     app = App(idle_timeout=idle_timeout)
     httpd = app.make_server(port=port)
     threading.Thread(target=app.background, daemon=True).start()
+    threading.Thread(target=app.net_background, daemon=True).start()
     # 后台预热饰品商品 ID 表（8.6MB），打开批次页时就不用等它下载
     threading.Thread(target=market.marketplace_ids, daemon=True).start()
     if on_ready:

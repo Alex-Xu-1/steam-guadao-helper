@@ -591,21 +591,20 @@ function pMarket() {
       <div class="row"><select id="scanLimit">${[[15, "约 1 分钟"], [25, "约 1.5 分钟"], [40, "约 2.5 分钟"]].map(([v, t]) => `<option value="${v}" ${Number((S.cfg && S.cfg.scan_limit) || 25) === v ? "selected" : ""}>复核 ${v} 件（${t}）</option>`).join("")}</select>
       <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "扫描中…" : "扫描"}</button></div></div>
     ${indexCard()}
-    ${S.histStatus ? `<p class="small muted">价格历史（用于“周波动 / 30 天”和以后的风险评估）：候选池 ${S.histStatus.pool} 件，已有 ${S.histStatus.have} 件，待更新 ${S.histStatus.due} 件。${S.histStatus.due ? `后台每 ${Math.round(S.histStatus.gap / 60)} 分钟取一件${S.histStatus.next_in > 90 ? `，下一件约 ${Math.round(S.histStatus.next_in / 60)} 分钟后` : ""}。` : ""}${S.histStatus.last_error ? ` <span class="ratio-meh">${esc(S.histStatus.last_error)}</span>` : ""}</p>` : ""}
+    ${histStatusLine(S.histStatus)}
     <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
     ${s.prog ? progressBar(s.prog) : ""}
     ${s.rows === null ? (s.running ? "" : `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>`) : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
     ${s.rows.some((r) => r.unverified) ? `<p class="note">带 * 的饰品因为 Steam 限流没能实时复核，用的是 SkinPan 的数据（成交量为估计值），下单前请在 Steam 市场页看一眼。</p>` : ""}
-    <div class="tablewrap"><table><thead><tr><th></th><th>饰品</th><th class="r">第三方价</th><th class="r">Steam 保守价</th><th class="r">到手</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">7 日走势</th><th class="r" title="Steam 价格历史：近 90 天里每 7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r" title="Steam 成交中位价近 30 天的变化">30 天</th><th>查看</th></tr></thead><tbody>
+    <div class="tablewrap"><table class="scan"><thead><tr><th></th><th>饰品</th><th class="r">第三方价</th><th class="r opt">Steam 保守价</th><th class="r">到手</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌。来源是 Steam 价格历史（近 90 天）；带 ~ 的来自 SkinPan 近 7 天走势，噪声更大">周波动</th><th class="r" title="Steam 成交中位价近 30 天的变化">30 天</th></tr></thead><tbody>
     ${s.rows.map((r, i) => `<tr><td><input type="checkbox" data-pick="${i}" ${s.selected.has(i) ? "checked" : ""} aria-label="选择"></td>
-      <td class="name">${esc(r.name_zh)}${r.unverified ? " *" : ""}<small>${esc(r.name)}</small></td>
-      <td class="r num">${yuan(r.buy_cny)}</td><td class="r num">${yuan(r.steam_ref)}</td><td class="r num">${yuan(r.net_each_cny)}</td>
+      <td class="name">${esc(r.name_zh)}${r.unverified ? " *" : ""}<small>${esc(r.name)}</small>
+        <div class="row tight"><button class="btn link sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn link sm" data-open="${esc(r.steam_url)}">Steam</button><button class="btn link sm" data-ban="${esc(r.name)}" data-ban-zh="${esc(r.name_zh)}" data-ban-scan="${i}">拉黑</button></div></td>
+      <td class="r num">${yuan(r.buy_cny)}</td><td class="r num opt">${yuan(r.steam_ref)}</td><td class="r num">${yuan(r.net_each_cny)}</td>
       <td class="r num ${ratioCls(r.verified_ratio)}">${r3(r.verified_ratio)}</td><td class="r num">${r.unverified ? "~" : ""}${r.steam_vol_24h ?? "—"}</td>
       <td class="r num">${(r.trend_change * 100).toFixed(1)}%</td>
-      ${(() => { const sg = r.hist ? r.hist.sigma7 : r.trend_sigma7; const src = r.hist ? "Steam 价格历史（近 90 天）" : "SkinPan 近 7 天走势";
-        return `<td class="r num ${sg > 0.08 ? "ratio-bad" : ""}" title="${sg != null ? "来源：" + src : "暂无数据"}">${sg != null ? "±" + (sg * 100).toFixed(1) + "%" : "—"}</td>`; })()}
-      <td class="r num">${r.hist && r.hist.trend30 != null ? (r.hist.trend30 >= 0 ? "+" : "") + (r.hist.trend30 * 100).toFixed(1) + "%" : "—"}</td>
-      <td><div class="row"><button class="btn ghost sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn ghost sm" data-open="${esc(r.steam_url)}">Steam</button><button class="btn ghost sm" data-ban="${esc(r.name)}" data-ban-zh="${esc(r.name_zh)}" data-ban-scan="${i}">拉黑</button></div></td></tr>`).join("")}
+      ${sigmaCell(r)}
+      <td class="r num">${r.hist && r.hist.trend30 != null ? (r.hist.trend30 >= 0 ? "+" : "") + (r.hist.trend30 * 100).toFixed(1) + "%" : "—"}</td></tr>`).join("")}
     </tbody></table></div>
     <div class="row between"><p class="small muted">比例 = 第三方价 ÷ Steam 到手额；Steam 价取最低挂单价和 24h 成交中位价中较低的一个。</p>
       <button class="btn primary" data-act="plan-from-scan">${s.selected.size ? `用选中的 ${s.selected.size} 种开新批次` : "用这些结果开新批次"} →</button></div>`}
@@ -1021,22 +1020,46 @@ function driftCard(d) {
     <p class="small muted">“同期 Steam 市场”是这些饰品在 Steam 上从建批次到卖出那天的成交中位价变化（有价格历史时才有）。到手偏差比市场跌得多，说明挂单价或卖出时机还有改进空间。</p></div>`;
 }
 
+// 周波动：两种来源噪声水平不同，分开标记和设阈值（SkinPan 7 天走势：200 件实测中位数 1.6%，p90 3.3%）
+const SIGMA_BAD = { hist: 0.08, skinpan: 0.05 };
+function sigmaCell(r) {
+  const fromHist = !!(r.hist && r.hist.sigma7 != null);
+  const sg = fromHist ? r.hist.sigma7 : r.trend_sigma7;
+  if (sg == null) return `<td class="r num muted" title="暂无数据">—</td>`;
+  const bad = sg > (fromHist ? SIGMA_BAD.hist : SIGMA_BAD.skinpan);
+  const title = fromHist ? "来源：Steam 价格历史（近 90 天）" : "来源：SkinPan 近 7 天走势（估计值，噪声较大）";
+  return `<td class="r num ${bad ? "ratio-bad" : ""}" title="${title}">${fromHist ? "" : "~"}±${(sg * 100).toFixed(1)}%</td>`;
+}
+
+function histStatusLine(h) {
+  if (!h) return "";
+  const head = `价格历史（用于“周波动 / 30 天”和以后的风险评估）：候选池 ${h.pool} 件，已有 ${h.have} 件，待更新 ${h.due} 件。`;
+  // 限流时只说限流那一句（不再同时显示“每 10 分钟取一件”，两句会互相矛盾）
+  if (h.last_error && h.last_error.includes("限流")) return `<p class="small muted">${head}<span class="ratio-meh">${esc(h.last_error)}</span></p>`;
+  const pace = h.due ? `后台每 ${Math.round(h.gap / 60)} 分钟取一件${h.next_in > 90 ? `，下一件约 ${Math.round(h.next_in / 60)} 分钟后` : ""}。` : "";
+  return `<p class="small muted">${head}${pace}${h.last_error ? ` <span class="ratio-meh">${esc(h.last_error)}</span>` : ""}</p>`;
+}
+
 function backtestCard() {
-  const st = S.btStatus, R = S.btResult;
+  const st = S.btStatus, R = S.btResult || (st && st.result);
   if (!st) return "";
-  const need = st.needed + 8;
+  const need = st.needed;
   const pct = Math.min(100, Math.round(st.days / need * 100));
+  const p = (v, d = 1) => v == null ? "—" : (v >= 0 ? "+" : "") + (v * 100).toFixed(d) + "%";
+  const anyMiss = R && R.strategies && R.strategies.some((r) => r.missing > 0);
+  const cls = R ? (R.better ? "ok" : R.reference ? "" : "plain") : "";  // 只有判定为“更好”时才高亮
   return `<div class="card"><div class="row between"><h2>选饰品回测</h2>
       <button class="btn" data-act="backtest-run" ${S.busy ? "disabled" : ""}>运行回测</button></div>
     <p class="small muted">程序每小时记一次 SkinPan 的第三方价、Steam 到手和 7 天走势（不碰 Steam），用来回放“那天按某种排序挑饰品，8 天后实际到手多少”，比较现在的排序和风险调整排序。回测通过、你批准后才会改变选饰品的方式。</p>
     <div class="progress"><i style="width:${pct}%"></i></div>
-    <p class="small">已积累 <b>${st.days}</b> 天（${st.items || 0} 种饰品，${(st.rows || 0).toLocaleString()} 条快照）；需要至少 ${need} 天出第一份结果，${st.good + 8} 天以上更可靠。已跟踪掉榜饰品 ${st.followups || 0} 次${st.fu_today ? `，今天还有 ${st.fu_today} 件待跟踪（每 15 分钟一件）` : ""}。${st.last_error ? ` <span class="ratio-meh">上次记录失败：${esc(st.last_error)}</span>` : ""}</p>
-    ${R ? `<div class="note ${R.better ? "ok" : ""}">${esc(R.verdict)}</div>
-      ${R.strategies.length ? `<div class="tablewrap"><table><thead><tr><th>排序方式</th><th class="r">决策日</th><th class="r">计划比例</th><th class="r" title="掉榜又没跟踪到的饰品按悲观估计（比当天第 200 名再差 10%）">8 天后实际比例</th>${R.strategies.some((r) => r.missing > 0) ? `<th class="r" title="同样的饰品按乐观估计（当天第 200 名）">乐观估计</th><th class="r">没跟踪到</th>` : ""}<th class="r">平均到手变化</th><th class="r">最差一次</th><th class="r">亏 5% 以上</th></tr></thead><tbody>
-      ${R.strategies.map((r, i) => `<tr${R.best === r.name ? ' class="done"' : ""}><td>${esc(r.name)}</td><td class="r num">${r.n}</td><td class="r num">${r3(r.plan_ratio)}</td>
-        <td class="r num ${ratioCls(r.real_ratio)}">${r3(r.real_ratio)}</td>${R.strategies.some((x) => x.missing > 0) ? `<td class="r num">${r3(r.real_ratio_opt)}</td><td class="r num">${(r.missing * 100).toFixed(0)}%</td>` : ""}<td class="r num">${(r.drift * 100).toFixed(1)}%</td>
-        <td class="r num">${(r.worst_drift * 100).toFixed(1)}%</td><td class="r num">${(r.loss_rate * 100).toFixed(0)}%</td></tr>`).join("")}</tbody></table></div>
-      <p class="small muted">比例越低越好。k 是“波动扣分”的力度：有效比例 = 比例 ÷ (1 + 预期涨跌 − k × 7 天波动)。快照只记比例最好的前 200 件；第 8 天跌出榜单的饰品会单独跟踪查价，没跟踪到的按悲观估计算，避免只看“留下来的”而把结果算得太好。</p>` : ""}` : ""}</div>`;
+    <p class="small">已有 <b>${st.days}</b> 天的快照（${st.items || 0} 种饰品，${(st.rows || 0).toLocaleString()} 条，${st.db_mb ?? 0} MB）；需要至少 ${need} 天出第一份结果，${st.good} 天以上更可靠。已跟踪掉榜饰品 ${st.followups || 0} 次${st.fu_today ? `，现在还有 ${st.fu_today} 件待跟踪（每 15 分钟一件）` : ""}。${st.last_error ? ` <span class="ratio-meh">上次记录失败：${esc(st.last_error)}</span>` : ""}${st.fu_error ? ` <span class="ratio-meh">跟踪：${esc(st.fu_error)}</span>` : ""}</p>
+    ${R ? `<div class="note ${cls}">${esc(R.verdict)}</div>
+      ${R.diff ? `<p class="small muted">判定只看事先指定的主策略（★）：90% 置信区间 ${R.diff.ci.map((v) => v.toFixed(3)).join(" 到 ")}；前 2/3 ${R.diff.first.toFixed(3)}，后 1/3 ${R.diff.second.toFixed(3)}；没跟踪到的按 0/10/20% 估计：${R.diff.sens.map((v) => v.toFixed(3)).join(" / ")}；选中饰品有真实卖出价 ${Math.round((R.coverage || 0) * 100)}%（需要 95%）。负数表示主策略比例更低（更好）。</p>` : ""}
+      ${R.strategies.length ? `<div class="tablewrap"><table class="bt"><thead><tr><th>排序方式</th><th class="r opt">决策日</th><th class="r opt">计划比例</th><th class="r" title="掉榜又没跟踪到的饰品：知道比第 200 名差的按第 200 名再差 10%，原因不明的按到手 −10%">8 天后实际比例</th>${anyMiss ? `<th class="r opt" title="同样的饰品按第 200 名（原因不明的按到手不变）估计">按门槛估计</th><th class="r opt">没跟踪到</th>` : ""}<th class="r opt">平均到手变化</th><th class="r" title="到手变化的下 10% 分位数：最差的十分之一批次大概亏多少">差的 10%</th><th class="r">亏 5% 以上</th></tr></thead><tbody>
+      ${R.strategies.map((r) => `<tr${r.primary && R.better ? ' class="done"' : ""}><td>${r.primary ? "★ " : ""}${esc(r.name)}</td><td class="r num opt">${r.n}</td><td class="r num opt">${r3(r.plan_ratio)}</td>
+        <td class="r num ${ratioCls(r.real_ratio)}">${r3(r.real_ratio)}</td>${anyMiss ? `<td class="r num opt">${r3(r.real_ratio_opt)}</td><td class="r num opt" title="${r.unknown ? `其中原因不明 ${Math.round(r.unknown * 100)}%` : ""}">${(r.missing * 100).toFixed(0)}%</td>` : ""}<td class="r num opt">${p(r.drift)}</td>
+        <td class="r num ${r.drift_p10 != null && r.drift_p10 < -0.05 ? "ratio-bad" : ""}">${p(r.drift_p10)}</td><td class="r num">${(r.loss_rate * 100).toFixed(0)}%</td></tr>`).join("")}</tbody></table></div>
+      <p class="small muted">比例越低越好。k 是“波动扣分”的力度：有效比例 = 比例 ÷ (1 + 预期涨跌 − k × 7 天波动)。每种饰品按名义投入 $50、最多日成交量 1/4 件加权。快照只记比例最好的前 200 件；第 8 天跌出榜单的候选会单独跟踪查价，没跟踪到的按估计值算，避免只看“留下来的”而把结果算得太好。相邻决策日的持有期重叠，所以用 8 天一块的块自助法估计置信区间。</p>` : ""}` : ""}</div>`;
 }
 
 function trackCard(tr) {
@@ -1524,7 +1547,8 @@ const ACTIONS = {
   async "pc-reset"() { if (S.pc) S.pc.zoom = null; rerenderPriceChart(); },
   async "backtest-run"() {
     S.busy = { label: "回测中" }; render();
-    try { S.btResult = await runJob(api("backtest/run", {})); } finally { S.busy = false; render(); }
+    try { S.btResult = await runJob(api("backtest/run", {})); S.btStatus = await api("backtest").catch(() => S.btStatus); }
+    finally { S.busy = false; render(); }
   },
   async "logs-export"() {
     const r = await api("logs/export", { reveal: true });

@@ -1,6 +1,7 @@
 """账本备份与恢复。
 
 备份是一个 zip：ledger.db（用 SQLite 自带的在线备份接口拷出，写入中也是一致的快照）+ config.json。
+回测用的 SkinPan 快照（snapshots.db）不进备份：它会越来越大，丢了也只是少些回测数据。
 config.json 里的 ITAD Key 不进备份（备份文件可能被拷到别处）；恢复时保留你当前填的 Key。
 恢复前会先自动备份一次当前状态，恢复错了还能退回去。
 """
@@ -141,6 +142,10 @@ def restore(name: str) -> dict[str, Any]:
         if not ok or not {"batches", "lines"} <= tables:
             src.close()
             raise BackupError("备份里的账本不完整，没有恢复")
+        if "skinpan_snapshots" in tables:
+            # v0.9/v0.9.1 的备份里带着快照；快照现在存在单独的 snapshots.db，恢复账本时不碰它，免得重复导入
+            src.execute("DROP TABLE skinpan_snapshots")
+            src.commit()
         before = create("before-restore")
         dst = ledger.connect()
         try:

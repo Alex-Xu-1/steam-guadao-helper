@@ -36,7 +36,7 @@ class FetchError(RuntimeError):
 
     status：HTTP 状态码（拿不到时为 None）。
     kind：network（断网、超时、DNS）/ ratelimit（429）/ forbidden（401、403）/ http（其他状态码）/
-          badjson（返回的不是 JSON，比如空内容或网页）。调用方据此给出准确的提示。
+          badjson（返回的不是 JSON，比如空内容或网页）/ busy（对方返回了“正忙”之类的错误对象）。调用方据此给出准确的提示。
     """
 
     def __init__(self, msg: str, status: int | None = None, kind: str | None = None) -> None:
@@ -175,7 +175,8 @@ def _parse(raw: bytes, url: str) -> Any:
         raise FetchError(f"返回的不是 JSON 数据：{_safe(url)}（可能被限流或拦截，请稍后再试）", status=200, kind="badjson")
 
 
-def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: bool, stale_ok: bool) -> Any:
+def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: bool, stale_ok: bool,
+                    reject=None) -> Any:
     ensure_dirs()
     if not refresh and cache_seconds > 0:
         hit, data = _read_cache(path, cache_seconds)
@@ -184,6 +185,10 @@ def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: 
             return data
     try:
         data = _parse(fetch(), url)
+        # reject(data) 返回说明文字时，这份数据不能用（比如 SkinPan 的 {"error":"busy"}）：不写缓存，按失败处理
+        why = reject(data) if reject else None
+        if why:
+            raise FetchError(why, status=200, kind="busy")
     except FetchError:
         if stale_ok:
             hit, data = _read_cache(path, None)  # 请求失败时用过期缓存，总比没有强
@@ -197,11 +202,11 @@ def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: 
 
 
 def get_json(url: str, *, cache_seconds: float = 0, min_interval: float = 0.0, refresh: bool = False,
-             stale_ok: bool = False, **kw: Any) -> Any:
+             stale_ok: bool = False, reject=None, **kw: Any) -> Any:
     """GET 并解析 JSON。refresh=True：不读缓存、直接请求，但仍把新结果写进缓存。
     stale_ok=True：请求失败时退回过期的缓存。返回的不是 JSON 时抛 FetchError(kind="badjson")。"""
     return _cached_request(cache_path(url.encode()), url, lambda: get(url, min_interval=min_interval, **kw),
-                           cache_seconds, refresh, stale_ok)
+                           cache_seconds, refresh, stale_ok, reject)
 
 
 def post_json(url: str, payload: Any, *, cache_seconds: float = 0, refresh: bool = False,

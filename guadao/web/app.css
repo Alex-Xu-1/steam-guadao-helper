@@ -161,3 +161,10 @@ dialog p{color:var(--muted);margin-bottom:18px;white-space:pre-line}
 .rv-pos{color:var(--rv-pos)}.rv-mix{color:var(--rv-mix)}.rv-neg{color:var(--rv-neg)}.rv-none{color:var(--muted)}
 .kdot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle}
 .stat .rv-pos{color:var(--rv-pos)}.stat .rv-mix{color:var(--rv-mix)}.stat .rv-neg{color:var(--rv-neg)}
+
+/* v0.9.2：扫描表把“查看”按钮并进名称列；回测表窄屏收起次要列 */
+.row.tight{gap:2px;margin-top:2px}
+.btn.link.sm{font-size:12px;padding:0 4px}
+table.scan td.name{min-width:180px}
+.note.plain{border-left-color:var(--line);background:var(--panel)}
+@media (max-width:1000px){table.bt .opt,table.scan .opt{display:none}table.scan th,table.scan td{padding-left:6px;padding-right:6px}table.scan td.name{min-width:150px}}

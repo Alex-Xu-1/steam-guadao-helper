@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import sqlite3
 import threading
 from datetime import datetime, timedelta
@@ -145,23 +146,30 @@ CREATE TABLE IF NOT EXISTS item_prices (
   trend7 REAL
 );
 CREATE INDEX IF NOT EXISTS idx_item_prices_name ON item_prices(name, ts);
--- v0.9 阶段 3b：SkinPan 每小时快照（美元；买入价、Steam 价、到手、比例、成交量、7 天走势和波动），回测用
-CREATE TABLE IF NOT EXISTS skinpan_snapshots (
-  ts TEXT NOT NULL,
-  name TEXT NOT NULL,
-  market TEXT,
-  pay_usd REAL,
-  sale_usd REAL,
-  net_usd REAL,
-  ratio REAL,
-  volume REAL,
-  change7 REAL,
-  sigma7 REAL,
-  src TEXT
+-- v0.9.2：后台队列的节奏和退避时间（重启 App 后接着用，不会一启动就再撞一次限流）
+CREATE TABLE IF NOT EXISTS bg_state (
+  key TEXT PRIMARY KEY,
+  value TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_snap_name ON skinpan_snapshots(name, ts);
-CREATE INDEX IF NOT EXISTS idx_snap_ts ON skinpan_snapshots(ts);
 """
+
+
+def get_state(key: str, default: Any = None) -> Any:
+    """读后台状态（JSON）。读不到或坏了返回 default。"""
+    try:
+        r = connect().execute("SELECT value FROM bg_state WHERE key=?", (key,)).fetchone()
+        return json.loads(r["value"]) if r else default
+    except (sqlite3.Error, ValueError, TypeError):
+        return default
+
+
+def set_state(key: str, value: Any) -> None:
+    try:
+        con = connect()
+        con.execute("INSERT OR REPLACE INTO bg_state(key,value) VALUES (?,?)", (key, json.dumps(value)))
+        con.commit()
+    except sqlite3.Error:
+        pass  # 只是节奏记录，写不进去不影响功能
 
 
 def now() -> str:
