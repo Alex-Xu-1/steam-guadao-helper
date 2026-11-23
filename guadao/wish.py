@@ -59,6 +59,9 @@ def snapshot_prices(force: bool = False, progress: Progress = None) -> dict[str,
                 continue
             con.execute("UPDATE wishlist SET price=?, initial=?, discount=?, updated_at=? WHERE appid=?",
                         (p["price"], p["initial"], p["discount"], now, a))
+            if (p["discount"] or 0) != (old.get(a, {}).get("discount") or 0):
+                # 折扣结束或换了一轮折扣：旧的结束时间作废，下次同步时重新查
+                con.execute("UPDATE wishlist SET sale_ends=NULL, sale_ends_checked=NULL WHERE appid=?", (a,))
             con.execute("INSERT INTO price_history(appid,ts,price,initial,discount,source) VALUES (?,?,?,?,?,'steam')",
                         (a, now, p["price"], p["initial"], p["discount"]))
             n += 1
@@ -170,6 +173,48 @@ def sync_itad(force: bool = False, progress: Progress = None) -> dict[str, Any]:
                 con.execute("UPDATE wishlist SET itad_id=?, low_updated=? WHERE appid=?", (gid, now, g["appid"]))
         con.commit()
     return {"updated": len(items) - len(failed), "found": len(lows), "failed": failed, "alerts": check_alerts()}
+
+
+# ======================= 折扣结束时间（ITAD） =======================
+
+def sale_ends_due(force: bool = False) -> list[dict[str, Any]]:
+    """该查折扣结束时间的游戏：正在打折、有 ITAD ID，并且（没查过 / 今天没查过 / 记下的结束时间已经过了）。"""
+    now, today = ledger.now(), _today()
+    out = []
+    for g in _items():
+        if not (g["discount"] or 0) or not g["itad_id"]:
+            continue
+        c, e = g["sale_ends_checked"], g["sale_ends"]
+        if force or not c or c[:10] != today or (e and e <= now):
+            out.append(g)
+    return out
+
+
+def sync_sale_ends(force: bool = False) -> int:
+    """查正在打折的游戏什么时候结束：整个愿望单一次请求。没有 ITAD Key 时什么都不做。返回查到结束时间的个数。"""
+    key = itad_key()
+    if not key:
+        return 0
+    due = sale_ends_due(force)
+    if not due:
+        return 0
+    now = ledger.now()
+    # 有记下的结束时间已经过了：绕过 1 小时缓存，拿最新的
+    refresh = force or any(g["sale_ends"] and g["sale_ends"] <= now for g in due)
+    deals = market.itad_prices(sorted({g["itad_id"] for g in due}), key, refresh=refresh)
+    n = 0
+    with flow._db_lock:
+        con = _con()
+        for g in due:
+            d = deals.get(g["itad_id"])
+            ends = d["expiry"] if d and d.get("cut") else None
+            if ends and ends <= now:
+                ends = None  # ITAD 还没更新到新一轮折扣：不显示已经过去的时间
+            con.execute("UPDATE wishlist SET sale_ends=?, sale_ends_checked=? WHERE appid=?", (ends, now, g["appid"]))
+            n += 1 if ends else 0
+        con.commit()
+    log.info("折扣结束时间：查了 %d 个打折游戏，%d 个有结束时间", len(due), n)
+    return n
 
 
 # ======================= A4 / B2 / B3 单个游戏详情 =======================
@@ -661,6 +706,8 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
         g["sale_est"] = round(min(p, low) if (low is not None and p) else p, 2)
         g["reviews_label"] = review_label_of(g)
         g["reviews_tier"] = market.REVIEW_TIERS.get(g["reviews_label"] or "", "none")
+        if not g["discount"] or (g["sale_ends"] and g["sale_ends"] <= ledger.now()):
+            g["sale_ends"] = None  # 已经过了的结束时间不显示（等下次同步）
     total = round(sum(g["price"] or 0 for g in items), 2)
     sale_total = round(sum(g["sale_est"] for g in items), 2)
     bought = [dict(r) for r in _con().execute("SELECT * FROM wishlist WHERE purchased_at IS NOT NULL ORDER BY purchased_at DESC")]
@@ -731,6 +778,10 @@ def refresh_all(force: bool = True, progress: Progress = None) -> dict[str, Any]
     """价格快照 + 史低。手动刷新时 force=True。"""
     a = snapshot_prices(force=force, progress=progress)
     b = sync_itad(force=force, progress=progress)
+    try:
+        sync_sale_ends(force=force)
+    except Exception:
+        log.exception("折扣结束时间更新出错")
     try:
         sync_reviews(progress=progress)  # 只查到期的（新加的、满一周的），不是每次全部重查
     except Exception:

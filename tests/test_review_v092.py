@@ -149,3 +149,70 @@ class ThreadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SaleEndsTests(unittest.TestCase):
+    """v0.9.4：愿望单折扣预计结束时间（ITAD prices/v3 的 expiry）。"""
+
+    def setUp(self):
+        isolate(self)
+        paths.update_config(lambda c: c.update(itad_key="0123456789abcdef0123456789abcdef"))
+        self.reqs = []
+        orig = market.itad_prices
+        self.addCleanup(setattr, market, "itad_prices", orig)
+        self.ends = "2099-12-07 13:00:00"
+        def fake(ids, key, refresh=False):
+            self.reqs.append((tuple(ids), refresh))
+            return {i: {"price": 17.0, "cut": 75, "expiry": self.ends} for i in ids if i != "nodeal"}
+        market.itad_prices = fake
+        for a, iid, disc in ((1, "g1", 75), (2, "g2", 0), (3, "nodeal", 50)):
+            flow.wishlist_add(a, f"G{a}", 17.0, 68.0, fetch=False)
+            con = ledger.connect()
+            con.execute("UPDATE wishlist SET itad_id=?, discount=? WHERE appid=?", (iid, disc, a))
+            con.commit()
+
+    def _row(self, a):
+        return ledger.connect().execute("SELECT * FROM wishlist WHERE appid=?", (a,)).fetchone()
+
+    def test_one_request_for_discounted_games_only(self):
+        self.assertEqual(wish.sync_sale_ends(), 1)
+        self.assertEqual(self.reqs, [(("g1", "nodeal"), False)])   # 没打折的不查；一次请求
+        self.assertEqual(self._row(1)["sale_ends"], self.ends)
+        self.assertIsNone(self._row(3)["sale_ends"])
+        self.assertEqual(wish.sync_sale_ends(), 0)                   # 今天查过了
+        self.assertEqual(len(self.reqs), 1)
+
+    def test_passed_end_time_refetches_and_is_hidden(self):
+        wish.sync_sale_ends()
+        con = ledger.connect()
+        con.execute("UPDATE wishlist SET sale_ends='2000-01-01 13:00:00' WHERE appid=1")
+        con.commit()
+        g = next(x for x in wish.wishlist_view()["items"] if x["appid"] == 1)
+        self.assertIsNone(g["sale_ends"])                            # 过了就不显示
+        self.ends = "2000-01-01 13:00:00"                            # ITAD 也还没更新：仍不记过去的时间
+        wish.sync_sale_ends()
+        self.assertTrue(self.reqs[-1][1])                            # 绕过缓存
+        self.assertIsNone(self._row(1)["sale_ends"])
+
+    def test_discount_change_clears(self):
+        wish.sync_sale_ends()
+        market.store_prices = lambda appids: {a: {"price": 68.0, "initial": 68.0, "discount": 0} for a in appids}
+        wish.snapshot_prices(force=True)
+        self.assertIsNone(self._row(1)["sale_ends"])
+        self.assertIsNone(self._row(1)["sale_ends_checked"])
+
+    def test_no_key_does_nothing(self):
+        paths.update_config(lambda c: c.update(itad_key=""))
+        self.assertEqual(wish.sync_sale_ends(), 0)
+        self.assertEqual(self.reqs, [])
+
+    def test_parse_itad_prices(self):
+        from helpers import ORIGINAL_ITAD_PRICES
+        market.post_json = lambda url, body, **kw: [{"id": "a", "deals": [
+            {"shop": {"id": 61}, "price": {"amount": 17, "currency": "CNY"}, "cut": 75, "expiry": "2026-12-07T18:00:00Z"},
+            {"shop": {"id": 35}, "price": {"amount": 9, "currency": "CNY"}, "cut": 80, "expiry": None}]}]
+        r = ORIGINAL_ITAD_PRICES(["a"], "0123456789abcdef")
+        self.assertEqual(r["a"]["cut"], 75)                          # 只要 Steam（61）
+        from datetime import datetime, timezone
+        want = datetime(2026, 12, 7, 18, tzinfo=timezone.utc).astimezone().replace(tzinfo=None).isoformat(sep=" ")
+        self.assertEqual(r["a"]["expiry"], want)                     # 换成本机时间

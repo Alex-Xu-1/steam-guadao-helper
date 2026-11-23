@@ -816,7 +816,7 @@ function wishDetailCard() {
       ${D.data.itad_url ? `<button class="btn ghost sm" data-open="${esc(D.data.itad_url)}">IsThereAnyDeal</button>` : ""}
       <button class="btn ghost sm" data-act="wish-detail-close">收起</button></div></div>
     <div class="grid g4">
-      <div class="stat"><span>现价</span><b>${g.price == null ? "未知" : g.price ? yuan(g.price) : "免费"}</b></div>
+      <div class="stat"><span>现价</span><b>${g.price == null ? "未知" : g.price ? yuan(g.price) : "免费"}</b>${g.discount ? `<span>-${g.discount}%${saleEnds(g) ? " · " + saleEnds(g).html : ""}</span>` : ""}</div>
       <div class="stat"><span>史低</span><b style="color:var(--pc-low)">${g.low_price != null ? yuan(g.low_price) : "—"}</b>${fc.last_low ? `<span>最近一次：${esc(fc.last_low.date)}${fc.last_low.cut ? ` · -${fc.last_low.cut}%` : ""}</span>` : g.low_ts ? `<span>${esc(g.low_ts.slice(0, 10))}${g.low_cut ? ` · -${g.low_cut}%` : ""}</span>` : ""}</div>
       <div class="stat"><span>当前在线</span><b>${g.players != null ? g.players.toLocaleString() : "—"}</b></div>
       <div class="stat"><span>评测</span><b style="font-size:15px">${rv}</b></div>
@@ -919,12 +919,30 @@ function eventsBoard(E, compact) {
     <p class="small muted"><span class="lg" style="background:var(--ok)"></span>推荐开始（深色：赶得上最近的${E.next_sale ? esc(E.next_sale.name) : "大促"}；浅色：赶得上之后的大促）　<span class="lg" style="background:#A66BD6;opacity:.4"></span>浅色是风险期，深色是活动本身　鼠标停在色块上（或点一下）看日期。${compact ? `<button class="btn link" data-go="wishlist">编辑活动日历</button>` : ""}</p></div>`;
 }
 
+// 折扣结束时间（ITAD，已换算成本机时间 "YYYY-MM-DD HH:MM:SS"）。已经过了的不显示
+function saleEndMs(g) {
+  if (!g.discount || !g.sale_ends) return null;
+  const t = new Date(g.sale_ends.replace(" ", "T")).getTime();
+  return isNaN(t) || t <= Date.now() ? null : t;
+}
+function saleEnds(g) {
+  const t = saleEndMs(g);
+  if (t == null) return null;
+  const d = new Date(t), left = t - Date.now(), hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const dayDiff = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(new Date().setHours(0, 0, 0, 0))) / 864e5);
+  const when = dayDiff === 0 ? `今天 ${hm}` : dayDiff === 1 ? `明天 ${hm}` : `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, "0")} ${hm}`;
+  const soon = left < 864e5;
+  const rest = soon ? `还剩 ${Math.max(1, Math.round(left / 36e5))} 小时` : `还剩 ${Math.floor(left / 864e5)} 天`;
+  return { soon, html: `<span class="${soon ? "ratio-bad" : "muted"}" title="IsThereAnyDeal 给出的 Steam 国区折扣结束时间（本机时区）">${when} 结束 · ${rest}</span>` };
+}
+
 function sortedWish(items) {
   const a = items.slice();
   const k = S.wishSort;
   if (k === "to_low") a.sort((x, y) => (x.to_low ?? 1e9) - (y.to_low ?? 1e9));
   if (k === "discount") a.sort((x, y) => (y.discount || 0) - (x.discount || 0));
   if (k === "price") a.sort((x, y) => (x.price || 0) - (y.price || 0));
+  if (k === "ends") a.sort((x, y) => (saleEndMs(x) ?? 9e15) - (saleEndMs(y) ?? 9e15));  // 没有结束时间的排后面
   return a;
 }
 
@@ -963,10 +981,10 @@ function pWishlist() {
     </div>
     ${wishDetailCard()}
     ${w.items.length ? `<div class="row between"><h2>${w.items.length} 个游戏</h2>
-        <label class="row small muted">排序 <select id="wishSort">${[["added", "添加顺序"], ["to_low", "离史低最近"], ["discount", "折扣最大"], ["price", "现价最低"]].map(([v, t]) => `<option value="${v}" ${S.wishSort === v ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
+        <label class="row small muted">排序 <select id="wishSort">${[["added", "添加顺序"], ["to_low", "离史低最近"], ["discount", "折扣最大"], ["ends", "折扣快结束的优先"], ["price", "现价最低"]].map(([v, t]) => `<option value="${v}" ${S.wishSort === v ? "selected" : ""}>${t}</option>`).join("")}</select></label></div>
       <div class="tablewrap"><table><thead><tr><th>游戏</th><th class="r">现价</th>${key ? `<th class="r">史低</th><th class="r">距史低</th>` : ""}<th class="r">目标价</th><th class="r">在线</th><th></th></tr></thead><tbody>
       ${sortedWish(w.items).map((g) => `<tr><td class="name">${esc(g.name)}${g.reviews_label ? `<small>${reviewTag(g.reviews_label, g.reviews_tier)}${g.reviews_pct != null ? ` ${g.reviews_pct}%` : ""}</small>` : ""}
-          ${g.at_low ? ` <span class="tag auto">史低</span>` : ""}${g.below_target ? ` <span class="tag auto">到目标价</span>` : ""}${g.discount ? ` <span class="tag manual">-${g.discount}%</span>` : ""}</td>
+          ${g.at_low ? ` <span class="tag auto">史低</span>` : ""}${g.below_target ? ` <span class="tag auto">到目标价</span>` : ""}${g.discount ? ` <span class="tag manual">-${g.discount}%</span>` : ""}${saleEnds(g) ? `<small class="sale-ends">${saleEnds(g).html}</small>` : ""}</td>
         <td class="r num">${g.price_unknown ? `<span class="muted">价格未知</span>` : g.price ? yuan(g.price) : "免费"}${g.discount ? `<small class="muted" style="display:block"><s>${yuan(g.initial)}</s></small>` : ""}</td>
         ${key ? `<td class="r num">${g.low_price != null ? yuan(g.low_price) : "—"}${g.low_cut ? `<small class="muted" style="display:block">-${g.low_cut}%</small>` : ""}</td>
           <td class="r num ${g.to_low === 0 ? "ratio-good" : ""}">${g.to_low != null ? (g.to_low > 0 ? "+" + yuan(g.to_low) : "已是史低") : "—"}</td>` : ""}

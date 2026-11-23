@@ -169,3 +169,4 @@ table.scan td.name{min-width:180px}
 .note.plain{border-left-color:var(--line);background:var(--panel)}
 @media (max-width:1000px){table.bt .opt,table.scan .opt{display:none}table.scan th,table.scan td{padding-left:6px;padding-right:6px}table.scan td.name{min-width:150px}}
 .ev-wrap{position:relative}.ev-wrap [data-tip]{cursor:help}.ev-tip{white-space:pre-line;max-width:320px}
+.sale-ends{display:block;font-size:12.5px;margin-top:2px}

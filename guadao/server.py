@@ -461,6 +461,7 @@ class App:
         msgs: list[str] = []
         for step in (lambda: wish.snapshot_prices(force=False).get("alerts") or [],
                      lambda: wish.sync_itad(force=False).get("alerts") or [],
+                     lambda: (wish.sync_sale_ends(), [])[-1],
                      lambda: (wish.sync_reviews(), [])[-1],
                      lambda: (wish.record_players(force=False), wish.prune_history(), [])[-1]):
             try:

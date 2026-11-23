@@ -737,6 +737,24 @@ def itad_store_lows(ids: list[str], key: str, refresh: bool = False) -> dict[str
     return out
 
 
+def itad_prices(ids: list[str], key: str, refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """批量查 Steam 国区当前折扣和结束时间（2026-11-23 实测：prices/v3 的 deals 里有 expiry，
+    Steam 折扣都在太平洋时间 10:00 结束）。返回 {ITAD 游戏 ID: {price, cut, expiry}}，expiry 是本机时间，可能为 None。
+    一个请求最多 200 个游戏；缓存 1 小时。"""
+    out: dict[str, dict[str, Any]] = {}
+    for i in range(0, len(ids), 200):
+        chunk = ids[i:i + 200]
+        url = f"{ITAD_BASE}/games/prices/v3?" + urllib.parse.urlencode({"country": "CN", "shops": ITAD_STEAM_SHOP, "deals": 1})
+        data = post_json(url, chunk, cache_seconds=3600, refresh=refresh, min_interval=ITAD_INTERVAL,
+                         retries=1, headers=_itad_headers(key))
+        for g in data or []:
+            for d in g.get("deals") or []:
+                if (d.get("shop") or {}).get("id") == ITAD_STEAM_SHOP and (d.get("price") or {}).get("currency") == "CNY":
+                    out[g["id"]] = {"price": d["price"]["amount"], "cut": d.get("cut") or 0,
+                                    "expiry": _itad_ts(d["expiry"]) if d.get("expiry") else None}
+    return out
+
+
 def itad_history(itad_id: str, key: str, since: str = "2014-01-01T00:00:00Z") -> list[dict[str, Any]]:
     """Steam 国区的价格变动记录，按时间从早到晚。每条是一次价格变化（适合画阶梯图）。缓存 1 天。"""
     url = f"{ITAD_BASE}/games/history/v2?" + urllib.parse.urlencode(

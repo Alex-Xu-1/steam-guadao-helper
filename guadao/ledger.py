@@ -209,6 +209,8 @@ MIGRATIONS = {
         "notified_discount": "INTEGER DEFAULT 0", "notified_target": "INTEGER DEFAULT 0", "notified_low": "INTEGER DEFAULT 0",
         "reviews_desc": "TEXT", "reviews_pct": "INTEGER", "reviews_total": "INTEGER", "reviews_updated": "TEXT",
         "players": "INTEGER", "players_ts": "TEXT",
+        # v0.9.4：当前折扣预计结束时间（ITAD，本机时间）和上次查询时间；折扣结束或变化时清空
+        "sale_ends": "TEXT", "sale_ends_checked": "TEXT",
         "purchased_at": "TEXT", "purchase_price": "REAL", "purchase_ratio": "REAL", "purchase_cash": "REAL",
     },
 }
