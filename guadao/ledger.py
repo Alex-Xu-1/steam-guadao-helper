@@ -148,6 +148,8 @@ def connect() -> sqlite3.Connection:
 
 MIGRATIONS = {
     "lines": {"sold_price_each": "REAL"},
+    # v0.7 活动日历：类型（sale/major/update/holiday/other）和风险窗口（开始前、结束后各几天）
+    "sale_calendar": {"kind": "TEXT DEFAULT 'sale'", "risk_before": "INTEGER", "risk_after": "INTEGER"},
     # 愿望单 v0.4：史低（ITAD）、提醒、评测、在线人数、已购买
     "wishlist": {
         "itad_id": "TEXT", "low_price": "REAL", "low_regular": "REAL", "low_cut": "INTEGER", "low_ts": "TEXT",

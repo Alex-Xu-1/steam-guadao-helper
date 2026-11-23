@@ -382,8 +382,10 @@ class WishServerTests(unittest.TestCase):
     def test_routes(self):
         v = self.call("wishlist")
         self.assertIn("advice", v)
-        self.assertEqual(len(self.call("sales")), 3)
-        self.assertEqual(len(self.call("sales/save", {"name": "秋季特卖", "start": "2027-09-30", "end": "2027-10-07"})), 4)
+        from guadao import events
+        n = len(events.SEED_EVENTS)  # v0.7：日历里除了大促还有 Major、长假
+        self.assertEqual(len(self.call("sales")), n)
+        self.assertEqual(len(self.call("sales/save", {"name": "秋季特卖", "start": "2027-09-30", "end": "2027-10-07"})), n + 1)
         self.assertIn("lines", self.call("advice"))
         self.assertEqual(self.call("wishlist/alerts", {"appid": 1, "target_price": "200", "alert_on_low": True})["items"][0]["target_price"], 200)
         st = self.job("wishlist/detail", {"appid": 1})

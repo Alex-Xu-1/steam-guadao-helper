@@ -128,6 +128,15 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         l["buff_url"] = market.buff_url(l["name"])
         l["youpin_url"] = market.youpin_url(l["name"])
     t = totals(lines)
+    try:
+        from . import events  # events 依赖 flow，放在函数里导入
+        chk = events.check_start(datetime.now().date(), int(cfg.get("protection_days") or 7))
+        if chk["risks"]:
+            names = "、".join(f"{r['name']}（{r['kind_zh']}）" for r in chk["risks"])
+            notes.insert(0, f"⚠ 今天开始这批，预计 {chk['sell_from'][5:]}–{chk['sell_to'][5:]} 卖出，正好碰上{names}的风险期，"
+                            "卖出价可能被压低。不急的话可以看总览里的“活动与挂刀周期”，挑个避开的日子。")
+    except Exception:
+        log.exception("检查活动风险期失败")
     split = None
     if lines and t["net"] < target * 0.95:
         split = split_plan(target, t["net"], cfg)

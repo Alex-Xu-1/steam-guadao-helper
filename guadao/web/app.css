@@ -7,13 +7,17 @@
   --f:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",-apple-system,system-ui,sans-serif;
   --mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;
   --r:10px;
+  --pc-price:#5E8C00; --pc-price-soft:rgba(94,140,0,.10); --pc-low:#1F6FD1;
+  --rv-pos:#2F7EC7; --rv-mix:#9A7B2F; --rv-neg:#B5492A;
   color-scheme:light;
 }
 @media (prefers-color-scheme:dark){:root{
   --bg:#0E141A; --panel:#151D24; --panel-2:#1A232B; --ink:#E4E9EE; --muted:#93A0AC; --line:#27323C;
   --accent:#4FB39A; --accent-ink:#06120F; --accent-soft:#163029;
   --warn:#E08A55; --warn-soft:#33241A; --bad:#E36B6B; --bad-soft:#3A1E1E; --ok:#5DBB84;
-  --side:#0A0F14; --side-ink:#A9B5C0; --side-active:#18222B; color-scheme:dark}}
+  --side:#0A0F14; --side-ink:#A9B5C0; --side-active:#18222B; color-scheme:dark;
+  --pc-price:#B8E04A; --pc-price-soft:rgba(184,224,74,.10); --pc-low:#4AA3FF;
+  --rv-pos:#66C0F4; --rv-mix:#C9A95E; --rv-neg:#D9643B}}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--ink);font:14.5px/1.6 var(--f);-webkit-font-smoothing:antialiased}
@@ -147,3 +151,12 @@ dialog p{color:var(--muted);margin-bottom:18px;white-space:pre-line}
 
 .g3{grid-template-columns:repeat(3,minmax(0,1fr))}
 @media (max-width:700px){.g3{grid-template-columns:1fr}}
+
+.pc-wrap{position:relative;margin-top:8px}
+.pc-wrap svg{width:100%;height:auto;display:block;user-select:none}
+.pc-tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12.5px;line-height:1.5;box-shadow:0 6px 18px rgba(0,0,0,.25);min-width:170px;z-index:5}
+.lg{display:inline-block;width:18px;height:3px;vertical-align:middle;margin:0 6px 0 2px;border-radius:2px}
+.lg.dash{height:0;border-top:2px dashed;background:none}
+.rv{display:inline-block;font-weight:600;font-size:13.5px}
+.rv-pos{color:var(--rv-pos)}.rv-mix{color:var(--rv-mix)}.rv-neg{color:var(--rv-neg)}.rv-none{color:var(--muted)}
+.kdot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;vertical-align:middle}

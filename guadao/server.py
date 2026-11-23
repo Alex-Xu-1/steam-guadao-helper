@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 import secrets
 import threading
 import time
@@ -13,12 +14,20 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, backup, diag, flow, market, ui, wish
+from . import __version__, backup, diag, events, flow, market, ui, wish
 from . import log as logmod
 from .log import log
 from .net import FetchError
 from .paths import WEB, load_config
 from . import paths as _paths
+
+
+STEAM_STORE_RE = re.compile(r"steam://store/(\d{1,10})")
+
+
+def steam_client_installed() -> bool:
+    from pathlib import Path
+    return any(p.exists() for p in (Path("/Applications/Steam.app"), Path.home() / "Applications" / "Steam.app"))
 
 
 def paths_logs():
@@ -198,10 +207,13 @@ class App:
             sub = parts[1] if len(parts) > 1 else ""
             if sub == "save":
                 return wish.save_sale(body.get("name", ""), body.get("start", ""), body.get("end", ""),
-                                      body.get("id"), body.get("note", ""))
+                                      body.get("id"), body.get("note", ""), body.get("kind") or "sale",
+                                      body.get("risk_before"), body.get("risk_after"))
             if sub == "delete":
                 return wish.delete_sale(int(body["id"]))
-            return wish.list_sales(include_past=True)
+            return events.list_events(include_past=True)
+        if head == "events":
+            return events.plan(int(query.get("days", events.HORIZON)))
         if head == "clientlog" and method == "POST":
             # 界面里的报错：只记文本，截断，防止刷爆日志
             msg = str(body.get("message", ""))[:1000]
@@ -310,6 +322,14 @@ class App:
         raise flow.FlowError(f"未知操作：{action}")
 
     def open_external(self, url: str) -> dict[str, Any]:
+        m = STEAM_STORE_RE.fullmatch(url or "")
+        if m:
+            # 用 Steam 客户端打开商店页（客户端没开会自动启动）；没装 Steam 时退回网页
+            if steam_client_installed():
+                ui.open_url_scheme(url)
+                return {"ok": True, "client": True}
+            webbrowser.open(f"https://store.steampowered.com/app/{m.group(1)}/")
+            return {"ok": True, "client": False}
         u = urllib.parse.urlparse(url or "")
         if u.scheme != "https" or not any(u.netloc == h or u.netloc.endswith("." + h) for h in ALLOWED_OPEN_HOSTS):
             raise flow.FlowError("只能打开 Steam、BUFF、悠悠有品等白名单网站的 https 链接")

@@ -46,6 +46,7 @@ def isolate(test_case, steamid="76561190000000000"):
         (ledger, "DB_PATH"): ledger.DB_PATH, (ledger, "EXPORTS"): ledger.EXPORTS,
         (paths, "CONFIG_PATH"): paths.CONFIG_PATH, (ui, "REMINDERS"): ui.REMINDERS,
         (ui, "open_file"): ui.open_file, (market, "steam_overview"): market.steam_overview,
+        (ui, "open_url_scheme"): ui.open_url_scheme,
         (market, "inventory"): market.inventory, (market, "marketplace_ids"): market.marketplace_ids,
         (market, "buff_quote"): market.buff_quote, (market, "get_json"): market.get_json,
         (market, "youpin_quote"): market.youpin_quote, (market, "post_json"): market.post_json,
@@ -71,6 +72,7 @@ def isolate(test_case, steamid="76561190000000000"):
     net.CACHE.mkdir()
     paths.CONFIG_PATH, ui.REMINDERS = d / "config.json", d
     ui.open_file = lambda p: None
+    ui.open_url_scheme = lambda url: None  # 测试里绝不真的唤起 Steam 客户端
     market.steam_overview = fake.overview
     market.inventory = fake.inventory
     market.marketplace_ids = lambda block=True: {}

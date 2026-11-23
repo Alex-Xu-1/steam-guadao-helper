@@ -193,3 +193,11 @@ def open_file(path: Path) -> None:
         subprocess.run([opener, str(path)], check=False)
     elif os.name == "nt":
         os.startfile(str(path))  # type: ignore[attr-defined]
+
+
+def open_url_scheme(url: str) -> None:
+    """用系统打开自定义协议链接（例如 steam://store/123，会唤起 Steam 客户端）。调用方负责先校验链接。"""
+    if sys.platform == "darwin":
+        subprocess.run(["open", url], check=False)
+    else:
+        webbrowser.open(url)

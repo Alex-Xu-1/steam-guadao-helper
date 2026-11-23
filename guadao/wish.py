@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
-from . import flow, ledger, market, paths
+from . import events, flow, ledger, market, paths
 from .net import FetchError
 from .paths import load_config, save_config
 
@@ -190,8 +190,10 @@ def game_detail(appid: int) -> dict[str, Any]:
     out["players_history"] = [dict(r) for r in _con().execute(
         "SELECT ts, players FROM player_history WHERE appid=? AND ts>=? ORDER BY ts", (g["appid"], since))]
     # 评测每天最多查一次，结果存在 wishlist 表里
-    if not g["reviews_updated"] or g["reviews_updated"][:10] != _today():
+    if not g["reviews_updated"] or g["reviews_updated"][:10] != _today() or g.get("reviews_pct") is None:
         rv = market.steam_reviews(g["appid"])
+        if (not rv or rv.get("pct") is None) and out["has_key"] and g["itad_id"]:
+            rv = market.itad_steam_reviews(g["itad_id"], itad_key()) or rv
         if rv:
             with flow._db_lock:
                 con = _con()
@@ -204,6 +206,97 @@ def game_detail(appid: int) -> dict[str, Any]:
     if players is not None:
         g["players"], g["players_ts"] = players, ledger.now()
     out["itad_url"] = f"https://isthereanydeal.com/game/id:{g['itad_id']}/" if g["itad_id"] else None
+    g["reviews_label"] = market.review_label(g.get("reviews_pct"), g.get("reviews_total")) if g.get("reviews_total") else None
+    g["reviews_tier"] = market.REVIEW_TIERS.get(g["reviews_label"] or "", "none")
+    out["forecast"] = low_forecast(out["itad"], g.get("low_price"), list_sales())
+    return out
+
+
+# ======================= 史低日期与下次史低预估 =======================
+
+# 往年 Steam 大促大致的日期（月, 日）。用来判断历史上的打折发生在哪个大促里
+SEASONS = {"winter": ((12, 15), (1, 8), "冬季特卖"), "spring": ((3, 10), (3, 28), "春季特卖"),
+           "summer": ((6, 20), (7, 14), "夏季特卖"), "autumn": ((11, 18), (12, 5), "秋季特卖")}
+NEAR_LOW_RATIO = 1.05
+
+
+def _season(d: date) -> str | None:
+    md = (d.month, d.day)
+    for k, (a, b, _) in SEASONS.items():
+        if (a <= b and a <= md <= b) or (a > b and (md >= a or md <= b)):
+            return k
+    return None
+
+
+def _season_year(d: date, k: str) -> int:
+    """跨年的冬促算到开始那一年。"""
+    return d.year - 1 if k == "winter" and d.month == 1 else d.year
+
+
+def low_forecast(pts: list[dict[str, Any]], low: float | None, sales: list[dict[str, Any]]) -> dict[str, Any]:
+    """根据 ITAD 价格历史估计下一次史低（或接近史低，≤105%）出现在什么时候。
+
+    做法：找出历史上价格到过史低附近的打折，看它们落在哪个大促里；对每个即将到来的大促，
+    算“往年这个大促里打到史低附近的比例”。比例 ≥ 50% 的第一个大促就是预测。
+    都不够时，用这些打折之间的平均间隔外推。历史太短（不到 1 年或少于 2 次）就不预测。
+    """
+    out: dict[str, Any] = {"ok": False, "last_low": None, "events": 0, "reason": "", "seasons": {}}
+    if not pts:
+        out["reason"] = "没有价格历史（需要 ITAD Key）"
+        return out
+    lowest = min(p["price"] for p in pts)
+    low = min(low, lowest) if low is not None else lowest
+    last_low = max((p for p in pts if p["price"] <= low + 0.01), key=lambda p: p["ts"])
+    out["last_low"] = {"date": last_low["ts"][:10], "price": last_low["price"], "cut": last_low.get("cut") or 0}
+    # “打到史低”按当时的史低算：价格不高于到那时为止最低价的 105%（含创出新低）。
+    # 不能拿今天的史低去比——史低会一级一级往下走，否则多年前的史低折扣都不算数
+    deep, run = [], None
+    for p in pts:
+        run = p["price"] if run is None else min(run, p["price"])
+        if (p.get("cut") or 0) > 0 and p["price"] <= run * NEAR_LOW_RATIO:
+            deep.append(p)
+    dates: list[date] = []
+    for p in deep:
+        d = date.fromisoformat(p["ts"][:10])
+        if not dates or (d - dates[-1]).days > 20:  # 同一次活动里的几次变价算一次
+            dates.append(d)
+    out["events"] = len(dates)
+    first = date.fromisoformat(pts[0]["ts"][:10])
+    today = date.today()
+    span_years = (today - first).days / 365.25
+    if len(dates) < 2 or span_years < 1:
+        out["reason"] = "历史太短，无法预估" if span_years < 1 else "到过史低附近的次数太少，无法预估"
+        return out
+    # 每个大促季：历史上覆盖了几年、其中几年打到史低附近
+    hits: dict[str, set[int]] = {k: set() for k in SEASONS}
+    for d in dates:
+        k = _season(d)
+        if k:
+            hits[k].add(_season_year(d, k))
+    for k, (a, b, name) in SEASONS.items():
+        years = [y for y in range(first.year, today.year + 1)
+                 if date(y, a[0], a[1]) >= first and date(y, a[0], a[1]) <= today]
+        if years:
+            out["seasons"][k] = {"name": name, "hits": len(hits[k]), "years": len(years),
+                                 "rate": round(len(hits[k]) / len(years), 2)}
+    for s in sales:
+        if s.get("status") not in ("upcoming", "ongoing"):
+            continue
+        k = _season(date.fromisoformat(s["start"]))
+        st = out["seasons"].get(k or "")
+        if st and st["years"] >= 2 and st["rate"] >= 0.5:
+            start = date.fromisoformat(s.get("start_local") or s["start"])
+            out.update(ok=True, method="sale", date=start.isoformat(), days=(start - today).days, sale=s["name"],
+                       confidence="高" if st["rate"] >= 0.75 else "中",
+                       basis=f"往年{st['name']}里有 {st['hits']}/{st['years']} 年打到史低附近")
+            return out
+    gaps = sorted((b - a).days for a, b in zip(dates, dates[1:]))
+    gap = gaps[len(gaps) // 2]
+    nxt = dates[-1] + timedelta(days=gap)
+    while nxt < today:
+        nxt += timedelta(days=gap)
+    out.update(ok=True, method="interval", date=nxt.isoformat(), days=(nxt - today).days, sale=None, confidence="低",
+               basis=f"历史上大约每 {gap} 天打到一次史低附近（共 {len(dates)} 次），按间隔外推")
     return out
 
 
@@ -255,68 +348,22 @@ def prune_history() -> int:
 
 # Valve 已公布的日期（太平洋时间上午 10 点开始 = 北京时间次日凌晨 2 点；这里存本机日期，按开始当天算）。
 # 来源：gamerant.com/steam-sale-events-2026、pcgamer.com/steam-sale-dates（2026-11-23 查询）。秋促 2027 还没公布。
-DEFAULT_SALES = [
-    ("冬季特卖", "2026-12-17", "2027-01-04", "Valve 已公布"),
-    ("春季特卖", "2027-03-18", "2027-03-25", "Valve 已公布"),
-    ("夏季特卖", "2027-06-24", "2027-07-08", "Valve 已公布"),
-]
-
-
+# 大促日历在 v0.7 并入活动日历（events.py）；这里保留原来的函数名，只看 Steam 大促
 def ensure_sales_seeded() -> None:
-    if load_config().get("sales_seeded"):
-        return
-    with flow._db_lock:
-        con = _con()
-        if not con.execute("SELECT COUNT(*) FROM sale_calendar").fetchone()[0]:
-            con.executemany("INSERT INTO sale_calendar(name,start,end,note) VALUES (?,?,?,?)", DEFAULT_SALES)
-            con.commit()
-    paths.update_config(lambda cfg: cfg.__setitem__("sales_seeded", True))  # 只改这一项，不覆盖别的设置
+    events.ensure_seeded()
 
 
 def list_sales(include_past: bool = False) -> list[dict[str, Any]]:
-    ensure_sales_seeded()
-    rows = [dict(r) for r in _con().execute("SELECT * FROM sale_calendar ORDER BY start")]
-    today = _today()
-    for r in rows:
-        r["status"] = "past" if r["end"] < today else ("ongoing" if r["start"] <= today else "upcoming")
-        r["days_to_start"] = (date.fromisoformat(r["start"]) - date.today()).days
-    return rows if include_past else [r for r in rows if r["status"] != "past"]
+    return events.list_events(include_past=include_past, kinds=("sale",))
 
 
-def _valid_date(s: str, label: str) -> str:
-    try:
-        return date.fromisoformat((s or "").strip()).isoformat()
-    except ValueError:
-        raise flow.FlowError(f"{label}要写成 2026-12-17 这样的日期")
-
-
-def save_sale(name: str, start: str, end: str, sale_id: int | None = None, note: str = "") -> list[dict[str, Any]]:
-    name = (name or "").strip()
-    if not name:
-        raise flow.FlowError("请填写活动名称")
-    start, end = _valid_date(start, "开始日期"), _valid_date(end, "结束日期")
-    if end < start:
-        raise flow.FlowError("结束日期不能早于开始日期")
-    ensure_sales_seeded()
-    with flow._db_lock:
-        con = _con()
-        if sale_id:
-            cur = con.execute("UPDATE sale_calendar SET name=?, start=?, end=?, note=? WHERE id=?",
-                              (name, start, end, note, int(sale_id)))
-            if cur.rowcount == 0:
-                raise flow.FlowError("这条活动已经不存在了，请重新添加")
-        else:
-            con.execute("INSERT INTO sale_calendar(name,start,end,note) VALUES (?,?,?,?)", (name, start, end, note or "手动添加"))
-        con.commit()
-    return list_sales(include_past=True)
+def save_sale(name: str, start: str, end: str, sale_id: int | None = None, note: str = "", kind: str = "sale",
+              risk_before: int | None = None, risk_after: int | None = None) -> list[dict[str, Any]]:
+    return events.save_event(name, start, end, sale_id, note, kind, risk_before, risk_after)
 
 
 def delete_sale(sale_id: int) -> list[dict[str, Any]]:
-    with flow._db_lock:
-        con = _con()
-        con.execute("DELETE FROM sale_calendar WHERE id=?", (int(sale_id),))
-        con.commit()
-    return list_sales(include_past=True)
+    return events.delete_event(sale_id)
 
 
 # ======================= C1 什么时候开始倒余额 =======================
@@ -342,7 +389,7 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
                            "need_sale": view["need_sale"], "active_batch": active, "level": "info", "lines": []}
     L = out["lines"]
     if sale:
-        start = date.fromisoformat(sale["start"])
+        start = date.fromisoformat(sale["start_local"])
         deadline = start - timedelta(days=lead)
         out["deadline"] = deadline.isoformat()
         days_left = (deadline - date.today()).days
@@ -351,7 +398,7 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             L.append(f"{sale['name']}正在进行（到 {sale['end']}）。现在开始倒余额要 {lead} 天左右才到账，赶不上这次了，适合为下一次准备。")
             nxt = next((s for s in sales[1:] if s["status"] == "upcoming"), None)
             if nxt:
-                nd = date.fromisoformat(nxt["start"]) - timedelta(days=lead)
+                nd = date.fromisoformat(nxt["start_local"]) - timedelta(days=lead)
                 out["next_sale"], out["next_deadline"] = nxt, nd.isoformat()
                 L.append(f"下一次是{nxt['name']}（{nxt['start']} 开始），最晚 {nd:%m-%d} 前开始倒余额。")
         elif days_left > 14:
@@ -371,12 +418,23 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             L.append(f"挂刀比例现在比 30 天平均高 {idx['vs_avg']:.3f}；时间宽裕的话可以再等等。")
     if view["need_sale"] > 0:
         L.append(f"按史低估算，大促前还需要倒约 ¥{view['need_sale']:.0f}（按现价算是 ¥{view['need']:.0f}）。")
+    # 活动风险期：今天开始一批的话，卖出那几天会不会碰上 Major、大促前抛售等
+    try:
+        chk = events.check_start(date.today(), prot)
+        if chk["risks"]:
+            out["risks_today"] = chk["risks"]
+            if out["level"] == "info":
+                out["level"] = "warn"
+            L.append(f"不过今天开始的话，{chk['sell_from'][5:]}–{chk['sell_to'][5:]} 卖出正好碰上"
+                     + "、".join(r["name"] for r in chk["risks"]) + "的风险期，卖出价可能被压低。合适的开始日期见总览的“活动与挂刀周期”。")
+    except Exception:
+        pass
     target_sale = out.get("next_sale") if (sale and sale["status"] == "ongoing") else sale
     if active:
         arr = batch_arrival(active, prot)
         out["arrival"] = arr
         if target_sale:
-            start = date.fromisoformat(target_sale["start"])
+            start = date.fromisoformat(target_sale["start_local"])
             arr["sale"] = target_sale["name"]
             arr["in_time"] = date.fromisoformat(arr["eta"]) <= start
             if arr["in_time"]:
@@ -500,6 +558,8 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
         g["at_low"] = bool(low is not None and p and p <= low + 0.001)
         g["below_target"] = bool(g["target_price"] and p and p <= g["target_price"] + 0.001)
         g["sale_est"] = round(min(p, low) if (low is not None and p) else p, 2)
+        g["reviews_label"] = market.review_label(g.get("reviews_pct"), g.get("reviews_total")) if g.get("reviews_total") else None
+        g["reviews_tier"] = market.REVIEW_TIERS.get(g["reviews_label"] or "", "none")
     total = round(sum(g["price"] or 0 for g in items), 2)
     sale_total = round(sum(g["sale_est"] for g in items), 2)
     bought = [dict(r) for r in _con().execute("SELECT * FROM wishlist WHERE purchased_at IS NOT NULL ORDER BY purchased_at DESC")]

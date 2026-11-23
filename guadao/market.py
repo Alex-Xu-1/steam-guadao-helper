@@ -618,6 +618,46 @@ def itad_history(itad_id: str, key: str, since: str = "2014-01-01T00:00:00Z") ->
     return pts
 
 
+def itad_info(itad_id: str, key: str) -> dict[str, Any]:
+    """ITAD 游戏信息（含 Steam 好评率）。缓存 1 天。"""
+    url = f"{ITAD_BASE}/games/info/v2?" + urllib.parse.urlencode({"id": itad_id})
+    return get_json(url, cache_seconds=86400, min_interval=ITAD_INTERVAL, retries=1, headers=_itad_headers(key)) or {}
+
+
+def itad_steam_reviews(itad_id: str, key: str) -> dict[str, Any] | None:
+    """从 ITAD 取 Steam 好评率（appreviews 在部分网络下会跳回首页时的替代来源）。"""
+    try:
+        info = itad_info(itad_id, key)
+    except FetchError:
+        return None
+    for r in info.get("reviews") or []:
+        if r.get("source") == "Steam" and r.get("count"):
+            pct, total = int(r.get("score") or 0), int(r["count"])
+            return {"desc": review_label(pct, total), "pct": pct, "total": total, "source": "ITAD"}
+    return None
+
+
+# Steam 官方的评测分级（按好评率和评测数）
+REVIEW_TIERS = {"好评如潮": "pos", "特别好评": "pos", "好评": "pos", "多半好评": "pos", "褒贬不一": "mix",
+                "多半差评": "neg", "差评": "neg", "特别差评": "neg", "差评如潮": "neg", "评测数量不足": "none"}
+
+
+def review_label(pct: int | None, total: int | None) -> str:
+    if pct is None or not total or total < 10:
+        return "评测数量不足"
+    if pct >= 80:
+        if pct >= 95 and total >= 500:
+            return "好评如潮"
+        return "特别好评" if total >= 50 else "好评"
+    if pct >= 70:
+        return "多半好评"
+    if pct >= 40:
+        return "褒贬不一"
+    if pct >= 20:
+        return "多半差评"
+    return "差评如潮" if total >= 500 else ("特别差评" if total >= 50 else "差评")
+
+
 # ---------- Steam 在线人数、评测 ----------
 
 def steam_players(appid: int) -> int | None:
@@ -642,7 +682,8 @@ def steam_reviews(appid: int) -> dict[str, Any] | None:
         if s and s.get("total_reviews"):
             total = int(s["total_reviews"])
             pct = round(int(s.get("total_positive") or 0) * 100 / total) if total else None
-            return {"desc": s.get("review_score_desc") or "", "pct": pct, "total": total}
+            # appreviews 返回的分级是英文或按语言的文字；统一按官方规则给出中文标签
+            return {"desc": review_label(pct, total), "pct": pct, "total": total, "source": "Steam"}
     except (FetchError, ValueError):
         pass  # 返回的是网页（被跳转）或请求失败
     url = APP_DETAILS + "?" + urllib.parse.urlencode({"appids": appid, "filters": "recommendations"})
