@@ -29,12 +29,11 @@ class FlowTests(unittest.TestCase):
         self.fake.give(l1["name"], 2)
         self.fake.give(l2["name"], 2)
         r = flow.check_receipt(bid)
-        self.assertTrue(r["auto"])
-        self.assertEqual(r["missing"], 1)
-        self.assertEqual({x["line_id"]: x["received"] for x in r["rows"]}, {l1["id"]: 2, l2["id"]: 2})
-        self.assertTrue(r["hints"])
+        # v0.10：CS2 交易保护中的物品在公开库存里看不到，收货改为手动填写
+        self.assertFalse(r["auto"])
+        self.assertTrue(r["hidden"])
 
-        b = flow.mark_received(bid, {x["line_id"]: x["received"] for x in r["rows"]})
+        b = flow.mark_received(bid, {l1["id"]: 2, l2["id"]: 2})
         self.assertEqual(b["status"], "wait")
         self.assertGreater(b["seconds_left"], 6 * 86400)
         self.assertTrue((self.dir / f"batch-{bid}-unlock.ics").exists())

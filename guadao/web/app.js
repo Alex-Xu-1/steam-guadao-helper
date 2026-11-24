@@ -256,7 +256,7 @@ function stepCard(n, title, mode, body) {
 
 function pBatch() {
   const b = S.batch;
-  let html = `<div class="page"><div class="page-head"><div><h1>${b ? `第 ${b.id} 批 · 目标 ${yuan(b.target_cny)}` : "新的一批"}</h1>
+  let html = `<div class="page"><div class="page-head"><div><h1>${b ? `第 ${b.id} 批 · 目标 ${yuan(b.target_cny)}${b.kind && b.kind !== "skin" ? ` · ${esc(b.kind_label)}` : ""}` : "新的一批"}</h1>
     <p class="sub">${b ? "每一步完成后点底部按钮进入下一步。随时可以关掉窗口，进度会保存。" : "定一个目标余额，程序自动选饰品、生成购物清单。"}</p></div>
     ${b && b.status === "buy" && !b.lines.some((l) => l.bought_qty > 0) ? `<button class="btn ghost sm" data-act="cancel-batch">取消本批</button>` : ""}
     ${b && ["receive", "wait", "list", "confirm", "sell"].includes(b.status) ? `<button class="btn ghost sm" data-act="end-batch">提前结束本批</button>` : ""}</div>
@@ -369,7 +369,7 @@ function viewBuy(b) {
         <td class="r num" data-buy-ratio>${l.plan_net_each ? r3((Number(pr) || 0) / l.plan_net_each) : "—"}</td>
         <td><div class="row"><button class="btn ${done && !skip ? "" : "primary"} sm" data-act="buy-save">${done && !skip ? "已记录 ✓" : "记录"}</button><button class="btn ghost sm" data-act="buy-skip">跳过</button></div></td></tr>`;
     }).join("")}</tbody></table></div>
-    ${liveSrc() ? `<div class="row"><button class="btn sm" data-act="buff-refresh" ${S.busy ? "disabled" : ""}>刷新${liveSrc()}实时价</button>
+    ${b.appid === 440 ? `<p class="small muted">BUFF、悠悠的 TF2 价格要登录才能查，程序不登录：单价请按平台上实际付的填。</p>` : liveSrc() ? `<div class="row"><button class="btn sm" data-act="buff-refresh" ${S.busy ? "disabled" : ""}>刷新${liveSrc()}实时价</button>
       <span class="small muted">从${liveSrc()}公开接口查当前在售最低价，不需要登录。</span></div>` : `<p class="small muted">你选的买入平台没有公开价格接口，现价请直接看平台页面。</p>`}
     <div class="row between"><p class="muted">已记录 ${recorded}/${lines.length}。比例按你填的单价和计划时的 Steam 到手额重新计算。</p>
       <button class="btn primary" data-act="buy-done" ${recorded < lines.length ? "disabled" : ""}>下单完成，去收货 →</button></div>`);
@@ -381,24 +381,31 @@ function viewReceive(b) {
   const lines = b.lines.filter((l) => l.bought_qty > 0);
   const recMap = {};
   if (r && r.rows) r.rows.forEach((x) => (recMap[x.line_id] = x.received));
-  return stepCard(3, "在 Steam 接受卖家发来的交易报价", "manual", `
-    <ol class="steps-text"><li>点“打开交易报价”（会在你平时的浏览器里打开），或者用 Steam 手机 App。</li>
-      <li><b>核对：你这一侧是空的（不付出任何物品），对方那一侧是你买的饰品</b>，然后接受。只收不出的报价不需要令牌确认。</li>
-      <li>回到这里点“检查库存”，程序对比下单前后的库存，自动数出收到几件。</li></ol>
+  const tip = b.protected
+    ? `<p class="note">${esc("Steam 不向外人显示交易保护中的 CS2 物品，程序在保护期这 7 天里数不出收到了几件（2026-11-23 实测）。请对照 Steam 交易记录填写收到的件数；保护期结束、进入上架时，程序会自动再核对一次库存。")}</p>`
+    : "";
+  return stepCard(3, "在 Steam 完成交易，记录收到几件", "manual", `
+    <ol class="steps-text"><li>平台不同，交易方向不同：有的是<b>卖家发报价、你接受</b>；有的是<b>你发起交易请求、卖家接受</b>（平台会帮你打开 Steam 交易页）。</li>
+      <li><b>两种都要核对：你这一侧是空的（不付出任何物品），对方那一侧是你买的${b.appid === 440 ? "钥匙" : "饰品"}</b>；按平台提示核对对方的 Steam 昵称、等级、账号年限。只收不出的交易不需要令牌确认。</li>
+      <li>在下面填好收到几件${b.protected ? "（默认按买了几件填好，只改没到的那几行）" : "，或者点“检查库存”自动数"}。</li></ol>
     <div class="note bad"><b>你这一侧只要有任何物品，一律拒绝。</b>买东西永远不需要你付出物品。</div>
+    ${tip}
     <div class="row"><button class="btn" data-open="https://steamcommunity.com/my/tradeoffers/">打开交易报价</button>
-      <button class="btn" data-act="receive-check" ${S.busy ? "disabled" : ""}>检查库存</button></div>
-    ${r && !r.auto ? `<p class="note">${esc(r.reason)}</p>` : ""}
+      <button class="btn" data-open="https://steamcommunity.com/my/tradeoffers/sent/">打开已发送的请求</button>
+      <button class="btn" data-open="https://steamcommunity.com/my/tradehistory/">打开交易记录</button>
+      ${b.protected ? "" : `<button class="btn" data-act="receive-check" ${S.busy ? "disabled" : ""}>检查库存</button>`}
+      <button class="btn ghost" data-act="receive-all">全部收到</button></div>
+    ${r && !r.auto && !r.hidden ? `<p class="note">${esc(r.reason)}</p>` : ""}
     ${r && r.auto && r.missing ? `<p class="note">还有 ${r.missing} 件没到。卖家可能还没发货，也可能是 Steam 库存接口有延迟，过几分钟再检查一次。</p>` : ""}
     ${r && r.auto && !r.missing ? `<p class="note ok">全部收到。</p>` : ""}
     ${r && r.hints && r.hints.length ? r.hints.map((h) => `<p class="small muted">Steam 显示：${esc(h)}</p>`).join("") : ""}
-    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">买了</th><th class="r">收到</th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>${b.appid === 440 ? "物品" : "饰品"}</th><th class="r">买了</th><th class="r">收到</th></tr></thead><tbody>
     ${lines.map((l) => `<tr><td class="name">${esc(l.name_zh)}</td><td class="r num">${l.bought_qty}</td>
-      <td class="r"><input type="number" min="0" max="${l.bought_qty}" step="1" value="${recMap[l.id] ?? l.bought_qty}" data-recv="${l.id}" style="width:70px"></td></tr>`).join("")}
+      <td class="r"><input type="number" min="0" max="${l.bought_qty}" step="1" value="${recMap[l.id] ?? l.bought_qty}" data-recv="${l.id}" data-bought="${l.bought_qty}" style="width:70px"></td></tr>`).join("")}
     </tbody></table></div>
-    <div class="row between"><p class="muted">数字可以手动改。确认后开始计算交易保护期。</p>
+    <div class="row between"><p class="muted">${b.protected ? "确认后开始计算交易保护期：按确认的时刻 + 7 天算，比 Steam 交易记录里每笔的“交易保护将持续至”稍晚，偏保守。" : "TF2 钥匙没有交易保护，确认后直接进入上架。"}</p>
       <button class="btn primary" data-act="receive-done">确认收货 →</button></div>`)
-    + `<div class="card flat"><p class="small"><b>永远不要点 Steam 的“撤销交易”。</b>它会撤回你 7 天内所有带保护的交易，并锁住交易和社区市场 30 天。</p></div>`;
+    + (b.protected ? `<div class="card flat"><p class="small"><b>永远不要点 Steam 的“撤销交易”。</b>它会撤回你 7 天内所有带保护的交易，并锁住交易和社区市场 30 天。</p></div>` : "");
 }
 
 // ---- 保护期 ----
@@ -411,7 +418,8 @@ function viewWait(b) {
       <button class="btn" data-act="wait-check" ${S.busy ? "disabled" : ""}>检查库存里是否已可出售</button>
       <button class="btn ghost" data-act="list-start">提前进入上架</button></div>
     ${w && w.inventory_error ? `<p class="note">${esc(w.inventory_error)}</p>` : ""}
-    ${w && w.new_items !== undefined ? `<p class="${w.all_marketable ? "note ok" : "muted"}">这批新饰品 ${w.new_items} 件，Steam 标记为可出售的 ${w.marketable} 件。${w.all_marketable ? "已经都能卖了，可以提前上架。" : ""}</p>` : ""}
+    ${w && w.new_items === 0 ? `<p class="muted">公开库存里还看不到这批饰品：Steam 不向外人显示交易保护中的物品，保护结束后才看得到。</p>` : ""}
+    ${w && w.new_items ? `<p class="${w.all_marketable ? "note ok" : "muted"}">这批新饰品 ${w.new_items} 件，Steam 标记为可出售的 ${w.marketable} 件。${w.all_marketable ? "已经都能卖了，可以提前上架。" : ""}</p>` : ""}
     <p class="small muted">保护期内价格可能下跌，这是挂刀最主要的成本。选高流动性饰品并分散购买，通常只损失一两个点。</p>`);
 }
 
@@ -421,7 +429,13 @@ function viewList(b) {
   const lines = b.lines.filter((l) => l.received_qty > 0);
   const byId = {};
   if (sg && sg.rows) sg.rows.forEach((r) => (byId[r.line_id] = r));
-  return stepCard(5, "获取 Steam 实时价，计算建议挂单价", "auto", `
+  const ic = b.inv_check;
+  const icHtml = !b.protected ? "" : !ic ? `<div class="row"><button class="btn sm" data-act="inv-verify" ${S.busy ? "disabled" : ""}>核对库存里的件数</button><span class="small muted">保护期结束后物品回到公开库存，这时能数清楚收到几件。已经挂上市场的不在库存里，所以最好在上架前核对。</span></div>`
+    : !ic.ok ? `<p class="note">保护期后核对库存没成功：${esc(ic.reason || "")} <button class="btn link" data-act="inv-verify">再试一次</button></p>`
+    : ic.mismatch ? `<div class="note"><b>库存里的件数和收货时记的不一致</b>（${esc(ic.checked_at.slice(5, 16))} 核对）：${ic.rows.filter((r) => r.seen !== r.recorded).map((r) => `${esc(r.name_zh)} 库存里 ${r.seen} 件，你记的是 ${r.recorded} 件`).join("；")}。${ic.still_protected ? `还有 ${ic.still_protected} 件仍在保护中。` : ""}已经挂上市场的不在库存里，会被少算。
+        <div class="row" style="margin-top:6px"><button class="btn sm" data-act="inv-apply">按库存更新收到件数</button><button class="btn sm ghost" data-act="inv-verify">重新核对</button></div></div>`
+    : `<p class="small muted">✓ ${esc(ic.checked_at.slice(5, 16))} 核对过库存，和收货时记的一致。</p>`;
+  return icHtml + stepCard(5, "获取 Steam 实时价，计算建议挂单价", "auto", `
       ${S.busy ? progressBar(S.busy) : ""}
       ${sg && sg.errors && sg.errors.length ? `<p class="note">${sg.errors.length} 件没取到实时价（可能被 Steam 限流），请参考 Steam 市场页自己填写。</p>` : ""}
       <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">最低挂单</th><th class="r">成交中位</th><th class="r">挂单价（可改）</th><th class="r">到手/件</th><th class="r">实际比例</th></tr></thead><tbody>
@@ -436,10 +450,13 @@ function viewList(b) {
       }).join("")}</tbody></table></div>
       <div class="row"><button class="btn sm" data-act="suggest" ${S.busy ? "disabled" : ""}>重新获取实时价</button>
       <span class="small muted">建议价 = 最低挂单价减 0.01 元；最低价明显偏高时改用成交中位价。</span></div>`)
-    + stepCard(5, "用 Steam Economy Enhancer 批量上架", "manual", `
-      <ol class="steps-text"><li>点“打开我的库存”（在你平时的浏览器里打开，那里装了 SEE），切到 Counter-Strike 2。</li>
-        <li>勾选这批饰品，用 SEE 的批量出售按钮，按上表价格或“最低价减一分”上架。想更快成交，可以直接卖给最高求购。</li>
+    + stepCard(5, "批量上架", "manual", `
+      ${b.multisell_url ? `<div class="note ok"><b>${b.lines.every((l) => l.commodity || !l.received_qty) ? "这批全是" : "这批里有"}“常规物品”（${b.appid === 440 ? "TF2 钥匙" : "武器箱、印花等"}）</b>，可以用 Steam 官方的批量上架页：一次填数量和价格，不用任何插件。
+        <div class="row" style="margin-top:6px"><button class="btn sm" data-open="${esc(b.multisell_url)}">打开 Steam 官方批量上架</button><span class="small muted">在你平时的浏览器里打开（需要已登录 Steam）。枪皮、挂件、探员不适用。</span></div></div>` : ""}
+      <ol class="steps-text"><li>点“打开我的库存”（在你平时的浏览器里打开，那里装了 SEE），切到 ${b.appid === 440 ? "Team Fortress 2" : "Counter-Strike 2"}。</li>
+        <li>勾选这批${b.appid === 440 ? "钥匙" : "饰品"}，用 SEE 的批量出售按钮，按上表价格或“最低价减一分”上架。想更快成交，可以直接卖给最高求购。</li>
         <li>挂好后回到这里，确认上表的挂单价和你实际填的一致。</li></ol>
+      <p class="small muted">经验：晚上到凌晨在线人数多，通常成交更快（不是规则）。</p>
       <div class="row between"><button class="btn" data-act="open-inventory">打开我的库存</button>
         <button class="btn primary" data-act="list-save">已全部挂好 →</button></div>`);
 }
@@ -585,15 +602,51 @@ function indexChart(pts) {
     <p class="small muted">实线：中位比例　虚线：最低比例　共 ${pts.length} 个点。数值越低，同样的现金换到的余额越多。</p>`;
 }
 
+const KIND_LABEL = { skin: "CS2 饰品", case: "CS2 武器箱", tf2key: "TF2 钥匙" };
+const KIND_SUB = {
+  skin: "从 SkinPan 取 BUFF 高流动性候选，再逐个用 Steam 人民币实时价复核（每件约 3.5 秒，避免被限流）。",
+  case: "从 BUFF / 悠悠公开接口取 40 个在售武器箱的买入价，再逐个用 Steam 实时价复核（约 3–4 分钟）。和饰品一样有 7 天交易保护。",
+  tf2key: "TF2 钥匙：Steam 实时价 + 你填的平台买入价。交易来的钥匙没有交易保护，收到就能上架。",
+};
+const scanKind = () => (S.scan && S.scan.kind) || (S.cfg && S.cfg.scan_kind) || "skin";
+
+function tf2Card(c, rows) {
+  const r = rows && rows[0];
+  return `<div class="card"><h2>TF2 钥匙</h2>
+    <p class="small muted">BUFF、悠悠的 TF2 价格要登录才能查，程序不登录，所以买入价请你在平台上看一眼填进来（填一次会记住）。只在第三方平台买：Steam 商店（Mann Co.）买的钥匙 7 天不能交易。</p>
+    <div class="row"><label class="field">平台上的买入价（元/把）<input type="number" id="tf2Buy" min="0.1" step="0.01" value="${c.tf2_key_buy_cny ?? ""}" placeholder="例如 11.50"></label>
+      <button class="btn" data-act="tf2-save" style="align-self:flex-end">保存并计算</button>
+      <button class="btn ghost" data-open="https://buff.163.com/market/tf2#game=tf2&page_num=1&search=Mann%20Co.%20Supply%20Crate%20Key" style="align-self:flex-end">打开 BUFF 看价格</button></div>
+    ${r ? `<div class="grid g4" style="margin-top:12px">
+      <div class="stat"><span>Steam 价（保守）</span><b>${yuan(r.steam_ref)}</b><span>日成交 ${(r.steam_vol_24h || 0).toLocaleString()}</span></div>
+      <div class="stat"><span>卖出到手/把</span><b>${yuan(r.net_each_cny)}</b></div>
+      <div class="stat"><span>比例（按你填的价）</span><b class="${ratioCls(r.verified_ratio)}">${r.verified_ratio ? r3(r.verified_ratio) : "—"}</b>${r.needs_price ? `<span class="ratio-meh">先填买入价</span>` : ""}</div>
+      <div class="stat"><span>海外参考价</span><b>${r.ref_buy_cny ? yuan(r.ref_buy_cny) : "—"}</b><span>${r.ref_ratio ? "比例约 " + r3(r.ref_ratio) + " · 仅供参考" : "仅供参考"}</span></div></div>
+      <div class="row between" style="margin-top:12px"><p class="small muted">没开 Steam 手机令牌满 7 天的账号，交易可能被 Steam 暂挂最多 15 天。</p>
+        <button class="btn primary" data-act="plan-from-scan" ${r.needs_price ? "disabled" : ""}>用 TF2 钥匙开新批次 →</button></div>` : `<p class="small muted" style="margin-top:8px">点右上角“扫描”取 Steam 实时价。</p>`}</div>`;
+}
+
 function pMarket() {
   const s = S.scan, c = S.cfg || {};
+  const kind = scanKind();
+  if (kind === "tf2key") {
+    return `<div class="page">
+    <div class="page-head"><div><h1>行情</h1><p class="sub">${KIND_SUB[kind]}</p></div>
+      <div class="row"><select id="scanKind" title="倒什么">${Object.entries(KIND_LABEL).map(([k, v]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${v}</option>`).join("")}</select>
+      <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "查询中…" : "扫描"}</button></div></div>
+    ${s.prog ? progressBar(s.prog) : ""}
+    ${tf2Card(c, s.rows && s.rows[0] && s.rows[0].kind === "tf2key" ? s.rows : null)}
+    ${eventsBoard(S.events, false)}
+  </div>`;
+  }
   return `<div class="page">
-    <div class="page-head"><div><h1>行情</h1><p class="sub">从 SkinPan 取 BUFF 高流动性候选，再逐个用 Steam 人民币实时价复核（每件约 3.5 秒，避免被限流）。</p></div>
-      <div class="row"><select id="scanLimit">${[[15, "约 1 分钟"], [25, "约 1.5 分钟"], [40, "约 2.5 分钟"]].map(([v, t]) => `<option value="${v}" ${Number((S.cfg && S.cfg.scan_limit) || 25) === v ? "selected" : ""}>复核 ${v} 件（${t}）</option>`).join("")}</select>
+    <div class="page-head"><div><h1>行情</h1><p class="sub">${KIND_SUB[kind]}</p></div>
+      <div class="row"><select id="scanKind" title="倒什么">${Object.entries(KIND_LABEL).map(([k, v]) => `<option value="${k}" ${k === kind ? "selected" : ""}>${v}</option>`).join("")}</select>
+      ${kind === "skin" ? `<select id="scanLimit">${[[15, "约 1 分钟"], [25, "约 1.5 分钟"], [40, "约 2.5 分钟"]].map(([v, t]) => `<option value="${v}" ${Number((S.cfg && S.cfg.scan_limit) || 25) === v ? "selected" : ""}>复核 ${v} 件（${t}）</option>`).join("")}</select>` : ""}
       <button class="btn primary" data-act="scan" ${s.running ? "disabled" : ""}>${s.running ? "扫描中…" : "扫描"}</button></div></div>
     ${indexCard()}
     ${histStatusLine(S.histStatus)}
-    <p class="small muted">当前条件：单价 ¥${c.min_price_cny}–¥${c.max_price_cny}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
+    <p class="small muted">当前条件：${kind === "case" ? `武器箱 Steam 价 ≥ ¥${c.case_min_steam ?? 2}（Steam 手续费两部分各最低 1 分，便宜的箱子到手缩水很多）` : `单价 ¥${c.min_price_cny}–¥${c.max_price_cny}`}，比例 ${c.min_ratio}–${c.max_ratio}，Steam 24h 成交 ≥ ${c.min_steam_volume_24h}。<button class="btn link" data-go="setup">修改</button></p>
     ${s.prog ? progressBar(s.prog) : ""}
     ${s.rows === null ? (s.running ? "" : `<div class="card flat empty">还没有扫描。点右上角“扫描”。</div>`) : s.rows.length === 0 ? `<div class="card flat empty">没有符合条件的饰品。可以放宽条件，或者稍后再试。</div>` : `
     ${s.rows.some((r) => r.unverified) ? `<p class="note">带 * 的饰品因为 Steam 限流没能实时复核，用的是 SkinPan 的数据（成交量为估计值），下单前请在 Steam 市场页看一眼。</p>` : ""}
@@ -1131,7 +1184,7 @@ const SETUP = [
   ["tradeurl", "复制你的交易链接", "页面最下方“第三方网站”一栏，以 https://steamcommunity.com/tradeoffer/new/?partner= 开头。", "https://steamcommunity.com/my/tradeoffers/privacy"],
   ["buff", "注册 BUFF，绑定 Steam 账号和交易链接", "官网 buff.163.com，认准域名。只通过 Steam 官方登录页授权，买家不需要提供 API Key。", "https://buff.163.com/"],
   ["apikey", "检查并作废陌生的 Steam API Key", "如果页面显示了一个不是你自己申请的 Key，立即撤销并修改密码。", "https://steamcommunity.com/dev/apikey"],
-  ["see", "安装 Steam Economy Enhancer 脚本", "装好 Tampermonkey 后打开这个链接，点“安装”。Chrome 需要在扩展详情里打开“允许用户脚本”。", "https://raw.githubusercontent.com/Nuklon/Steam-Economy-Enhancer/master/code.user.js"],
+  ["see", "安装 Steam Economy Enhancer 脚本", "装好 Tampermonkey 后打开这个链接，点“安装”。Chrome 138 以后要在 Tampermonkey 的扩展详情里打开“允许用户脚本”；还不生效就打开扩展页右上角的“开发者模式”。建议：用一个只装 Tampermonkey + SEE 的独立 Chrome 用户专门登录 Steam；可以在 Tampermonkey 里关掉这个脚本的自动更新，看过 GitHub 的改动再手动更新；不要在任何插件里填 Steam API Key；不建议用 Steam Inventory Helper（它能读所有网站的数据和 Cookie，2017 年出过监控浏览记录的事）。", "https://raw.githubusercontent.com/Nuklon/Steam-Economy-Enhancer/master/code.user.js"],
 ];
 
 function pSetup() {
@@ -1158,7 +1211,8 @@ function pSetup() {
       <div class="grid g4">${num("min_price_cny", "单件最低价（元）", 1, 1, 5000)}${num("max_price_cny", "单件最高价（元）", 1, 1, 20000)}
         ${num("min_ratio", "最低比例", 0.01, 0.3, 1)}${num("max_ratio", "最高比例", 0.01, 0.5, 1)}
         ${num("min_steam_volume_24h", "Steam 24h 成交至少", 1, 1, 10000)}${num("kinds_per_batch", "每批分散几种", 1, 1, 8)}
-        ${num("pad_percent", "余量（%）", 1, 0, 30)}${num("protection_days", "交易保护期（天）", 1, 1, 15)}</div>
+        ${num("pad_percent", "余量（%）", 1, 0, 30)}${num("protection_days", "交易保护期（天）", 1, 1, 15)}
+        ${num("case_min_steam", "武器箱最低 Steam 价（元）", 0.1, 0.1, 100)}</div>
       <p class="small muted">最低比例用来排除“比例低得可疑”的饰品，通常是 Steam 挂单价卖不掉的冷门货。</p></div>
     <div class="card"><div class="row between"><h2>IsThereAnyDeal API Key（可选）</h2>
         <span class="tag ${c.itad_key_set ? "auto" : "grey"}">${c.itad_key_set ? `已设置 · …${esc(c.itad_key_hint)}` : "未设置"}</span></div>
@@ -1288,6 +1342,11 @@ document.addEventListener("change", async (ev) => {
     if (b) b.textContent = (S.scan.selected.size ? `用选中的 ${S.scan.selected.size} 种开新批次` : "用这些结果开新批次") + " →";
   }
   if (el.id === "wishSort") { S.wishSort = el.value; return render(); }
+  if (el.id === "scanKind") {
+    S.scan.kind = el.value; S.scan.rows = null; S.scan.selected = new Set(); render();
+    api("config", { scan_kind: el.value }).then((c) => { S.cfg = c; }).catch(() => {});
+    return;
+  }
   if (el.id === "saleKind") {
     // 改类型：没改过的风险天数（留空）跟着新类型的默认值走，填过的保留
     const def = KIND_DEF[el.value] || [0, 0], old = KIND_DEF[el.dataset.kindPrev] || [0, 0];
@@ -1362,7 +1421,8 @@ const ACTIONS = {
     S.plan = null; render();
     try {
       const cands = engine === "default" && S.scan.rows && S.scan.useForPlan ? S.scan.useForPlan : undefined;
-      S.plan = await runJob(api("plan", { target, engine, candidates: cands }), (j) => {
+      const kind = cands && cands[0] && cands[0].kind ? cands[0].kind : scanKind();
+      S.plan = await runJob(api("plan", { target, engine, candidates: cands, kind }), (j) => {
         S.planBusy = { ...jobPhase(j, "复核 Steam 实时价"), progress: j.progress, total: j.total };
         paintProgress(S.planBusy);
       });
@@ -1371,7 +1431,7 @@ const ACTIONS = {
   },
   async "create-batch"() {
     const lines = S.plan.lines.filter((l) => l.qty > 0);
-    const data = await api("batch", { target: S.plan.target, lines });
+    const data = await api("batch", { target: S.plan.target, lines, kind: S.plan.kind || "skin" });
     S.plan = null; toast(`已创建第 ${data.id} 批`); refreshBatch(data);
     if (data.snapshot && !data.snapshot.ok && S.cfg && S.cfg.steamid64) toast("没能记录下单前的库存：" + data.snapshot.reason, true);
   },
@@ -1528,7 +1588,8 @@ const ACTIONS = {
   },
   async "open-inventory"() {
     const sid = S.cfg && S.cfg.steamid64;
-    openUrl(sid ? `https://steamcommunity.com/profiles/${sid}/inventory/#730` : "https://steamcommunity.com/my/inventory/#730");
+    const app = (S.batch && S.batch.appid) || 730;
+    openUrl(sid ? `https://steamcommunity.com/profiles/${sid}/inventory/#${app}` : `https://steamcommunity.com/my/inventory/#${app}`);
   },
   async "list-save"() {
     const prices = {};
@@ -1560,16 +1621,29 @@ const ACTIONS = {
     await saveSales(true);
   },
   async scan() {
-    const limit = Number($("#scanLimit").value);
-    if (S.cfg) S.cfg.scan_limit = limit;  // 后台也会记住，下次打开仍是这个件数
-    S.scan.running = true; S.scan.prog = { label: "读取 SkinPan 候选", progress: 0, total: 0 }; S.scan.selected = new Set(); render();
+    const kind = scanKind();
+    const limit = $("#scanLimit") ? Number($("#scanLimit").value) : undefined;
+    if (S.cfg && limit) S.cfg.scan_limit = limit;  // 后台也会记住，下次打开仍是这个件数
+    S.scan.running = true; S.scan.prog = { label: kind === "skin" ? "读取 SkinPan 候选" : kind === "case" ? "查武器箱平台价" : "查 Steam 实时价", progress: 0, total: 0 }; S.scan.selected = new Set(); render();
     try {
-      S.scan.rows = await runJob(api("scan", { limit }), (j) => {
+      S.scan.rows = await runJob(api("scan", { limit, kind }), (j) => {
         S.scan.prog = { ...jobPhase(j, "复核 Steam 实时价"), progress: j.progress, total: j.total };
         if (S.page === "market") paintProgress(S.scan.prog);
       });
-      toast(`扫描完成，${S.scan.rows.length} 件符合条件`);
+      if (kind !== "tf2key") toast(`扫描完成，${S.scan.rows.length} 件符合条件`);
     } finally { S.scan.running = false; S.scan.prog = null; if (S.page === "market") render(); }
+  },
+  async "receive-all"() { document.querySelectorAll("[data-recv]").forEach((i) => (i.value = i.dataset.bought)); },
+  async "inv-verify"() {
+    S.busy = { label: "核对库存" }; render();
+    try { await runJob(api(`batch/${S.batch.id}/inventory/verify`, {})); refreshBatch(await api(`batch/${S.batch.id}`)); }
+    finally { S.busy = false; render(); }
+  },
+  async "inv-apply"() { refreshBatch(await api(`batch/${S.batch.id}/inventory/apply`, {})); toast("已按库存更新收到件数"); },
+  async "tf2-save"() {
+    const v = $("#tf2Buy").value;
+    S.cfg = await api("config", { tf2_key_buy_cny: v === "" ? null : Number(v) });
+    await ACTIONS.scan();
   },
   async "plan-from-scan"() {
     if (S.batch) throw new Error(`第 ${S.batch.id} 批还没完成，先完成或取消它再开新批次`);

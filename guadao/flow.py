@@ -14,7 +14,7 @@ import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
-from . import fees, ledger, market, ui
+from . import fees, kinds, ledger, market, ui
 from .log import log
 from .net import FetchError
 from . import paths
@@ -41,14 +41,60 @@ def _row(r) -> dict[str, Any]:
 
 # ======================= 行情 =======================
 
+def _inventory(sid: str, kind: str | None) -> list[dict[str, Any]]:
+    """按这批的类型读公开库存。CS2 照旧调用 market.inventory(sid)（测试里替换的就是它）。"""
+    appid = kinds.get(kind)["appid"]
+    return market.inventory(sid) if appid == 730 else market.inventory(sid, appid)
+
+
+def _overview(name: str, kind: str | None) -> dict[str, Any]:
+    appid = kinds.get(kind)["appid"]
+    return market.steam_overview(name) if appid == 730 else market.steam_overview(name, appid)
+
+
+def scan_tf2(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """TF2 钥匙只有一种：Steam 实时价（公开接口）+ 你填的国内平台买入价 + 海外公开参考价。"""
+    name = kinds.TF2_KEY
+    ov = market.steam_overview(name, 440)
+    prices = [p for p in (ov["low"], ov["median"]) if p]
+    if not prices:
+        raise FlowError("Steam 这次没有返回 TF2 钥匙的价格，稍后再试")
+    ref = min(prices)
+    net = fees.net_from_price(round(ref * 100)) / 100
+    buy = cfg.get("tf2_key_buy_cny")
+    usd = market.tf2_key_reference_usd()
+    ref_cny = round(usd * market.fx_usd_cny(), 2) if usd else None
+    row = {"name": name, "name_zh": "TF2 钥匙（Mann Co. Supply Crate Key）", "market": cfg.get("buy_market", "buff163"),
+           "kind": "tf2key", "buy_cny": buy, "steam_low_cny": ov["low"], "steam_median_cny": ov["median"],
+           "steam_ref": ref, "steam_vol_24h": ov["volume"], "net_each_cny": net,
+           "verified_ratio": round(buy / net, 4) if buy else None, "ref_buy_cny": ref_cny,
+           "ref_ratio": round(ref_cny / net, 4) if ref_cny else None, "needs_price": not buy,
+           "unverified": False, "trend_change": 0.0, "trend_sigma7": None, "hist": None, "notes": [],
+           "skinpan_steam_cny": ref, "skinpan_ratio": round(buy / net, 4) if buy else 0.0, "volume": float(ov["volume"] or 0),
+           "liquidity": "",
+           "buff_url": market.buff_url(name, 440), "youpin_url": None, "steam_url": market.steam_listing_url(name, 440)}
+    log.info("TF2 钥匙：Steam ¥%s（日成交 %s），到手 ¥%.2f，买入价 %s，海外参考 %s", ref, ov["volume"], net, buy, ref_cny)
+    return [row]
+
+
 def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
          progress: Callable[[int, int, str], None] | None = None, enough: int | None = None,
-         target_net: float | None = None) -> list[dict[str, Any]]:
+         target_net: float | None = None, kind: str | None = None) -> list[dict[str, Any]]:
     cfg = cfg or load_config()
+    kind = kinds.norm(kind or cfg.get("scan_kind"))
+    if kind == "tf2key":
+        return scan_tf2(cfg)
     limit = int(limit or cfg.get("scan_limit") or 25)
-    log.info("扫描开始：平台 %s，单价 ¥%s–¥%s，复核 %d 件%s", cfg.get("buy_market"), cfg["min_price_cny"],
-             cfg["max_price_cny"], limit, f"，凑够 {enough} 件即停" if enough else "")
-    cands = market.skinpan_candidates(cfg)
+    log.info("扫描开始（%s）：平台 %s，单价 ¥%s–¥%s，复核 %d 件%s", kinds.get(kind)["label"], cfg.get("buy_market"),
+             cfg["min_price_cny"], cfg["max_price_cny"], limit, f"，凑够 {enough} 件即停" if enough else "")
+    if kind == "case":
+        def qcb(i: int, n: int, name: str) -> None:
+            if progress:
+                progress(i, n, f"查平台价{PHASE_SEP}{name}")
+        cands = market.case_candidates(cfg, qcb)
+        limit = max(limit, len(cands))  # 武器箱一共才几十种，全部复核
+    else:
+        cands = market.skinpan_candidates(cfg)
 
     def cb(i: int, n: int, c: market.Candidate, note: str = "") -> None:
         if progress:
@@ -57,14 +103,20 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
     checked: list[market.Candidate] = []
     good = market.verify(cands, cfg, limit=limit, progress=cb, exclude=blacklist_names(), enough=enough,
                          target_net=target_net, checked_out=checked)
-    try:
-        from . import history  # history 依赖 flow，放在函数里导入
-        history.record_prices(checked)
-    except Exception:
-        log.exception("记录价格快照失败")
-    # 挂刀指数只用 Steam 实时复核过的比例：限流时降级用的 SkinPan 数据偏乐观，会把“好时机”的判断带偏
+    if kind == "case":
+        floor = float(cfg.get("case_min_steam") or 2.0)
+        good = [c for c in good if min(p for p in (c.steam_low_cny, c.steam_median_cny) if p) >= floor]
+    else:
+        try:
+            from . import history  # history 依赖 flow，放在函数里导入
+            history.record_prices(checked)
+        except Exception:
+            log.exception("记录价格快照失败")
+    # 挂刀指数只用 Steam 实时复核过的饰品比例（武器箱、TF2 钥匙不混进来）
     verified = [c.verified_ratio for c in good if c.verified_ratio and "未复核" not in c.notes]
-    if len(verified) >= MIN_INDEX_SAMPLES:
+    if kind != "skin":
+        pass
+    elif len(verified) >= MIN_INDEX_SAMPLES:
         with _db_lock:
             ledger.record_index(_con(), verified, "skinpan+steam")
         log.info("挂刀指数记一个点（我的筛选）：%d 件复核通过的饰品", len(verified))
@@ -74,6 +126,7 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
     out = []
     for c in good:
         d = c.to_dict()
+        d["kind"] = kind
         d["unverified"] = "未复核" in c.notes
         d["steam_ref"] = min(p for p in (c.steam_low_cny, c.steam_median_cny) if p)
         d["buff_url"] = market.buff_url(c.name)
@@ -81,7 +134,7 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
         d["steam_url"] = market.steam_listing_url(c.name)
         try:
             from . import history
-            d["hist"] = history.stats(c.name)  # 有价格历史时：90 天波动、30 天走势（阶段 3a 只展示，不参与排序）
+            d["hist"] = history.stats(c.name) if kind == "skin" else None  # 有价格历史时：90 天波动、30 天走势
         except Exception:
             d["hist"] = None
         out.append(d)
@@ -97,14 +150,20 @@ def _candidate_from_dict(d: dict[str, Any]) -> market.Candidate:
 
 
 def make_plan(target: float, engine: str = "default", candidates: list[dict[str, Any]] | None = None,
-              progress: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
+              progress: Callable[[int, int, str], None] | None = None, kind: str | None = None) -> dict[str, Any]:
     if target <= 0:
         raise FlowError("目标余额要大于 0")
     cfg = load_config()
+    kind = kinds.norm(kind or (candidates[0].get("kind") if candidates else None) or cfg.get("scan_kind"))
+    appid = kinds.get(kind)["appid"]
     notes: list[str] = []
     lines: list[dict[str, Any]] = []
-    used_engine = engine
-    if engine == "hangdao":
+    used_engine = engine if kind == "skin" else "default"  # hangdao 引擎只会选饰品
+    if kind == "tf2key":
+        candidates = candidates or scan(cfg, kind="tf2key")
+        if not candidates or candidates[0].get("needs_price"):
+            raise FlowError("先在行情页填上 TF2 钥匙在买入平台上的价格（BUFF/悠悠要登录才能查，程序不登录），再生成清单。")
+    if used_engine == "hangdao":
         from .engines import EngineUnavailable, hangdao_plan
         try:
             lines, notes = hangdao_plan(target, cfg)
@@ -116,7 +175,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             # 生成清单时，通过筛选的饰品凑够每批种类数的 2 倍就够挑了，不必复核满
             # 通过筛选的饰品凑够“目标到手 ×1.5 的可买容量”且至少每批种类数 ×2 件就停
             candidates = scan(cfg, progress=progress, enough=max(4, int(cfg.get("kinds_per_batch", 4)) * 2),
-                              target_net=target * (1 + cfg.get("pad_percent", 8) / 100))
+                              target_net=target * (1 + cfg.get("pad_percent", 8) / 100), kind=kind)
         banned = blacklist_names()
         good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
         good, demoted = rank_by_track(good)
@@ -134,8 +193,10 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             l["unverified"] = l["name"] in unv
         if unv & {l["name"] for l in lines}:
             notes.append("带 * 的饰品因为 Steam 限流没能实时复核，下单前请在 Steam 市场页看一眼。")
-        if cfg.get("buy_market", "buff163") in market.LIVE_SOURCES:
+        if kind != "tf2key" and cfg.get("buy_market", "buff163") in market.LIVE_SOURCES:
             notes += apply_live_quotes(lines, cfg, progress)
+        if kind == "tf2key":
+            notes += tf2_notes(lines)
     # 不管用哪个引擎，最后都按黑名单过滤一遍（hangdao 引擎自己不知道黑名单）
     banned = blacklist_names()
     dropped = [l.get("name_zh") or l["name"] for l in lines if l["name"] in banned]
@@ -144,12 +205,13 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         notes.append("已跳过黑名单里的饰品：" + "、".join(dropped) + "。清单可能凑不满目标，可以调大件数或重新生成。")
     market.marketplace_ids()  # 后台任务里，可以等商品 ID 表
     for l in lines:
-        l["buff_url"] = market.buff_url(l["name"])
-        l["youpin_url"] = market.youpin_url(l["name"])
+        l["buff_url"] = market.buff_url(l["name"], appid)
+        l["youpin_url"] = market.youpin_url(l["name"], appid)
     t = totals(lines)
     try:
         from . import events  # events 依赖 flow，放在函数里导入
-        chk = events.check_start(datetime.now().date(), int(cfg.get("protection_days") or 7))
+        chk = events.check_start(datetime.now().date(),
+                                 int(cfg.get("protection_days") or 7) if kinds.get(kind)["protected"] else 0)
         if chk["risks"]:
             names = "、".join(f"{r['name']}（{r['kind_zh']}）" for r in chk["risks"])
             notes.insert(0, f"⚠ 今天开始这批，预计 {chk['sell_from'][5:]}–{chk['sell_to'][5:]} 卖出，正好碰上{names}的风险期，"
@@ -168,7 +230,25 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
                         "可以删掉一些件数，或者在设置里调低单件最高价。")
     log.info("购物清单：目标 ¥%.0f，引擎 %s，%d 种饰品，现金 ¥%.2f → 到手 ¥%.2f（比例 %s）%s", target, used_engine,
              len(lines), t["cash"], t["net"], t.get("ratio"), "，" + "；".join(notes) if notes else "")
-    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t, "split": split}
+    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t, "split": split,
+            "kind": kind}
+
+
+def tf2_notes(lines: list[dict[str, Any]]) -> list[str]:
+    """TF2 钥匙的提醒：和最近的 CS2 饰品比例比一比；交易暂挂；只从第三方平台买。"""
+    out = ["TF2 钥匙没有交易保护，收到就能上架。只在第三方平台买：Steam 商店（Mann Co.）买的钥匙 7 天不能交易。",
+           "如果你的账号开 Steam 手机令牌还不满 7 天，交易可能被 Steam 暂挂最多 15 天。"]
+    if not lines or not lines[0].get("ratio"):
+        return out
+    r = lines[0]["ratio"]
+    try:
+        row = _con().execute("SELECT best FROM market_index WHERE best IS NOT NULL ORDER BY ts DESC LIMIT 1").fetchone()
+    except Exception:
+        row = None
+    if row and row["best"] and r > row["best"] + 0.05:
+        out.insert(0, f"⚠ TF2 钥匙比例 {r:.3f}，比最近一次 CS2 饰品扫描的最好比例 {row['best']:.3f} 差 {r - row['best']:.3f}："
+                      "同样的钱换到的余额更少，好处是不用等 7 天、卖得快。")
+    return out
 
 
 SPLIT_BUFFER_DAYS = 2  # 和 wish.BUFFER_DAYS 一致：下单、收货、上架、成交的零碎时间
@@ -239,15 +319,18 @@ def totals(lines: list[dict[str, Any]]) -> dict[str, Any]:
 
 # ======================= 批次 =======================
 
-def create_batch(target: float, lines: list[dict[str, Any]]) -> dict[str, Any]:
+def create_batch(target: float, lines: list[dict[str, Any]], kind: str | None = None) -> dict[str, Any]:
     lines = [l for l in lines if int(l.get("qty") or 0) > 0]
     if not lines:
         raise FlowError("购物清单是空的")
+    kind = kinds.norm(kind)
+    if kind != "tf2key" and any(l["name"] == kinds.TF2_KEY for l in lines):
+        kind = "tf2key"
     with _db_lock:
         con = _con()
         if ledger.active_batch(con):
             raise FlowError("还有一批没完成。先完成或取消当前这批，再开始新的。")
-        bid = ledger.new_batch(con, target, lines)
+        bid = ledger.new_batch(con, target, lines, kind)
     snap = snapshot_inventory(bid)
     d = get_batch(bid)
     d["snapshot"] = snap
@@ -260,14 +343,24 @@ def get_batch(bid: int) -> dict[str, Any]:
     if b is None:
         raise FlowError(f"找不到第 {bid} 批")
     lines = []
+    kind = kinds.norm(b["kind"] if "kind" in b.keys() else None)
+    k = kinds.get(kind)
     for l in ledger.batch_lines(con, bid):
         d = _row(l)
-        d["buff_url"] = market.buff_url(l["name"])
-        d["youpin_url"] = market.youpin_url(l["name"])
-        d["steam_url"] = market.steam_listing_url(l["name"])
+        d["buff_url"] = market.buff_url(l["name"], k["appid"])
+        d["youpin_url"] = market.youpin_url(l["name"], k["appid"])
+        d["steam_url"] = market.steam_listing_url(l["name"], k["appid"])
+        d["commodity"] = kinds.is_commodity(l["name"], k["appid"])
         lines.append(d)
     d = _row(b)
     d.pop("inv_before", None)
+    d["kind"], d["kind_label"], d["appid"], d["protected"] = kind, k["label"], k["appid"], k["protected"]
+    try:
+        d["inv_check"] = json.loads(b["inv_check"]) if b["inv_check"] else None
+    except ValueError:
+        d["inv_check"] = None
+    comm = [(l["name"], l["received_qty"]) for l in lines if l["commodity"] and (l["received_qty"] or 0) > 0]
+    d["multisell_url"] = market.multisell_url(comm, k["appid"]) if comm else None
     d["has_inventory_snapshot"] = bool(b["inv_before"])
     d["status_zh"] = ledger.STATUS_ZH.get(b["status"], b["status"])
     d["lines"] = lines
@@ -341,7 +434,8 @@ def snapshot_inventory(bid: int) -> dict[str, Any]:
     if not sid:
         return {"ok": False, "reason": "没有填写 Steam 个人资料链接，收货时改为手动确认。"}
     try:
-        inv = market.inventory(sid)
+        b = ledger.get_batch(_con(), bid)
+        inv = _inventory(sid, b["kind"] if b is not None else None)
     except FetchError as exc:
         return {"ok": False, "reason": str(exc)}
     with _db_lock:
@@ -398,11 +492,18 @@ def _new_assets(b) -> list[dict[str, Any]] | None:
     if not sid or not b["inv_before"]:
         return None
     before = set(json.loads(b["inv_before"]))
-    return [i for i in market.inventory(sid) if i["assetid"] not in before]
+    return [i for i in _inventory(sid, b["kind"]) if i["assetid"] not in before]
+
+
+PROTECTED_HIDDEN = ("Steam 不向外人显示交易保护中的 CS2 物品（2026-11-23 实测：公开库存里一件都看不到），"
+                    "所以程序在保护期这 7 天里数不出收到了几件。请对照 Steam 交易记录手动填写；"
+                    "保护期结束后程序会自动再核对一次库存。")
 
 
 def check_receipt(bid: int) -> dict[str, Any]:
     con, b = _require(bid, "receive")
+    if kinds.get(b["kind"])["protected"]:
+        return {"auto": False, "hidden": True, "reason": PROTECTED_HIDDEN, "rows": []}
     try:
         new = _new_assets(b)
     except FetchError as exc:
@@ -435,9 +536,73 @@ def mark_received(bid: int, received: dict[int, int] | None = None) -> dict[str,
                 q = max(0, min(int(received[l["id"]]), l["bought_qty"]))
             ledger.update_line(con, l["id"], received_qty=q)
         received_at = ledger.now()
+        b = ledger.get_batch(con, bid)
+        if not kinds.get(b["kind"])["protected"]:
+            # TF2 钥匙没有交易保护：收到就能上架，跳过等待
+            ledger.set_status(con, bid, "list", received_at=received_at, unlock_at=received_at)
+            return get_batch(bid)
+        # 按“确认收货的时刻 + 保护期”算，比每笔交易实际的保护结束（交易时刻 + 7 天）稍晚：偏保守，不会提前提醒
         unlock = ledger.unlock_time(received_at, int(cfg.get("protection_days", 7)))
         ledger.set_status(con, bid, "wait", received_at=received_at, unlock_at=unlock)
     ui.make_ics(bid, unlock, f"挂刀第 {bid} 批可以上架了", "打开挂刀助手，继续：上架 → 手机确认 → 记录成交。")
+    return get_batch(bid)
+
+
+# ---------- 保护期结束后核对库存 ----------
+
+def verify_inventory(bid: int) -> dict[str, Any] | None:
+    """保护期结束后，物品回到公开库存的常规分区，这时才能数清楚：和收货时手动填的件数对比，结果存进批次。
+    已经挂到市场上的饰品不在库存里，所以要在上架之前核对（进入上架步骤时自动做一次）。"""
+    con = _con()
+    b = ledger.get_batch(con, bid)
+    if b is None or b["status"] not in ("list", "wait"):
+        return None
+    try:
+        new = _new_assets(b)
+    except FetchError as exc:
+        res = {"ok": False, "reason": str(exc), "checked_at": ledger.now()}
+        new = None
+    else:
+        res = None
+    if new is None and res is None:
+        res = {"ok": False, "reason": "没有下单前的库存快照，无法核对。", "checked_at": ledger.now()}
+    if res is None:
+        seen: dict[str, int] = {}
+        for i in new:
+            seen[i["name"]] = seen.get(i["name"], 0) + 1
+        rows = []
+        for l in ledger.batch_lines(con, bid):
+            if (l["bought_qty"] or 0) <= 0:
+                continue
+            got = min(seen.get(l["name"], 0), l["bought_qty"])
+            rows.append({"line_id": l["id"], "name_zh": l["name_zh"] or l["name"], "recorded": l["received_qty"] or 0,
+                         "seen": got, "protected_left": sum(1 for i in new if i["name"] == l["name"] and i.get("protected"))})
+        mism = [r for r in rows if r["seen"] != r["recorded"]]
+        res = {"ok": True, "checked_at": ledger.now(), "rows": rows, "mismatch": bool(mism),
+               "still_protected": sum(r["protected_left"] for r in rows)}
+    with _db_lock:
+        con = _con()
+        con.execute("UPDATE batches SET inv_check=? WHERE id=?", (json.dumps(res, ensure_ascii=False), bid))
+        con.commit()
+    log.info("第 %d 批保护期后核对库存：%s", bid, "不一致" if res.get("mismatch") else ("一致" if res.get("ok") else res.get("reason")))
+    return res
+
+
+def apply_inventory_counts(bid: int) -> dict[str, Any]:
+    """按保护期后核对到的库存件数更新“收到”。"""
+    with _db_lock:
+        con, b = _require(bid, "list")
+        chk = json.loads(b["inv_check"]) if b["inv_check"] else None
+        if not chk or not chk.get("ok"):
+            raise FlowError("还没有核对过库存")
+        ids = {l["id"] for l in ledger.batch_lines(con, bid)}
+        for r in chk["rows"]:
+            if r["line_id"] in ids:
+                ledger.update_line(con, r["line_id"], received_qty=int(r["seen"]))
+        chk["mismatch"] = False
+        chk["applied"] = True
+        con.execute("UPDATE batches SET inv_check=? WHERE id=?", (json.dumps(chk, ensure_ascii=False), bid))
+        con.commit()
     return get_batch(bid)
 
 
@@ -492,14 +657,14 @@ def check_unlocks() -> list[int]:
 # ---------- 上架 ----------
 
 def list_suggestions(bid: int, progress: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
-    con, _ = _require(bid, "list")
+    con, b = _require(bid, "list")
     lines = [l for l in ledger.batch_lines(con, bid) if (l["received_qty"] or 0) > 0]
     rows, errors = [], []
     for i, l in enumerate(lines, 1):
         if progress:
             progress(i, len(lines), l["name_zh"] or l["name"])
         try:
-            ov = market.steam_overview(l["name"])
+            ov = _overview(l["name"], b["kind"])
         except FetchError as exc:
             errors.append(str(exc))
             rows.append({"line_id": l["id"], "name_zh": l["name_zh"], "qty": l["received_qty"],
@@ -634,7 +799,7 @@ def listing_watch(bid: int) -> dict[str, Any]:
         row: dict[str, Any] = {"line_id": l["id"], "name": l["name"], "name_zh": l["name_zh"],
                                "list_price": l["list_price_each"], "unsold": rec - sold}
         try:
-            ov = market.steam_overview(l["name"])
+            ov = _overview(l["name"], b["kind"])
             row.update(low=ov["low"], median=ov["median"], volume=ov["volume"])
             row["undercut"] = bool(ov["low"] and ov["low"] + 0.005 < l["list_price_each"])
         except FetchError as exc:
@@ -1081,17 +1246,19 @@ def get_config() -> dict[str, Any]:
 
 NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_price_cny": float,
            "min_steam_volume_24h": int, "kinds_per_batch": int, "scan_limit": int, "pad_percent": int, "protection_days": int,
-           "auto_scan_hours": float, "alert_below": float, "wallet_cny": float}
+           "auto_scan_hours": float, "alert_below": float, "wallet_cny": float, "case_min_steam": float,
+           "tf2_key_buy_cny": float}
 
 
 FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
             "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种", "scan_limit": "复核件数",
             "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
-            "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额"}
+            "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额", "case_min_steam": "武器箱最低 Steam 价",
+            "tf2_key_buy_cny": "TF2 钥匙买入价"}
 LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
           "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10), "scan_limit": (5, 60),
           "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2),
-          "wallet_cny": (0, 100000)}
+          "wallet_cny": (0, 100000), "case_min_steam": (0.1, 1000), "tf2_key_buy_cny": (0.1, 1000)}
 BUY_MARKETS = {"buff163", "youpin", "c5game"}
 
 
@@ -1120,7 +1287,13 @@ def update_config(patch: dict[str, Any]) -> dict[str, Any]:
 
 def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
     for k, v in patch.items():
-        if k in NUMERIC:
+        if k == "tf2_key_buy_cny" and v in (None, ""):
+            cfg[k] = None
+        elif k == "scan_kind":
+            if v not in kinds.KINDS:
+                raise FlowError("不认识的类型")
+            cfg[k] = v
+        elif k in NUMERIC:
             name = FIELD_ZH.get(k, k)
             try:
                 x = float(v)

@@ -82,8 +82,8 @@ class ServerTests(unittest.TestCase):
             self.fake.give(l["name"], l["qty"])
         st = self.job(f"batch/{bid}/receive/check")
         self.assertEqual(st["state"], "done")
-        self.assertEqual(st["result"]["missing"], 0)
-        rec = {str(r["line_id"]): r["received"] for r in st["result"]["rows"]}
+        self.assertTrue(st["result"]["hidden"])  # CS2 保护期内公开库存看不到，手动填写
+        rec = {str(l["id"]): l["qty"] for l in b["lines"]}
         self.assertEqual(self.call(f"batch/{bid}/receive/done", {"received": rec})[1]["data"]["status"], "wait")
         self.assertEqual(self.call(f"batch/{bid}/list/start", {})[1]["data"]["status"], "list")
         st = self.job(f"batch/{bid}/list/suggest")

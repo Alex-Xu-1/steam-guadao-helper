@@ -200,6 +200,8 @@ def connect() -> sqlite3.Connection:
 
 MIGRATIONS = {
     "lines": {"sold_price_each": "REAL"},
+    # v0.10：这批倒的是什么（skin/case/tf2key）；保护期结束时核对库存的结果（JSON）
+    "batches": {"kind": "TEXT DEFAULT 'skin'", "inv_check": "TEXT"},
     # v0.7 活动日历：类型（sale/major/update/holiday/other）和风险窗口（开始前、结束后各几天）
     "sale_calendar": {"kind": "TEXT DEFAULT 'sale'", "risk_before": "INTEGER", "risk_after": "INTEGER"},
     # 愿望单 v0.4：史低（ITAD）、提醒、评测、在线人数、已购买
@@ -233,9 +235,9 @@ def log(con: sqlite3.Connection, batch_id: int | None, kind: str, detail: str = 
 
 # ---------- batches ----------
 
-def new_batch(con: sqlite3.Connection, target: float, lines: Iterable[dict[str, Any]]) -> int:
+def new_batch(con: sqlite3.Connection, target: float, lines: Iterable[dict[str, Any]], kind: str = "skin") -> int:
     lines = list(lines)
-    cur = con.execute("INSERT INTO batches(created_at,target_cny,status) VALUES (?,?,?)", (now(), target, "buy"))
+    cur = con.execute("INSERT INTO batches(created_at,target_cny,status,kind) VALUES (?,?,?,?)", (now(), target, "buy", kind))
     bid = int(cur.lastrowid)
     for l in lines:
         con.execute(

@@ -32,6 +32,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "kinds_per_batch": 4,
     # 每次扫描复核几件（行情页的下拉框，选了就记住）
     "scan_limit": 25,
+    # v0.10 倒什么：skin（CS2 饰品）/ case（CS2 武器箱）/ tf2key（TF2 钥匙）
+    "scan_kind": "skin",
+    # 武器箱 Steam 价低于这个数就不考虑（Steam 手续费两部分各最低 1 分，便宜的箱子到手缩水很多）
+    "case_min_steam": 2.0,
+    # TF2 钥匙在国内平台的买入价（BUFF/悠悠要登录才能查，程序不登录，由你填）
+    "tf2_key_buy_cny": None,
     "pad_percent": 8,
     # 交易保护期（天）
     "protection_days": 7,

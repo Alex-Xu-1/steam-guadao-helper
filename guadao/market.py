@@ -124,7 +124,9 @@ def marketplace_ids(block: bool = True) -> dict[str, dict[str, Any]]:
     return _ids_cache or {}
 
 
-def buff_url(name: str) -> str:
+def buff_url(name: str, appid: int = 730) -> str:
+    if appid == 440:
+        return "https://buff.163.com/market/tf2#game=tf2&page_num=1&search=" + urllib.parse.quote(name)
     # 打开页面时不能等 8.6MB 的表下载：没加载好就先给 BUFF 搜索链接
     gid = (marketplace_ids(block=False).get(name) or {}).get("buff163_goods_id")
     if gid:
@@ -132,13 +134,23 @@ def buff_url(name: str) -> str:
     return "https://buff.163.com/market/csgo#game=csgo&page_num=1&search=" + urllib.parse.quote(name)
 
 
-def youpin_url(name: str) -> str | None:
+def youpin_url(name: str, appid: int = 730) -> str | None:
+    if appid != 730:
+        return None
     yid = (marketplace_ids(block=False).get(name) or {}).get("youpin_id")
     return f"https://www.youpin898.com/goodInfo?id={yid}" if yid else None
 
 
-def steam_listing_url(name: str) -> str:
-    return "https://steamcommunity.com/market/listings/730/" + urllib.parse.quote(name)
+def steam_listing_url(name: str, appid: int = 730) -> str:
+    return f"https://steamcommunity.com/market/listings/{appid}/" + urllib.parse.quote(name)
+
+
+def multisell_url(items: list[tuple[str, int]], appid: int = 730) -> str:
+    """Steam 官方批量上架页（只适用于“常规物品”：武器箱、印花、TF2 钥匙等）。在你平时的浏览器里打开，程序不登录。"""
+    q = [("appid", appid), ("contextid", 2)]
+    for name, qty in items:
+        q += [("items[]", name), ("qty[]", qty)]
+    return "https://steamcommunity.com/market/multisell?" + urllib.parse.urlencode(q)
 
 
 # ---------- SkinPan 候选 ----------
@@ -216,8 +228,8 @@ def skinpan_candidates(cfg: dict[str, Any], pages: int = 2, size: int = 100) -> 
 
 # ---------- Steam 复核 ----------
 
-def steam_overview(name: str) -> dict[str, Any]:
-    url = STEAM_OVERVIEW + "?" + urllib.parse.urlencode({"appid": 730, "currency": 23, "market_hash_name": name})
+def steam_overview(name: str, appid: int = 730) -> dict[str, Any]:
+    url = STEAM_OVERVIEW + "?" + urllib.parse.urlencode({"appid": appid, "currency": 23, "market_hash_name": name})
     # 不在这里重试：遇到 429 由 verify() 统一冷却，避免每件都各等一遍
     data = get_json(url, cache_seconds=20 * 60, min_interval=STEAM_INTERVAL, retries=0)
     if not data or not data.get("success"):
@@ -453,6 +465,47 @@ def fetch_price_history(name: str) -> list[dict[str, Any]]:
             raise FetchError(f"饰品页没有价格历史数据（可能被限流）：{name}", status=200, kind="ratelimit")
         raise FetchError(f"饰品页里没有找到价格历史：{name}", kind="badjson")
     return pts
+
+
+# ---------- v0.10：武器箱、TF2 钥匙 ----------
+
+CLOVER_KEY_API = "https://api.clover.tf/exchange/key-prices"
+
+
+def tf2_key_reference_usd() -> float | None:
+    """海外公开的 TF2 钥匙参考价（美元，Clover 的买入价）。只作参考：国内平台价要登录才能查，程序不登录。"""
+    try:
+        data = get_json(CLOVER_KEY_API, cache_seconds=3600, min_interval=1.0, retries=1)
+        v = float(data.get("buy_price"))
+        return v if 0.5 < v < 10 else None
+    except (FetchError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def case_names() -> list[str]:
+    """CS2 武器箱名单：直接从饰品商品 ID 表里取名字以 " Case" 结尾的（2026-11-23 共 40 个），不用手写名单。"""
+    return sorted(n for n in marketplace_ids() if n.endswith(" Case"))
+
+
+def case_candidates(cfg: dict[str, Any], progress=None) -> list[Candidate]:
+    """武器箱候选：按买入平台的公开实时价（BUFF / 悠悠）取买入价，之后由 verify() 用 Steam 实时价复核。
+    买入价太低的（Steam 价大概率低于 case_min_steam，被最低 1 分手续费吃掉太多）直接跳过，省 Steam 请求。"""
+    market = cfg.get("buy_market", "buff163")
+    src = market if market in LIVE_SOURCES else "buff163"
+    floor = float(cfg.get("case_min_steam") or 2.0) * 0.5
+    lo, hi = cfg["min_ratio"], cfg["max_ratio"]
+    out: list[Candidate] = []
+    names = case_names()
+    for i, n in enumerate(names, 1):
+        if progress:
+            progress(i, len(names), n)
+        q = live_quote(n, src)
+        if not q or q["price"] < floor:
+            continue
+        # skinpan_* 字段对武器箱没有意义：比例放在区间中间让预筛放行，Steam 价为 0（复核不到就直接丢掉，不会用假数据）
+        out.append(Candidate(name=n, name_zh=n, market=src, buy_cny=q["price"], skinpan_steam_cny=0.0,
+                             skinpan_ratio=round((lo + hi) / 2, 4), volume=0.0, liquidity="", trend_change=0.0))
+    return out
 
 
 # ---------- 购物清单 ----------
@@ -926,7 +979,7 @@ def _parse_assets(data: dict[str, Any], context: int) -> list[dict[str, Any]]:
     return items
 
 
-def _read_context(steamid: str, context: int) -> list[dict[str, Any]] | None:
+def _read_context(steamid: str, context: int, appid: int = 730) -> list[dict[str, Any]] | None:
     """读一个库存分区，自动翻页。成功返回物品列表；Steam 返回失败（401/403、null、success≠1）时返回 None；
     限流、断网时抛 FetchError。"""
     items: list[dict[str, Any]] = []
@@ -935,7 +988,7 @@ def _read_context(steamid: str, context: int) -> list[dict[str, Any]] | None:
         q = {"l": "schinese", "count": 2000}
         if start:
             q["start_assetid"] = start
-        url = f"https://steamcommunity.com/inventory/{steamid}/730/{context}?" + urllib.parse.urlencode(q)
+        url = f"https://steamcommunity.com/inventory/{steamid}/{appid}/{context}?" + urllib.parse.urlencode(q)
         try:
             data = get_json(url, min_interval=6, retries=1)
         except FetchError as exc:
@@ -955,12 +1008,20 @@ def _read_context(steamid: str, context: int) -> list[dict[str, Any]] | None:
     raise FetchError(f"库存超过 {INVENTORY_PAGES * 2000} 件，程序无法完整读取，请改为手动核对。")
 
 
-def inventory(steamid: str) -> list[dict[str, Any]]:
-    """CS2 公开库存，包括交易保护中的物品。
+def inventory(steamid: str, appid: int = 730) -> list[dict[str, Any]]:
+    """公开库存。CS2（730）读常规分区 2 和交易保护分区 16；TF2（440）只有分区 2，没有交易保护。
 
-    2025 年 7 月 Steam 上线交易保护后，保护期内的 CS2 物品放在库存 context 16，不在常规的 context 2
-    （社区开发者反馈；2026-11-23 实测 context 16 接口可用）。挂刀买来的饰品正好都在保护期内，所以两个都读。
+    注意（2026-11-23 实测）：Steam 不向未登录的访问者显示 CS2 交易保护中的物品——公开接口的分区 2、16 都返回 0 件，
+    即使账号里有刚交易来的饰品。所以 CS2 保护期内这里看不到新买的东西；保护结束后它们回到分区 2，才看得到。
     """
+    if appid != 730:
+        items = _read_context(steamid, 2, appid)
+        if items is None:
+            if not inventory_public(steamid):
+                raise FetchError("读取库存失败：Steam 不允许查看这个库存。请确认 Steam 隐私设置里“库存”为“公开”"
+                                 "（不是“仅好友”），保存后过几分钟再试。", kind="forbidden")
+            items = []
+        return items
     c2 = _read_context(steamid, 2)
     # Steam 对“库存公开、只是 context 2 没有 CS2 物品”的账号也返回 401 + null，和“库存不公开”一模一样，
     # 所以失败时再读一下 Steam 社区物品库存来区分（2026-11-23 实测）。
@@ -978,5 +1039,5 @@ def inventory(steamid: str) -> list[dict[str, Any]]:
     return c2 + c16
 
 
-def inventory_url(steamid: str) -> str:
-    return f"https://steamcommunity.com/profiles/{steamid}/inventory/#730"
+def inventory_url(steamid: str, appid: int = 730) -> str:
+    return f"https://steamcommunity.com/profiles/{steamid}/inventory/#{appid}"

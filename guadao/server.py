@@ -141,12 +141,17 @@ class App:
             if body.get("limit") and limit != load_config().get("scan_limit"):
                 flow.update_config({"scan_limit": limit})  # 记住用户选的复核件数
             # 手动扫描和后台自动扫描用同一个 kind：同时只跑一个，避免两边一起请求 Steam
-            return {"job": self.jobs.start("scan", lambda p: flow.scan(limit=limit, progress=p))}
+            kind = body.get("kind")
+            if kind and kind != load_config().get("scan_kind"):
+                flow.update_config({"scan_kind": kind})  # 记住“倒什么”
+            return {"job": self.jobs.start("scan", lambda p: flow.scan(limit=limit, progress=p, kind=kind))}
         if head == "plan":
             target = float(body.get("target") or 0)
             engine = body.get("engine") or "default"
             cands = body.get("candidates")
-            return {"job": self.jobs.start(f"plan:{target}:{engine}:{bool(cands)}", lambda p: flow.make_plan(target, engine, cands, p))}
+            kind = body.get("kind")
+            return {"job": self.jobs.start(f"plan:{target}:{engine}:{bool(cands)}:{kind}",
+                                           lambda p: flow.make_plan(target, engine, cands, p, kind))}
         if head == "totals":
             return flow.totals(body.get("lines") or [])
         if head == "net":
@@ -279,7 +284,7 @@ class App:
     def route_batch(self, method: str, parts: list[str], body: dict[str, Any], query: dict[str, str]) -> Any:
         if not parts:
             if method == "POST":
-                return flow.create_batch(float(body.get("target") or 0), body.get("lines") or [])
+                return flow.create_batch(float(body.get("target") or 0), body.get("lines") or [], body.get("kind"))
             aid = flow.active_batch_id()
             return flow.get_batch(aid) if aid else None
         bid = int(parts[0])
@@ -320,6 +325,10 @@ class App:
             return flow.wait_state(bid, False)
         if action == "list/start":
             return flow.start_listing(bid)
+        if action == "inventory/verify":
+            return {"job": self.jobs.start(f"invverify:{bid}", lambda p: flow.verify_inventory(bid))}
+        if action == "inventory/apply":
+            return flow.apply_inventory_counts(bid)
         if action == "list/suggest":
             return {"job": self.jobs.start(f"suggest:{bid}", lambda p: flow.list_suggestions(bid, p))}
         if action == "list/save":
@@ -390,6 +399,16 @@ class App:
     def unlock_tick(self) -> None:
         for bid in flow.check_unlocks():
             self.notify("unlock", "挂刀助手", f"第 {bid} 批已过交易保护期，可以上架了", batch=bid)
+            # 物品刚回到公开库存、还没上架：这时核对收货件数最准（网络请求放到单独线程）
+            threading.Thread(target=self._verify_after_unlock, args=(bid,), daemon=True).start()
+
+    def _verify_after_unlock(self, bid: int) -> None:
+        try:
+            r = flow.verify_inventory(bid)
+            if r and r.get("mismatch"):
+                self.notify("unlock", "挂刀助手", f"第 {bid} 批：库存里的件数和收货时记的不一致，打开上架步骤看看", batch=bid)
+        except Exception:
+            log.exception("保护期后核对库存出错：第 %d 批", bid)
 
     def snapshot_tick(self) -> None:
         """SkinPan 每小时快照（回测用）。不碰 Steam。"""
