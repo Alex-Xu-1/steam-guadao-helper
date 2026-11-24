@@ -173,3 +173,11 @@ table.scan td.name{min-width:180px}
 /* 购买顺序表：默认固定高度、框内滚动，表头固定 */
 .order-scroll{max-height:340px;overflow-y:auto}
 .order-scroll thead th{position:sticky;top:0;background:var(--panel);z-index:1}
+
+/* v0.11 批次切换条 */
+.batch-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.btab { border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 999px; padding: 5px 12px; font-size: 13px; cursor: pointer; }
+.btab:hover { border-color: var(--accent); }
+.btab.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btab.add { border-style: dashed; }
+.btab.add.on { border-style: solid; }

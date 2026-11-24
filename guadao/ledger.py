@@ -255,6 +255,11 @@ def active_batch(con: sqlite3.Connection) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def active_batches(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    """所有没完成的批次（v0.11 起可以几批同时进行），按批次号从小到大。"""
+    return con.execute("SELECT * FROM batches WHERE status NOT IN ('done','cancelled') ORDER BY id").fetchall()
+
+
 def get_batch(con: sqlite3.Connection, bid: int) -> sqlite3.Row | None:
     return con.execute("SELECT * FROM batches WHERE id=?", (bid,)).fetchone()
 

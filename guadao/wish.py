@@ -511,7 +511,8 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
     # 优先用固定样本的市场基准：不随你的筛选条件变化，和 30 天平均比才有意义
     idx = idx_all["basket"]["stats"] if idx_all["basket"]["stats"].get("count", 0) >= 3 else idx_all["stats"]
     view = view or wishlist_view(with_advice=False)
-    active = flow.active_batch_id()
+    actives = flow.active_batch_ids()
+    active = actives[-1] if actives else None
     out: dict[str, Any] = {"sale": sale, "lead_days": lead, "protection_days": prot, "buffer_days": BUFFER_DAYS,
                            "index": idx, "need_now": view["need"],
                            "need_sale": view["need_sale"], "active_batch": active, "level": "info", "lines": []}
@@ -568,28 +569,40 @@ def advice(view: dict[str, Any] | None = None) -> dict[str, Any]:
             L.append(f"不过今天开始的话，{chk['sell_from'][5:]}–{chk['sell_to'][5:]} 卖出正好碰上"
                      + "、".join(r["name"] for r in chk["risks"]) + "的风险期，卖出价可能被压低。合适的开始日期见总览的“活动与挂刀周期”。")
     target_sale = out.get("next_sale") if (sale and sale["status"] == "ongoing") else sale
-    if active:
-        arr = batch_arrival(active, prot)
-        out["arrival"] = arr
+    if actives:
+        arrs = [batch_arrival(bid, prot) for bid in actives]
+        risk_by = {a["id"]: a["risks"] for a in ((pl or {}).get("actives") or [])}
         if target_sale:
             start = date.fromisoformat(target_sale["start_local"])
-            arr["sale"] = target_sale["name"]
-            arr["in_time"] = date.fromisoformat(arr["eta"]) <= start
-            act_risks = ((pl or {}).get("active") or {}).get("risks") or []
-            risk_tail = f"不过卖出那几天碰上{'、'.join(act_risks)}的风险期，到手可能少一些。" if act_risks else ""
-            if arr["in_time"]:
-                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}，赶得上{target_sale['name']}。{risk_tail}")
-                if view["need_sale"] > 0:
-                    rest = view["need_sale"] - arr["net"]
-                    L.append("算上这批到账，大促前的余额已经够了，不用再开新批次。" if rest <= 0
-                             else f"算上这批到账，大促前还差约 ¥{rest:.0f}，这批结束后可以再开一批。")
-            else:
-                if out["level"] == "info":
-                    out["level"] = "warn"
-                L.append(f"第 {active} 批预计 {arr['eta'][5:]} 才到账，赶不上{target_sale['name']}（{target_sale['start_local_time']} 开始）。"
-                         "想在大促里用，可以提前结束这批，或者大促期间先用钱包里已有的余额。")
+            for arr in arrs:
+                arr["sale"] = target_sale["name"]
+                arr["in_time"] = date.fromisoformat(arr["eta"]) <= start
+                act_risks = risk_by.get(arr["batch"]) or []
+                risk_tail = f"不过卖出那几天碰上{'、'.join(act_risks)}的风险期，到手可能少一些。" if act_risks else ""
+                if arr["in_time"]:
+                    L.append(f"第 {arr['batch']} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}，赶得上{target_sale['name']}。{risk_tail}")
+                else:
+                    if out["level"] == "info":
+                        out["level"] = "warn"
+                    L.append(f"第 {arr['batch']} 批预计 {arr['eta'][5:]} 才到账，赶不上{target_sale['name']}（{target_sale['start_local_time']} 开始）。"
+                             "想在大促里用，可以提前结束这批，或者大促期间先用钱包里已有的余额。")
+            ok = [a for a in arrs if a["in_time"]]
+            # 购买顺序只算赶得上大促的那几批：合并成一笔
+            out["arrival"] = ({"batch": ok[-1]["batch"], "batches": [a["batch"] for a in ok], "status": ok[-1]["status"],
+                               "eta": max(a["eta"] for a in ok), "net": round(sum(a["net"] for a in ok), 2),
+                               "sale": target_sale["name"], "in_time": True} if ok
+                              else {**arrs[-1], "in_time": False})
+            if ok and view["need_sale"] > 0:
+                rest = view["need_sale"] - out["arrival"]["net"]
+                who = "这批" if len(ok) == 1 else f"这 {len(ok)} 批"
+                L.append(f"算上{who}到账，大促前的余额已经够了，不用再开新批次。" if rest <= 0
+                         else f"算上{who}到账，大促前还差约 ¥{rest:.0f}，可以再开一批（可以和进行中的批次同时进行）。")
         else:
-            L.append(f"第 {active} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}。")
+            for arr in arrs:
+                L.append(f"第 {arr['batch']} 批预计 {arr['eta'][5:]} 左右到账约 ¥{arr['net']:.0f}。")
+            out["arrival"] = arrs[-1] if len(arrs) == 1 else {
+                "batch": arrs[-1]["batch"], "batches": [a["batch"] for a in arrs], "status": arrs[-1]["status"],
+                "eta": max(a["eta"] for a in arrs), "net": round(sum(a["net"] for a in arrs), 2)}
     out["order"] = purchase_order(view, out.get("arrival"), target_sale)
     return out
 

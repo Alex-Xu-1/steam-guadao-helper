@@ -277,6 +277,8 @@ class App:
             return {"backups": backup.list_backups(), "keep_auto": backup.KEEP_AUTO}
         if head == "advice":
             return wish.advice()
+        if head == "batches":
+            return flow.active_batches()
         if head == "batch":
             return self.route_batch(method, parts[1:], body, query)
         raise flow.FlowError(f"未知接口：{path}")
@@ -293,6 +295,8 @@ class App:
             return flow.get_batch(bid)
         if action == "cancel":
             return flow.cancel_batch(bid)
+        if action == "back" and method == "POST":
+            return flow.step_back(bid)
         if action == "end":
             return flow.end_batch_early(bid, body.get("reason", ""))
         if action == "buy":
@@ -502,13 +506,15 @@ class App:
         if not force and time.time() - self._last_watch < self.WATCH_INTERVAL:
             return []
         self._last_watch = time.time()
-        bid = flow.active_batch_id()
-        if not bid or flow.get_batch(bid)["status"] != "sell":
-            return []
-        _, msgs = flow.check_listings(bid)
-        for m in msgs:
-            self.notify("watch", "挂刀助手：挂单监控", m, batch=bid)
-        return msgs
+        out: list[str] = []
+        for bid in flow.active_batch_ids():  # v0.11 起可以几批同时在等成交
+            if flow.get_batch(bid)["status"] != "sell":
+                continue
+            _, msgs = flow.check_listings(bid)
+            for m in msgs:
+                self.notify("watch", "挂刀助手：挂单监控", m, batch=bid)
+            out += msgs
+        return out
 
     # ---------- 启动 ----------
 

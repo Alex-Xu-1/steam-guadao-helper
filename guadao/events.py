@@ -265,9 +265,8 @@ def plan(horizon: int = HORIZON) -> dict[str, Any]:
     deadline_passed = bool(deadline) and deadline < today.isoformat()
     ok_before_deadline = bool(deadline) and not deadline_passed and any(
         dd["ok"] and dd["date"] <= deadline for dd in days)
-    active = None
-    aid = flow.active_batch_id()
-    if aid:
+    actives = []  # v0.11 起可以几批同时进行，每批画一行
+    for aid in flow.active_batch_ids():
         b = flow.get_batch(aid)
         created = b["created_at"][:10]
         unlock = (b.get("unlock_at") or "")[:10] or (date.fromisoformat(created) + timedelta(days=prot + 1)).isoformat()
@@ -276,7 +275,8 @@ def plan(horizon: int = HORIZON) -> dict[str, Any]:
         for e in events:
             if e["risk_from"] <= sell_to and unlock <= e["risk_to"]:
                 risks.append(e["name"])
-        active = {"id": aid, "status": b["status"], "from": created, "unlock": unlock, "sell_to": sell_to, "risks": risks}
+        actives.append({"id": aid, "status": b["status"], "from": created, "unlock": unlock, "sell_to": sell_to, "risks": risks})
+    active = actives[-1] if actives else None
     today_check = check_start(today, prot, events)
     lines = []
     if today_check["risks"]:
@@ -296,11 +296,12 @@ def plan(horizon: int = HORIZON) -> dict[str, Any]:
     elif next_sale and not ok_before_deadline:
         lines.append(f"注意：要赶上{next_sale['name']}，最晚 {deadline[5:]} 开始，但在那之前开始的话卖出都会碰上风险期，"
                      "只能在“赶上大促”和“避开风险期”之间选一个。")
-    if active and active["risks"]:
-        lines.append(f"第 {active['id']} 批预计 {active['unlock'][5:]}–{active['sell_to'][5:]} 卖出，碰上{'、'.join(active['risks'])}的风险期。"
-                     "可以先挂高一点等一等，或者在风险期过后再上架。")
+    for act in actives:
+        if act["risks"]:
+            lines.append(f"第 {act['id']} 批预计 {act['unlock'][5:]}–{act['sell_to'][5:]} 卖出，碰上{'、'.join(act['risks'])}的风险期。"
+                         "可以先挂高一点等一等，或者在风险期过后再上架。")
     return {"today": today.isoformat(), "end": end.isoformat(), "lead_days": lead, "protection_days": prot,
             "events": [e for e in events if e["risk_from"] <= end.isoformat()], "days": days, "ranges": ranges,
             "best": best, "deadline": deadline, "deadline_passed": deadline_passed,
-            "ok_before_deadline": ok_before_deadline, "next_sale": next_sale, "active": active,
+            "ok_before_deadline": ok_before_deadline, "next_sale": next_sale, "active": active, "actives": actives,
             "today_check": today_check, "lines": lines, "tz": _time.strftime("%Z")}

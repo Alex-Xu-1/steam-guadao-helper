@@ -159,6 +159,10 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     notes: list[str] = []
     lines: list[dict[str, Any]] = []
     used_engine = engine if kind == "skin" else "default"  # hangdao 引擎只会选饰品
+    busy_names = in_other_batches(_con(), {kinds.TF2_KEY}) if kind == "tf2key" else {}
+    if busy_names:
+        raise FlowError(f"第 {busy_names[kinds.TF2_KEY]['batch']} 批的 TF2 钥匙还没卖完。两批同时有钥匙会让库存件数互相算错，"
+                        "等那批卖完（或提前结束）再开新的钥匙批次。")
     if kind == "tf2key":
         candidates = candidates or scan(cfg, kind="tf2key")
         if not candidates or candidates[0].get("needs_price"):
@@ -177,7 +181,11 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             candidates = scan(cfg, progress=progress, enough=max(4, int(cfg.get("kinds_per_batch", 4)) * 2),
                               target_net=target * (1 + cfg.get("pad_percent", 8) / 100), kind=kind)
         banned = blacklist_names()
-        good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned]
+        other = in_other_batches(_con(), {d["name"] for d in candidates})
+        if other:
+            notes.append("这些饰品在没完成的批次里还有，为了不让两批的库存件数互相算错，这次不选：" + "、".join(
+                f"{v['name_zh']}（第 {v['batch']} 批）" for v in list(other.values())[:6]) + "。")
+        good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned and d["name"] not in other]
         good, demoted = rank_by_track(good)
         lines = market.build_plan(good, target, cfg)
         extra = [l.get("name_zh") or l["name"] for l in lines if l.pop("extra", False)]
@@ -197,6 +205,16 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             notes += apply_live_quotes(lines, cfg, progress)
         if kind == "tf2key":
             notes += tf2_notes(lines)
+    if used_engine == "hangdao":  # hangdao 引擎自己不知道别的批次
+        other = in_other_batches(_con(), {l["name"] for l in lines})
+        if other:
+            lines = [l for l in lines if l["name"] not in other]
+            notes.append("这些饰品在没完成的批次里还有，已从清单里去掉：" + "、".join(
+                f"{v['name_zh']}（第 {v['batch']} 批）" for v in other.values()) + "。")
+    tr = in_transit()
+    if tr:
+        notes.append("同时进行中：" + "；".join(f"第 {x['id']} 批（{x['status_zh']}）还有约 ¥{x['net']:.0f} 没到账" for x in tr)
+                     + "。新的一批会再占用一笔现金，确认手头的钱够用。")
     # 不管用哪个引擎，最后都按黑名单过滤一遍（hangdao 引擎自己不知道黑名单）
     banned = blacklist_names()
     dropped = [l.get("name_zh") or l["name"] for l in lines if l["name"] in banned]
@@ -328,8 +346,10 @@ def create_batch(target: float, lines: list[dict[str, Any]], kind: str | None = 
         kind = "tf2key"
     with _db_lock:
         con = _con()
-        if ledger.active_batch(con):
-            raise FlowError("还有一批没完成。先完成或取消当前这批，再开始新的。")
+        busy = in_other_batches(con, {l["name"] for l in lines})
+        if busy:
+            raise FlowError("这些饰品在别的批次里还没卖完，同时放进两批会让库存件数互相算错，请先从清单里删掉：" + "、".join(
+                f"{v['name_zh']}（第 {v['batch']} 批）" for v in busy.values()))
         bid = ledger.new_batch(con, target, lines, kind)
     snap = snapshot_inventory(bid)
     d = get_batch(bid)
@@ -389,8 +409,70 @@ def carryover(con, bid: int) -> dict[str, int]:
 
 
 def active_batch_id() -> int | None:
+    """最新一批没完成的（旧接口；v0.11 起可以几批同时进行，见 active_batch_ids）。"""
     b = ledger.active_batch(_con())
     return int(b["id"]) if b else None
+
+
+def active_batch_ids() -> list[int]:
+    return [int(b["id"]) for b in ledger.active_batches(_con())]
+
+
+def active_batches() -> list[dict[str, Any]]:
+    """所有没完成的批次的摘要：切换条和总览用。"""
+    out = []
+    for bid in active_batch_ids():
+        b = get_batch(bid)
+        out.append({k: b.get(k) for k in ("id", "status", "status_zh", "target_cny", "kind", "kind_label",
+                                          "created_at", "unlock_at", "seconds_left")})
+    return out
+
+
+def in_other_batches(con, names: set[str], exclude: int | None = None) -> dict[str, dict[str, Any]]:
+    """这些饰品名里，哪些还在别的没完成的批次里（已经卖完的行不算）。
+
+    库存推算（TF2 收货自动数、保护期后核对、成交推算）按“快照之后新出现的同名物品”数，
+    两批同时有同一件饰品会互相算错，所以并行的批次不放同名饰品。
+    """
+    if not names:
+        return {}
+    q = ",".join("?" * len(names))
+    out: dict[str, dict[str, Any]] = {}
+    for r in con.execute(
+            f"SELECT l.name, l.name_zh, b.id AS bid, b.status, l.qty, l.bought_qty, l.bought_at, l.received_qty, l.sold_qty "
+            f"FROM lines l JOIN batches b ON b.id=l.batch_id WHERE b.status NOT IN ('done','cancelled') "
+            f"AND b.id<>? AND l.name IN ({q}) ORDER BY b.id", (exclude or 0, *names)):
+        if r["status"] == "buy":
+            have = (r["bought_qty"] or 0) if r["bought_at"] else (r["qty"] or 0)
+        elif r["status"] == "receive":
+            have = r["bought_qty"] or 0
+        else:
+            have = r["received_qty"] or 0
+        if have - (r["sold_qty"] or 0) > 0 and r["name"] not in out:
+            out[r["name"]] = {"name_zh": r["name_zh"] or r["name"], "batch": int(r["bid"])}
+    return out
+
+
+def in_transit() -> list[dict[str, Any]]:
+    """没完成的批次里还没变成余额的钱（按计划到手估算），生成新清单时提醒一句。"""
+    out = []
+    con = _con()
+    for b in ledger.active_batches(con):
+        cash = net = 0.0
+        for l in ledger.batch_lines(con, b["id"]):
+            if b["status"] == "buy":
+                n = (l["bought_qty"] or 0) if l["bought_at"] else (l["qty"] or 0)
+            elif b["status"] == "receive":
+                n = l["bought_qty"] or 0
+            else:
+                n = l["received_qty"] or 0
+            left = max(0, n - (l["sold_qty"] or 0))
+            cash += left * (l["buy_each"] or l["plan_buy_each"] or 0)
+            net += left * (l["plan_net_each"] or 0)
+        if net > 0:
+            out.append({"id": int(b["id"]), "status_zh": ledger.STATUS_ZH.get(b["status"], b["status"]),
+                        "cash": round(cash, 2), "net": round(net, 2)})
+    return out
 
 
 def cancel_batch(bid: int) -> dict[str, Any]:
@@ -413,6 +495,69 @@ def end_batch_early(bid: int, reason: str = "") -> dict[str, Any]:
         ledger.export_csv(con)
         ledger.export_batches_csv(con)
         ledger.export_xlsx(con)
+    return get_batch(bid)
+
+
+def step_back(bid: int) -> dict[str, Any]:
+    """回到上一步。只撤销状态和这一步写下的时间，已经记录的件数、单价都保留，回去后可以改。
+
+    - 下单 → 选饰品：等于取消本批（只有还没记录买入时可以），返回原来的清单，选饰品页可以改了再生成；
+    - 上架 → 保护期还没到就回保护期，已经到了（或 TF2 钥匙没有保护期）就回收货，否则后台会马上又推到上架；
+    - 记录成交 → 手机确认：已经保存过成交就不行；
+    - 完成的批次不能退（已经计入统计和导出）。
+    """
+    with _db_lock:
+        con = _con()
+        b = ledger.get_batch(con, bid)
+        if b is None:
+            raise FlowError(f"找不到第 {bid} 批")
+        st = b["status"]
+        lines = ledger.batch_lines(con, bid)
+        if st == "buy":
+            if any((l["bought_qty"] or 0) > 0 for l in lines):
+                raise FlowError("这一批已经记录了买入，不能回到选饰品（否则这笔支出会从统计里消失）。"
+                                "要改件数或单价，直接在下单页改；不要的饰品点“跳过”。")
+            ledger.set_status(con, bid, "cancelled")
+            ledger.log(con, bid, "back", "回到选饰品（本批作废）")
+            plan_lines = [{"name": l["name"], "name_zh": l["name_zh"], "platform": l["platform"], "qty": l["qty"],
+                           "buy_each": l["plan_buy_each"], "net_each": l["plan_net_each"], "ratio": l["plan_ratio"]}
+                          for l in lines]
+            appid = kinds.get(b["kind"])["appid"]
+            for pl in plan_lines:
+                pl["buff_url"] = market.buff_url(pl["name"], appid)
+                pl["youpin_url"] = market.youpin_url(pl["name"], appid)
+            d = get_batch(bid)
+            d["plan"] = {"target": b["target_cny"], "engine": "default", "kind": kinds.norm(b["kind"]),
+                         "lines": plan_lines, "totals": totals(plan_lines), "split": None,
+                         "notes": [f"这是第 {bid} 批作废前的清单，价格是当时的。可以改件数后重新确认，或者点“重新生成”取最新价格。"]}
+            return d
+        if st == "list":
+            unlock = b["unlock_at"]
+            protected = kinds.get(b["kind"])["protected"]
+            if protected and unlock and datetime.fromisoformat(unlock) > datetime.now():
+                to = "wait"
+                ledger.set_status(con, bid, "wait", inv_check=None)
+            else:
+                to = "receive"
+                ledger.set_status(con, bid, "receive", received_at=None, unlock_at=None, inv_check=None)
+        elif st == "wait":
+            to = "receive"
+            ledger.set_status(con, bid, "receive", received_at=None, unlock_at=None, inv_check=None)
+        elif st == "sell":
+            if any((l["sold_qty"] or 0) > 0 for l in lines):
+                raise FlowError("这一批已经保存过成交，不能回到手机确认。先把成交件数都改成 0 并保存，再回去。")
+            to = "confirm"
+            ledger.set_status(con, bid, "confirm")
+        elif st == "confirm":
+            to = "list"
+            ledger.set_status(con, bid, "list", listed_at=None)
+        elif st == "receive":
+            to = "buy"
+            ledger.set_status(con, bid, "buy")
+        else:
+            raise FlowError(f"第 {bid} 批现在处于“{ledger.STATUS_ZH.get(st, st)}”，不能回到上一步")
+        ledger.log(con, bid, "back", f"{ledger.STATUS_ZH.get(st, st)} → {ledger.STATUS_ZH.get(to, to)}")
+        log.info("第 %d 批回到上一步：%s → %s", bid, st, to)
     return get_batch(bid)
 
 
@@ -1198,6 +1343,7 @@ def dashboard() -> dict[str, Any]:
     cfg = load_config()
     return {
         "active": get_batch(aid) if aid else None,
+        "actives": active_batches(),
         "totals": {"batches": len(done), "cash": round(cash, 2), "net": round(net, 2),
                    "ratio": round(cost / net, 4) if net else None, "saved": round(net - cost, 2) if net else None},
         "index": idx,
