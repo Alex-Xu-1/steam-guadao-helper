@@ -1146,7 +1146,12 @@ function depthNote(l) {
   if (n && q > n * 0.2) w.push(`要买 ${q} 件，在售一共 ${n} 件`);
   if (l.live_ref && l.buy_each && l.buy_each < l.live_ref * 0.95) w.push(`最低价比参考价 ¥${l.live_ref.toFixed(2)} 低 ${Math.round((1 - l.buy_each / l.live_ref) * 100)}%，这个价可能只有几件`);
   const sub = n ? `在售 ${n} 件${l.live_ref ? ` · 参考价 ${yuan(l.live_ref)}` : ""}` : "";
-  return `<span class="depth">${sub ? `<small class="muted" style="display:block">${sub}</small>` : ""}${w.length ? `<small class="ratio-bad" style="display:block;white-space:normal" title="${esc(l.live_src)} 的免登录接口看不到最低价那一档有几件，只能这样估：后面几件可能更贵，下单前在 ${esc(l.live_src)} 页面看一眼">⚠ ${esc(w.join("；"))}</small>` : ""}</span>`;
+  return `<span class="depth">${sub ? `<small class="muted" style="display:block">${sub}</small>` : ""}${w.length ? `<small class="ratio-bad" style="display:block;white-space:normal" title="${esc(l.live_src)} 的免登录接口看不到最低价那一档有几件，只能这样估：后面几件可能更贵，下单前在 ${esc(l.live_src)} 页面看一眼">⚠ ${esc(w.join("；"))}</small>${depthLink(l)}` : ""}</span>`;
+}
+// 深度提示旁的链接：在你平时的浏览器里打开买入平台的商品页（那里你已登录，能看到每个价位有几件）
+function depthLink(l) {
+  const url = l.live_src === "悠悠" ? l.youpin_url : l.buff_url;
+  return url ? `<button class="btn link sm" style="display:block;padding:0" data-open="${esc(url)}" title="在你平时的浏览器里打开（已登录时能看到每个价位有几件）">看 ${esc(l.live_src)} 在售 →</button>` : "";
 }
 const SELL_TIP = "粗估：件数 ÷（日成交量 × 1/4）。假设同时还有别人在卖，你大约能抢到每天成交的四分之一。超过 1 天标红：可能要降价或分几天卖。";
 function sellCell(l) {
