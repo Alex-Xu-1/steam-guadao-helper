@@ -616,6 +616,8 @@ def batch_arrival(bid: int, prot: int) -> dict[str, Any]:
     b = flow.get_batch(bid)
     today = date.today()
     st = b["status"]
+    if not b.get("protected", True):  # TF2 钥匙没有交易保护
+        prot = 0
     if st == "buy":
         eta = today + timedelta(days=prot + BUFFER_DAYS)
     elif st == "receive":

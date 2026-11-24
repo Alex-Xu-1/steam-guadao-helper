@@ -447,7 +447,8 @@ def in_other_batches(con, names: set[str], exclude: int | None = None) -> dict[s
         elif r["status"] == "receive":
             have = r["bought_qty"] or 0
         else:
-            have = r["received_qty"] or 0
+            # 收货时记成 0 的可能只是还没到（晚到的照样会进库存），按买了几件算才不会让两批数到同一件
+            have = max(r["bought_qty"] or 0, r["received_qty"] or 0)
         if have - (r["sold_qty"] or 0) > 0 and r["name"] not in out:
             out[r["name"]] = {"name_zh": r["name_zh"] or r["name"], "batch": int(r["bid"])}
     return out
@@ -539,10 +540,11 @@ def step_back(bid: int) -> dict[str, Any]:
                 ledger.set_status(con, bid, "wait", inv_check=None)
             else:
                 to = "receive"
-                ledger.set_status(con, bid, "receive", received_at=None, unlock_at=None, inv_check=None)
+                ledger.set_status(con, bid, "receive", inv_check=None)
         elif st == "wait":
+            # 解锁时间保留：Steam 的保护期按交易时刻算，回去改件数不会让它重新开始
             to = "receive"
-            ledger.set_status(con, bid, "receive", received_at=None, unlock_at=None, inv_check=None)
+            ledger.set_status(con, bid, "receive", inv_check=None)
         elif st == "sell":
             if any((l["sold_qty"] or 0) > 0 for l in lines):
                 raise FlowError("这一批已经保存过成交，不能回到手机确认。先把成交件数都改成 0 并保存，再回去。")
@@ -592,7 +594,10 @@ def snapshot_inventory(bid: int) -> dict[str, Any]:
 
 def retry_snapshot(bid: int) -> dict[str, Any]:
     """下单阶段重新记录库存快照。只能在收货前做，否则新收到的饰品会被算进“原有库存”。"""
-    _require(bid, "buy")
+    con, _ = _require(bid, "buy")
+    if con.execute("SELECT 1 FROM events WHERE batch_id=? AND kind='status' AND detail=?",
+                   (bid, ledger.STATUS_ZH["receive"])).fetchone():
+        raise FlowError("这一批到过收货步骤，新买的饰品可能已经进了库存，现在重新记录会把它们算成“原有库存”。")
     snap = snapshot_inventory(bid)
     d = get_batch(bid)
     d["snapshot"] = snap
@@ -682,6 +687,10 @@ def mark_received(bid: int, received: dict[int, int] | None = None) -> dict[str,
             ledger.update_line(con, l["id"], received_qty=q)
         received_at = ledger.now()
         b = ledger.get_batch(con, bid)
+        if b["received_at"] and b["unlock_at"] and kinds.get(b["kind"])["protected"]:
+            # 从后面的步骤退回来重新确认：沿用第一次的收货和解锁时间（过了的话后台会马上推到上架）
+            ledger.set_status(con, bid, "wait")
+            return get_batch(bid)
         if not kinds.get(b["kind"])["protected"]:
             # TF2 钥匙没有交易保护：收到就能上架，跳过等待
             ledger.set_status(con, bid, "list", received_at=received_at, unlock_at=received_at)
@@ -702,6 +711,7 @@ def verify_inventory(bid: int) -> dict[str, Any] | None:
     b = ledger.get_batch(con, bid)
     if b is None or b["status"] not in ("list", "wait"):
         return None
+    last_ev = con.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
     try:
         new = _new_assets(b)
     except FetchError as exc:
@@ -727,6 +737,13 @@ def verify_inventory(bid: int) -> dict[str, Any] | None:
                "still_protected": sum(r["protected_left"] for r in rows)}
     with _db_lock:
         con = _con()
+        now_b = ledger.get_batch(con, bid)
+        # 读库存要几秒，期间可能点了“回到上一步”：批次已经不在原来的步骤，就丢掉这次结果
+        moved = now_b is None or not (now_b["status"] == b["status"] or (b["status"], now_b["status"]) == ("wait", "list"))
+        went_back = con.execute("SELECT 1 FROM events WHERE id>? AND batch_id=? AND kind='back'", (last_ev, bid)).fetchone()
+        if moved or went_back:
+            log.info("第 %d 批核对库存期间状态变了，丢弃这次结果", bid)
+            return None
         con.execute("UPDATE batches SET inv_check=? WHERE id=?", (json.dumps(res, ensure_ascii=False), bid))
         con.commit()
     log.info("第 %d 批保护期后核对库存：%s", bid, "不一致" if res.get("mismatch") else ("一致" if res.get("ok") else res.get("reason")))
