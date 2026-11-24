@@ -325,13 +325,15 @@ function viewPlan() {
     const t = calcTotals(p.lines);
     html += stepCard(2, "确认购物清单", "auto", `
       ${p.notes.map((n) => n.startsWith("⚠") ? `<div class="note">${esc(n)}</div>` : `<p class="small muted">· ${esc(n)}</p>`).join("")}
-      ${p.lines.length ? `<div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r">24h 成交</th><th></th></tr></thead><tbody>
-      ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small></td>
-        <td class="r"><input type="number" min="0" step="1" value="${l.qty}" data-plan-qty="${i}" style="width:70px"></td>
-        <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}</td><td class="r num">${yuan(l.net_each)}</td>
-        <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td><td class="r num">${l.vol24 ?? "—"}</td>
+      ${p.lines.length ? `<div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r opt">Steam 保守价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="Steam 24 小时成交量；括号里是最多买几件（成交量的 1/4，方便 8 天后卖掉）">24h 成交</th><th class="r opt">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r opt" title="Steam 成交中位价近 30 天的变化">30 天</th><th></th></tr></thead><tbody>
+      ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small>${l.why ? `<small class="why">${esc(l.why)}</small>` : ""}</td>
+        <td class="r"><input type="number" min="0" step="1" value="${l.qty}" ${l.cap ? `max="${l.cap}"` : ""} data-plan-qty="${i}" style="width:64px"></td>
+        <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}</td><td class="r num opt">${yuan(l.steam_ref)}</td><td class="r num">${yuan(l.net_each)}</td>
+        <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td><td class="r num">${l.vol24 ?? "—"}${l.cap ? `<small class="muted">（≤${l.cap}）</small>` : ""}</td>
+        ${trendCell(l.trend_change)}${sigmaCell(l)}${trend30Cell(l)}
         <td><div class="row"><button class="btn ghost sm" data-plan-del="${i}">删除</button><button class="btn ghost sm" data-ban="${esc(l.name)}" data-ban-zh="${esc(l.name_zh)}" data-ban-plan="${i}">拉黑</button></div></td></tr>`).join("")}
       </tbody></table></div>
+      ${skippedBox(p)}
       <div class="row between"><p>预计花费 <b class="mono">${yuan(t.cash)}</b>，到手余额 <b class="mono">${yuan(t.net)}</b>（目标 ${yuan(p.target)}），综合比例 <b class="mono ${ratioCls(t.ratio)}">${r3(t.ratio)}</b></p>
       <button class="btn primary" data-act="create-batch">确认清单，开始下单 →</button></div>`
       : `<p class="note">没有符合条件的饰品。可以在“准备与设置”里放宽条件，或者稍后再试。</p>`}`);
@@ -1136,6 +1138,29 @@ function driftCard(d) {
 
 // 周波动：两种来源噪声水平不同，分开标记和设阈值（SkinPan 7 天走势：200 件实测中位数 1.6%，p90 3.3%）
 const SIGMA_BAD = { hist: 0.08, skinpan: 0.05 };
+function trendCell(v) {
+  return v == null ? `<td class="r num muted opt">—</td>` : `<td class="r num opt">${(v * 100).toFixed(1)}%</td>`;
+}
+
+function trend30Cell(r) {
+  return `<td class="r num opt">${r.hist && r.hist.trend30 != null ? (r.hist.trend30 >= 0 ? "+" : "") + (r.hist.trend30 * 100).toFixed(1) + "%" : "—"}</td>`;
+}
+
+// 购物清单下面的“没选的”：比例靠前但没进清单的饰品和原因，可以一键加入
+function skippedBox(p) {
+  const sk = p.skipped || [];
+  if (!sk.length) return "";
+  const rule = p.item_budget ? `规则：按比例从好到差装满目标（目标 × ${S.cfg ? 1 + S.cfg.pad_percent / 100 : 1.08} 余量）；每种件数 ≤ Steam 日成交量的 1/4，每种最多投入 ${yuan(p.item_budget)}；种类数（${S.cfg ? S.cfg.kinds_per_batch : 4}）是上限，前几种买够了就不再加。` : "";
+  return `<details class="skipped" ${S.skippedOpen ? "open" : ""}><summary>看看没选的（${sk.length} 件）和原因</summary>
+    ${rule ? `<p class="small muted">${esc(rule)}</p>` : ""}
+    <div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">单价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">周波动</th><th>没选的原因</th><th></th></tr></thead><tbody>
+    ${sk.map((x, i) => `<tr><td class="name">${esc(x.name_zh)}<small>${esc(x.name)}</small></td><td class="r num">${yuan(x.buy_each)}</td><td class="r num">${yuan(x.net_each)}</td>
+      <td class="r num ${ratioCls(x.ratio)}">${r3(x.ratio)}</td><td class="r num">${x.vol24 ?? "—"}</td>${sigmaCell(x)}
+      <td class="small">${esc(x.reason || "")}</td><td><button class="btn ghost sm" data-plan-add="${i}">加入清单</button></td></tr>`).join("")}
+    </tbody></table></div>
+    <p class="small muted">单价是扫描时的 SkinPan 换算价，加入后下单时以平台实际价格为准。</p></details>`;
+}
+
 function sigmaCell(r) {
   const fromHist = !!(r.hist && r.hist.sigma7 != null);
   const sg = fromHist ? r.hist.sigma7 : r.trend_sigma7;
@@ -1272,7 +1297,7 @@ function pSetup() {
 
 // ---------------- 事件 ----------------
 document.addEventListener("click", async (ev) => {
-  const t = ev.target.closest("[data-go],[data-open],[data-act],[data-plan-del],[data-ban],[data-unban],[data-wish-add],[data-wish-remove],[data-wish-detail],[data-wish-unbuy],[data-sale-edit],[data-sale-del],[data-index-days],[data-index-series],[data-backup-restore],[data-pc-range]");
+  const t = ev.target.closest("[data-go],[data-open],[data-act],[data-plan-del],[data-plan-add],[data-ban],[data-unban],[data-wish-add],[data-wish-remove],[data-wish-detail],[data-wish-unbuy],[data-sale-edit],[data-sale-del],[data-index-days],[data-index-series],[data-backup-restore],[data-pc-range]");
   if (!t) return;
   try {
     if (t.dataset.ban) return await banItem(t);
@@ -1315,7 +1340,16 @@ document.addEventListener("click", async (ev) => {
   } catch (e) { return fail(e); }
   if (t.dataset.go) return go(t.dataset.go);
   if (t.dataset.open) return openUrl(t.dataset.open);
-  if (t.dataset.planDel !== undefined) { S.plan.lines.splice(Number(t.dataset.planDel), 1); return render(); }
+  if (t.dataset.planDel !== undefined) {
+    const [l] = S.plan.lines.splice(Number(t.dataset.planDel), 1);
+    if (l) (S.plan.skipped = S.plan.skipped || []).unshift({ ...l, why: undefined, reason: "你从清单里删掉的" });
+    return render();
+  }
+  if (t.dataset.planAdd !== undefined) {
+    const [x] = S.plan.skipped.splice(Number(t.dataset.planAdd), 1);
+    if (x) S.plan.lines.push({ ...x, qty: 1, why: `你手动加入（原来没选的原因：${x.reason}）`, reason: undefined });
+    return render();
+  }
   const act = t.dataset.act;
   const fn = ACTIONS[act];
   if (!fn) return;
@@ -1819,3 +1853,6 @@ if (!TOKEN) {
     if (el) show(el, ev);
   });
 })();
+
+// “没选的”折叠框：重绘时保持展开/收起
+document.addEventListener("toggle", (e) => { if (e.target.matches && e.target.matches("details.skipped")) S.skippedOpen = e.target.open; }, true);

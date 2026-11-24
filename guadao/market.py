@@ -515,51 +515,71 @@ def _cap(c: Candidate) -> int:
     return max(1, int(c.steam_vol_24h or 4) // 4)
 
 
-def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """把目标余额平均分到几种饰品上；每种的件数不超过 Steam 日成交量的 1/4，方便卖出。
-    前几种的件数上限加起来凑不满目标时，按比例顺序追加第 kinds+1、+2… 种（行上标 extra=True）。"""
+ITEM_SHARE_FLOOR = 0.35  # 每种饰品最多占这批的比例下限：种类数设得多、目标又小时，不至于把稍贵一点的好饰品挡在外面
+
+
+def item_budget(need: float, kinds: int) -> float:
+    """一种饰品最多投入多少（按到手额算）：need × max(1.6 / 种类数, 35%)。"""
+    return need * max(1.6 / max(1, kinds), ITEM_SHARE_FLOOR)
+
+
+def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any],
+               explain: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """按比例从好到差装满目标（v0.12）。
+
+    - 种类数是**上限**：比例好的饰品买够了就停，不硬凑满几种；
+    - 每种的件数 ≤ Steam 日成交量的 1/4（方便 8 天后卖得掉），投入 ≤ item_budget()（分散风险）；
+    - 前“种类数”种凑不满目标时，按比例顺序追加后面的（行上标 extra=True）；
+    - 还差一点就在已选的里面按比例补件数，超出太多就从单价高的减。
+    explain 传一个列表进来时，会写入每个看过的候选为什么选 / 没选（界面上的“为什么”和“没选的”）。
+    """
     if not good:
         return []
     pad = 1 + cfg.get("pad_percent", 8) / 100
     need = target_cny * pad
-    kinds = max(1, min(int(cfg.get("kinds_per_batch", 4)), len(good)))
-    share = need / kinds
-    # 单件到手额远超每种的份额会撑爆预算，跳过；都太贵就只取最便宜的一件
-    usable = [c for c in good if c.net_each_cny and c.net_each_cny <= share * 1.6]
-    picks = usable[:kinds]
-    if not picks:
-        picks = [min((c for c in good if c.net_each_cny), key=lambda c: c.net_each_cny)]
-    extra = set()
-    for c in usable[kinds:]:
-        if sum(_cap(p) * (p.net_each_cny or 0) for p in picks) >= need * 0.97:
-            break
-        picks.append(c)
-        extra.add(c.name)
-    share = need / len(picks)
+    kinds = max(1, int(cfg.get("kinds_per_batch", 4)))
+    budget = item_budget(need, kinds)
+    rank = {c.name: i + 1 for i, c in enumerate(good)}
     lines: list[dict[str, Any]] = []
-    for c in picks:
+    skipped: list[dict[str, Any]] = []
+    got = 0.0
+    for c in good:
         net = c.net_each_cny or 0
         if net <= 0:
             continue
-        qty = max(1, min(_cap(c), round(share / net)))
-        lines.append({"cand": c, "qty": qty})
-    got = sum(l["qty"] * (l["cand"].net_each_cny or 0) for l in lines)
-    # 不够就按比例从好到差补件数
+        if got >= need * 0.97:
+            skipped.append({"cand": c, "reason": "已经凑够目标"})
+            continue
+        if net > budget:
+            skipped.append({"cand": c, "reason": f"单件到手 ¥{net:.0f}，超过每种最多投入 ¥{budget:.0f}"})
+            continue
+        qty = min(_cap(c), int(budget // net), max(1, math.ceil((need - got) / net)))
+        extra = len(lines) >= kinds
+        lines.append({"cand": c, "qty": qty, "extra": extra, "topped": 0})
+        got += qty * net
+    if not lines:  # 都太贵：只买最便宜的一件
+        c = min((c for c in good if c.net_each_cny), key=lambda c: c.net_each_cny, default=None)
+        if c is None:
+            return []
+        skipped = [x for x in skipped if x["cand"] is not c]
+        lines.append({"cand": c, "qty": 1, "extra": False, "topped": 0})
+        got = c.net_each_cny
+    # 还差：在已选的里面按比例补件数（只受成交量限制）
     guard = 0
-    while got < need * 0.97 and guard < 200:
+    while got < need * 0.97 and guard < 500:
         guard += 1
         added = False
         for l in lines:
             c = l["cand"]
-            if l["qty"] < _cap(c) and got + (c.net_each_cny or 0) <= need * 1.08:
+            if l["qty"] < _cap(c) and got + c.net_each_cny <= need * 1.08:
                 l["qty"] += 1
-                got += c.net_each_cny or 0
+                l["topped"] += 1
+                got += c.net_each_cny
                 added = True
-                if got >= need * 0.97:
-                    break
+                break
         if not added:
             break
-    # 超出太多就从单价高的开始减件数，保证仍然够目标
+    # 超出太多：从单价高的开始减，保证仍然够目标
     changed = True
     while changed and got > need * 1.08:
         changed = False
@@ -570,10 +590,23 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) ->
                 got -= n
                 changed = True
                 break
-    lines = [l for l in lines if l["qty"] > 0]
     out = []
     for l in lines:
+        if l["qty"] <= 0:
+            continue
         c = l["cand"]
+        cap = _cap(c)
+        why = [f"比例第 {rank[c.name]} 名"]
+        if l["extra"]:
+            why.append(f"前 {kinds} 种的件数上限凑不满目标，追加")
+        if l["qty"] >= cap:
+            why.append(f"已到成交量上限 {cap} 件")
+        elif l["topped"]:
+            why.append(f"凑目标多补了 {l['topped']} 件")
+        elif l["qty"] * c.net_each_cny + c.net_each_cny > budget:
+            why.append(f"再多一件就超过每种上限 ¥{budget:.0f}")
+        else:
+            why.append("买到这里已凑够目标")
         out.append({
             "name": c.name,
             "name_zh": c.name_zh,
@@ -581,11 +614,23 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any]) ->
             "qty": l["qty"],
             "buy_each": c.buy_cny,
             "net_each": c.net_each_cny,
-            "steam_ref": min(p for p in (c.steam_low_cny, c.steam_median_cny) if p),
+            "steam_ref": min(p for p in (c.steam_low_cny, c.steam_median_cny) if p) if (c.steam_low_cny or c.steam_median_cny) else None,
             "ratio": c.verified_ratio,
             "vol24": c.steam_vol_24h,
-            **({"extra": True} if c.name in extra else {}),
+            "cap": cap,
+            "trend_change": c.trend_change,
+            "trend_sigma7": c.trend_sigma7,
+            "why": "｜".join(why),
+            **({"extra": True} if l["extra"] else {}),
         })
+    if explain is not None:
+        for x in skipped:
+            c = x["cand"]
+            explain.append({"name": c.name, "name_zh": c.name_zh, "platform": c.market, "rank": rank[c.name],
+                            "buy_each": c.buy_cny, "net_each": c.net_each_cny, "ratio": c.verified_ratio,
+                            "vol24": c.steam_vol_24h, "cap": _cap(c), "trend_change": c.trend_change,
+                            "trend_sigma7": c.trend_sigma7, "reason": x["reason"],
+                            "steam_ref": min(p for p in (c.steam_low_cny, c.steam_median_cny) if p) if (c.steam_low_cny or c.steam_median_cny) else None})
     return out
 
 

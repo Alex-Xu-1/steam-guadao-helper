@@ -144,6 +144,15 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
 MIN_INDEX_SAMPLES = 3  # 复核成功的饰品少于这个数时，这次扫描不记进挂刀指数
 
 
+def _skip_row(d: dict[str, Any], reason: str) -> dict[str, Any]:
+    return {"name": d["name"], "name_zh": d.get("name_zh") or d["name"], "platform": d.get("market"),
+            "buy_each": d.get("buy_cny"), "net_each": d.get("net_each_cny"), "ratio": d.get("verified_ratio"),
+            "vol24": d.get("steam_vol_24h"), "cap": max(1, int(d.get("steam_vol_24h") or 4) // 4),
+            "trend_change": d.get("trend_change"), "trend_sigma7": d.get("trend_sigma7"), "rank": None,
+            "steam_ref": min([p for p in (d.get("steam_low_cny"), d.get("steam_median_cny")) if p] or [None]) if (d.get("steam_low_cny") or d.get("steam_median_cny")) else None,
+            "reason": reason}
+
+
 def _candidate_from_dict(d: dict[str, Any]) -> market.Candidate:
     keys = market.Candidate.__dataclass_fields__.keys()
     return market.Candidate(**{k: d[k] for k in keys if k in d})
@@ -158,6 +167,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     appid = kinds.get(kind)["appid"]
     notes: list[str] = []
     lines: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     used_engine = engine if kind == "skin" else "default"  # hangdao 引擎只会选饰品
     busy_names = in_other_batches(_con(), {kinds.TF2_KEY}) if kind == "tf2key" else {}
     if busy_names:
@@ -187,7 +197,20 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
                 f"{v['name_zh']}（第 {v['batch']} 批）" for v in list(other.values())[:6]) + "。")
         good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned and d["name"] not in other]
         good, demoted = rank_by_track(good)
-        lines = market.build_plan(good, target, cfg)
+        explain: list[dict[str, Any]] = []
+        lines = market.build_plan(good, target, cfg, explain)
+        by_name = {d["name"]: d for d in candidates}
+        for d in candidates:  # 选饰品之前就排除掉的，也放进“没选的”，说明原因
+            if d["name"] in other:
+                explain.append(_skip_row(d, f"第 {other[d['name']]['batch']} 批里还有，两批同时有会让库存件数互相算错"))
+            elif d["name"] in banned:
+                explain.append(_skip_row(d, "在黑名单里"))
+        for x in explain:
+            if x["name"] in demoted and x["reason"]:
+                x["reason"] += "（以前倒的时候亏得多，排名靠后）"
+        for row in lines + explain:  # 30 天价格变化：扫描结果里有，候选对象里没有
+            row["hist"] = (by_name.get(row["name"]) or {}).get("hist")
+        skipped = sorted(explain, key=lambda x: (x.get("ratio") is None, x.get("ratio") or 9))[:10]
         extra = [l.get("name_zh") or l["name"] for l in lines if l.pop("extra", False)]
         if extra:
             notes.append(f"比例最好的 {cfg.get('kinds_per_batch', 4)} 种饰品成交量不够凑满目标（每种最多买日成交量的 1/4），"
@@ -248,8 +271,12 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
                         "可以删掉一些件数，或者在设置里调低单件最高价。")
     log.info("购物清单：目标 ¥%.0f，引擎 %s，%d 种饰品，现金 ¥%.2f → 到手 ¥%.2f（比例 %s）%s", target, used_engine,
              len(lines), t["cash"], t["net"], t.get("ratio"), "，" + "；".join(notes) if notes else "")
+    for x in skipped:
+        x["buff_url"] = market.buff_url(x["name"], appid)
+        x["youpin_url"] = market.youpin_url(x["name"], appid)
     return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t, "split": split,
-            "kind": kind}
+            "kind": kind, "skipped": skipped, "item_budget": round(market.item_budget(
+                target * (1 + cfg.get("pad_percent", 8) / 100), int(cfg.get("kinds_per_batch", 4))), 2)}
 
 
 def tf2_notes(lines: list[dict[str, Any]]) -> list[str]:
