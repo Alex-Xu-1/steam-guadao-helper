@@ -32,6 +32,7 @@ _NA = r"(?![0-9A-Za-z])"
 _REDACT = [
     (re.compile(r"([?&]t=)[\w\-]+"), r"\1***"),
     (re.compile(r"(X-Guadao-Token['\"]?\s*[:=]\s*['\"]?)[\w\-]+", re.I), r"\1***"),
+    (re.compile(r"(ApiToken['\"]?\s*[:=]\s*['\"]?)[\w\-]+", re.I), r"\1***"),
     (re.compile(_NB + r"[0-9a-fA-F]{32,}" + _NA), "<hex已隐藏>"),
     (re.compile(_NB + r"7656119\d{6}(\d{4})" + _NA), r"7656119…\1"),
     # 自定义个人资料链接 steamcommunity.com/id/<名字> 能直接定位到人，整段隐藏
@@ -41,7 +42,19 @@ _REDACT = [
 ]
 
 
+_SECRETS: set[str] = set()
+
+
+def add_secret(value: str) -> None:
+    """登记一个要在日志里遮掉的原文（比如 CSQAQ 令牌：24 位字母数字，上面的规则遮不住）。"""
+    if value and len(value) >= 8:
+        _SECRETS.add(value)
+
+
 def redact(text: str) -> str:
+    for s in _SECRETS:
+        if s in text:
+            text = text.replace(s, "<令牌已隐藏>")
     for pat, rep in _REDACT:
         text = pat.sub(rep, text)
     return text

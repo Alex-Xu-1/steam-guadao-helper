@@ -147,6 +147,21 @@ CREATE TABLE IF NOT EXISTS item_prices (
 );
 CREATE INDEX IF NOT EXISTS idx_item_prices_name ON item_prices(name, ts);
 -- v0.9.2：后台队列的节奏和退避时间（重启 App 后接着用，不会一启动就再撞一次限流）
+-- v0.15 CSQAQ：名字 → good_id（找不到的记 NULL，7 天后再查）
+CREATE TABLE IF NOT EXISTS csqaq_ids (
+  name TEXT PRIMARY KEY,
+  good_id INTEGER,
+  checked_at TEXT NOT NULL
+);
+-- v0.15 持仓估值：没完成的批次里每行饰品按现价估的到手（source = csqaq / snapshot）
+CREATE TABLE IF NOT EXISTS line_marks (
+  line_id INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  steam_price REAL,
+  net_each REAL,
+  source TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_line_marks ON line_marks(line_id, ts);
 CREATE TABLE IF NOT EXISTS bg_state (
   key TEXT PRIMARY KEY,
   value TEXT

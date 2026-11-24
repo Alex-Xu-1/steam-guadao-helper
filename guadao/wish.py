@@ -640,8 +640,11 @@ def batch_arrival(bid: int, prot: int) -> dict[str, Any]:
             rec = l.get("received_qty")
             have = rec if rec is not None else (l.get("bought_qty") or 0)
         # 已经卖掉的到手（net_total）已经进了钱包，不再算“预计到账”（v0.14：钱包余额里填了的话会算两遍）
-        net += max(0, have - sold) * (l.get("plan_net_each") or 0)
-    return {"batch": bid, "status": st, "eta": eta.isoformat(), "net": round(net, 2)}
+        mark = {r["line_id"]: r for r in ((b.get("marks") or {}).get("rows") or [])}.get(l["id"])
+        each = (mark or {}).get("net_each") or l.get("plan_net_each") or 0  # v0.15：有现价估值就按现价
+        net += max(0, have - sold) * each
+    return {"batch": bid, "status": st, "eta": eta.isoformat(), "net": round(net, 2),
+            "by_market": bool(b.get("marks"))}
 
 
 NEAR_LOW = 1.05  # 现价不高于史低的 105% 就算“接近史低”，不必等大促

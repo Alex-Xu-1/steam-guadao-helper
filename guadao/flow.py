@@ -181,7 +181,50 @@ def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     ch = d.get("trend_change")
     if ch is not None and ch >= rise:
         return f"7 天内涨了 {ch * 100:.1f}%，刚冲高的价格让比例显得虚好，8 天后可能回落"
+    # v0.15：跌也拦（以前只在 SkinPan 预筛里拦 −8%，武器箱、手动带来的候选没经过预筛）
+    drop = float(cfg.get("max_drop_pct") or 8) / 100
+    if ch is not None and ch <= -drop:
+        return f"7 天内跌了 {-ch * 100:.1f}%，还在下跌的饰品保护期里可能继续跌"
+    # v0.15：买入平台先暴跌、Steam 价还没跟上时，比例显得很好，其实是“接飞刀”（2026-11 Prisma 2 武器箱：BUFF 7 天 −38%）
+    bdrop = float(cfg.get("max_buy_drop_pct") or 15) / 100
+    b7 = d.get("buy_trend7")
+    if b7 is not None and b7 <= -bdrop:
+        return f"买入平台 7 天内跌了 {-b7 * 100:.1f}%，Steam 价往往还没跟上，比例显得虚好，卖出时可能已经跟着跌了"
     return None
+
+
+CSQAQ_TREND_LIMIT = 12  # 生成清单时最多给比例最好的 12 件补 CSQAQ 走势（首次每件约 3 个请求、3.5 秒；之后 12 小时内走缓存）
+
+
+def enrich_trends(cands: list[dict[str, Any]], progress: Callable[[int, int, str], None] | None = None,
+                  limit: int = CSQAQ_TREND_LIMIT) -> int:
+    """用 CSQAQ 的历史价给候选补上真实走势：Steam 7 日涨跌（trend_change，原来的 SkinPan 值存进 trend_skinpan）
+    和买入平台（BUFF）7 日涨跌（buy_trend7）。没填令牌、限流、名字不在库里时原样不动。返回补了几件。"""
+    from . import csqaq
+    if not csqaq.enabled() or not cands:
+        return 0
+    order = sorted(range(len(cands)), key=lambda i: cands[i].get("verified_ratio") or cands[i].get("skinpan_ratio") or 9)
+    done = 0
+    for n, i in enumerate(order[:limit], 1):
+        d = cands[i]
+        if progress:
+            progress(n, min(limit, len(cands)), f"查询 CSQAQ 走势{PHASE_SEP}{d.get('name_zh') or d['name']}")
+        try:
+            t = csqaq.trends(d["name"])
+        except FetchError as exc:
+            log.warning("CSQAQ 走势取不到（%s）：%s", d["name"], exc)
+            if exc.kind in ("ratelimit", "forbidden"):
+                break
+            continue
+        if not t:
+            continue
+        if t["steam7"] is not None:
+            d["trend_skinpan"] = d.get("trend_change")
+            d["trend_change"] = t["steam7"]
+        d["buy_trend7"] = t["buff7"]
+        d["trend_src"] = "csqaq"
+        done += 1
+    return done
 
 
 def recent_volumes(names: list[str], days: int = 7, min_obs: int = 3) -> dict[str, float]:
@@ -248,7 +291,9 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         if other:
             notes.append("这些饰品在没完成的批次里还有，为了不让两批的库存件数互相算错，这次不选：" + "、".join(
                 f"{v['name_zh']}（{v['label']}）" for v in list(other.values())[:6]) + "。")
-        risky = {d["name"]: r for d in candidates if kind == "skin" and (r := risk_block(d, cfg))}
+        if kind in ("skin", "case"):
+            enrich_trends(candidates, progress)
+        risky = {d["name"]: r for d in candidates if kind in ("skin", "case") and (r := risk_block(d, cfg))}
         good = [_candidate_from_dict(d) for d in candidates
                 if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
         good, demoted = rank_by_track(good)
@@ -278,8 +323,13 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         for x in explain:
             if x["name"] in demoted and x["reason"]:
                 x["reason"] += "（以前倒的时候亏得多，排名靠后）"
-        for row in lines + explain:  # 30 天价格变化：扫描结果里有，候选对象里没有
-            row["hist"] = (by_name.get(row["name"]) or {}).get("hist")
+        for row in lines + explain:  # 30 天价格变化、CSQAQ 走势：扫描结果里有，候选对象里没有
+            src = by_name.get(row["name"]) or {}
+            row["hist"] = src.get("hist")
+            row["buy_trend7"] = src.get("buy_trend7")
+            row["trend_src"] = src.get("trend_src")
+            if src.get("trend_src") == "csqaq":
+                row["trend_change"] = src.get("trend_change")
         skipped = sorted(explain, key=lambda x: (x.get("ratio") is None, x.get("ratio") or 9))[:10]
         extra = [l.get("name_zh") or l["name"] for l in lines if l.pop("extra", False)]
         if extra:
@@ -520,7 +570,123 @@ def get_batch(bid: int) -> dict[str, Any]:
     if b["unlock_at"]:
         left = (datetime.fromisoformat(b["unlock_at"]) - datetime.now()).total_seconds()
         d["seconds_left"] = max(0, int(left))
+    d["marks"] = mark_summary(con, b, lines)
     return d
+
+
+# ======================= v0.15 持仓估值 =======================
+
+MARK_EVERY = 3 * 3600
+MARK_STATUSES = ("receive", "wait", "list", "confirm", "sell")
+
+
+def _held(status: str, l) -> int:
+    """这一行手上还有几件（还没卖）。"""
+    if status == "receive":
+        have = l["bought_qty"] or 0
+    else:
+        have = max(l["bought_qty"] or 0, l["received_qty"] or 0) if status in ("wait", "list") else (l["received_qty"] or 0)
+    return max(0, have - (l["sold_qty"] or 0))
+
+
+def mark_summary(con, b, lines: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """这一批按最近一次现价估值：每行计划到手 vs 现在到手；没有估值数据返回 None。"""
+    if b["status"] not in MARK_STATUSES:
+        return None
+    rows, plan, est, have_mark, last = [], 0.0, 0.0, False, None
+    for l in lines:
+        n = _held(b["status"], l)
+        if n <= 0:
+            continue
+        m = con.execute("SELECT ts, steam_price, net_each, source FROM line_marks WHERE line_id=? ORDER BY ts DESC LIMIT 1",
+                        (l["id"],)).fetchone()
+        p = l.get("plan_net_each") or 0
+        now_net = m["net_each"] if m else None
+        plan += n * p
+        est += n * (now_net if now_net else p)
+        if m:
+            have_mark = True
+            last = max(last or m["ts"], m["ts"])
+        rows.append({"line_id": l["id"], "name_zh": l.get("name_zh") or l["name"], "qty": n, "plan_net_each": p,
+                     "net_each": now_net, "steam_price": m["steam_price"] if m else None,
+                     "change": round(now_net / p - 1, 4) if (now_net and p) else None,
+                     "source": m["source"] if m else None, "ts": m["ts"] if m else None})
+    if not rows or not have_mark:
+        return None
+    return {"rows": rows, "plan_net": round(plan, 2), "est_net": round(est, 2),
+            "change": round(est / plan - 1, 4) if plan else None, "updated_at": last}
+
+
+def _snapshot_net(names: list[str]) -> dict[str, dict[str, Any]]:
+    """CSQAQ 没有的，用最近一次 SkinPan 快照里的 Steam 价（美元换人民币）。"""
+    if not names:
+        return {}
+    from . import backtest
+    out = {}
+    try:
+        fx = market.fx_usd_cny()
+        con = backtest._con()
+        q = ",".join("?" * len(names))
+        for r in con.execute(f"SELECT name, sale_usd, MAX(ts) AS ts FROM skinpan_snapshots WHERE name IN ({q}) "
+                             f"AND sale_usd IS NOT NULL GROUP BY name", names):
+            out[r["name"]] = {"steam": round(r["sale_usd"] * fx, 2), "source": "snapshot"}
+    except Exception:  # 快照只是兜底
+        log.exception("读快照估值失败")
+    return out
+
+
+def mark_holdings(cfg: dict[str, Any] | None = None) -> list[str]:
+    """给所有没完成批次里还没卖掉的饰品按现价估一次值（CSQAQ 批量现价，一次请求最多 50 件；没有的用快照）。
+    某批估计到手比计划少 mark_alert_pct 以上时返回提醒文字（每批只提醒一次，回升后再跌会再提醒）。"""
+    from . import csqaq
+    cfg = cfg or load_config()
+    con = _con()
+    held = []  # (batch, line)
+    for b in ledger.active_batches(con):
+        if b["status"] not in MARK_STATUSES:
+            continue
+        for l in ledger.batch_lines(con, b["id"]):
+            if _held(b["status"], l) > 0:
+                held.append((b, l))
+    if not held:
+        return []
+    names = sorted({l["name"] for _, l in held})
+    quotes: dict[str, dict[str, Any]] = {}
+    if csqaq.enabled():
+        try:
+            quotes = {n: {**q, "source": "csqaq"} for n, q in csqaq.prices(names).items()}
+        except FetchError as exc:
+            log.warning("CSQAQ 现价取不到，改用快照：%s", exc)
+    quotes.update({n: q for n, q in _snapshot_net([n for n in names if n not in quotes]).items()})
+    now = ledger.now()
+    with _db_lock:
+        for _, l in held:
+            q = quotes.get(l["name"])
+            if not q or not q.get("steam"):
+                continue
+            net_each = fees.net_from_price(int(round(q["steam"] * 100))) / 100
+            con.execute("INSERT INTO line_marks(line_id, ts, steam_price, net_each, source) VALUES (?,?,?,?,?)",
+                        (l["id"], now, q["steam"], net_each, q["source"]))
+        con.commit()
+    msgs = []
+    alerted = ledger.get_state("mark_alerts", {}) or {}
+    pct = float(cfg.get("mark_alert_pct") or 8) / 100
+    for bid in sorted({b["id"] for b, _ in held}):
+        b = ledger.get_batch(con, bid)
+        s = mark_summary(con, b, [_row(x) for x in ledger.batch_lines(con, bid)])
+        key = str(bid)
+        if s and s["change"] is not None and s["change"] <= -pct:
+            if not alerted.get(key):
+                alerted[key] = True
+                msgs.append(f"第 {bid} 批按现价估计到手 ¥{s['est_net']:.0f}，比计划少 {-s['change'] * 100:.0f}%。"
+                            "现在什么都不用做；解锁后不急着卖，可以先挂高一点，或者等价格回来。")
+        elif s and s["change"] is not None and s["change"] > -pct / 2:
+            alerted.pop(key, None)  # 回升了：以后再跌会再提醒
+    ledger.set_state("mark_alerts", alerted)
+    log.info("持仓估值：%d 行，%d 个名字（CSQAQ %d，快照 %d）", len(held), len(names),
+             sum(1 for q in quotes.values() if q.get("source") == "csqaq"),
+             sum(1 for q in quotes.values() if q.get("source") == "snapshot"))
+    return msgs
 
 
 def carryover(con, bid: int) -> dict[str, int]:
@@ -555,7 +721,7 @@ def active_batches() -> list[dict[str, Any]]:
     for bid in active_batch_ids():
         b = get_batch(bid)
         out.append({k: b.get(k) for k in ("id", "status", "status_zh", "target_cny", "kind", "kind_label",
-                                          "created_at", "unlock_at", "seconds_left")})
+                                          "created_at", "unlock_at", "seconds_left", "marks")})
     return out
 
 
@@ -1580,6 +1746,9 @@ def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
     """给界面看的设置：不包含 ITAD Key 本身，只告诉界面有没有设置、末尾 4 位是什么。"""
     out = dict(cfg)
     key = out.pop("itad_key", "") or ""
+    tok = out.pop("csqaq_token", "") or ""
+    out["csqaq_token_set"] = bool(tok)
+    out["csqaq_token_hint"] = tok[-4:] if tok else ""
     if paths.config_warning:
         out["config_warning"] = paths.config_warning
     out["itad_key_set"] = bool(key)
@@ -1594,19 +1763,22 @@ def get_config() -> dict[str, Any]:
 NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_price_cny": float,
            "min_steam_volume_24h": int, "kinds_per_batch": int, "scan_limit": int, "pad_percent": int, "protection_days": int,
            "auto_scan_hours": float, "alert_below": float, "wallet_cny": float, "case_min_steam": float,
-           "tf2_key_buy_cny": float, "max_sigma_pct": float, "max_rise_pct": float}
+           "tf2_key_buy_cny": float, "max_sigma_pct": float, "max_rise_pct": float, "max_drop_pct": float,
+           "max_buy_drop_pct": float, "mark_alert_pct": float}
 
 
 FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
             "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种", "scan_limit": "复核件数",
             "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
             "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额", "case_min_steam": "武器箱最低 Steam 价",
-            "tf2_key_buy_cny": "TF2 钥匙买入价", "max_sigma_pct": "周波动上限", "max_rise_pct": "7 日涨幅上限"}
+            "tf2_key_buy_cny": "TF2 钥匙买入价", "max_sigma_pct": "周波动上限", "max_rise_pct": "7 日涨幅上限",
+            "max_drop_pct": "7 日跌幅上限", "max_buy_drop_pct": "买入平台 7 日跌幅上限", "mark_alert_pct": "持仓下跌提醒"}
 LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
           "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10), "scan_limit": (5, 60),
           "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2),
           "wallet_cny": (0, 100000), "case_min_steam": (0.1, 1000), "tf2_key_buy_cny": (0.1, 1000),
-          "max_sigma_pct": (1, 100), "max_rise_pct": (1, 200)}
+          "max_sigma_pct": (1, 100), "max_rise_pct": (1, 200), "max_drop_pct": (1, 100), "max_buy_drop_pct": (1, 100),
+          "mark_alert_pct": (1, 50)}
 BUY_MARKETS = {"buff163", "youpin", "c5game"}
 
 
@@ -1630,6 +1802,11 @@ def update_config(patch: dict[str, Any]) -> dict[str, Any]:
     out = public_config(cfg)
     if warning:
         out["itad_warning"] = warning
+    if str(patch.get("csqaq_token") or "").strip():
+        from . import csqaq  # 保存后验证一次（1 个请求）：令牌不对或 IP 不在白名单时提示
+        msg = csqaq.check()
+        if msg:
+            out["csqaq_warning"] = "令牌已保存，但" + msg
     return out
 
 
@@ -1656,6 +1833,11 @@ def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
             if key and not re.fullmatch(r"[0-9a-fA-F]{32,64}", key):
                 raise FlowError("ITAD API Key 应该是一串 32–64 位的十六进制字符，请从 isthereanydeal.com/apps/my/ 复制")
             cfg["itad_key"] = key
+        elif k == "csqaq_token":
+            tok = str(v or "").strip()
+            if tok and not re.fullmatch(r"[A-Za-z0-9]{16,64}", tok):
+                raise FlowError("CSQAQ 令牌应该是一串 16–64 位的字母和数字，请从 csqaq.com 头像 → 查看 ApiToken 复制")
+            cfg["csqaq_token"] = tok
         elif k == "auto_scan":
             cfg[k] = bool(v)
         elif k == "buy_market":

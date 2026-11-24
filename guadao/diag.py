@@ -23,6 +23,7 @@ TABLES = ("batches", "lines", "events", "market_index", "blacklist", "watch_stat
 def _safe_config() -> dict[str, Any]:
     cfg = paths.load_config()
     cfg.pop("itad_key", None)
+    cfg["csqaq_token_set"] = bool(cfg.pop("csqaq_token", None))
     cfg["itad_key_set"] = bool(paths.load_config().get("itad_key"))
     for k in ("steam_profile", "steamid64"):
         if cfg.get(k):

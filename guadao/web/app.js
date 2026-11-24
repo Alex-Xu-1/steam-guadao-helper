@@ -257,9 +257,28 @@ function pOverview() {
   </div>`;
 }
 
+function marksLine(m) {
+  if (!m) return "";
+  const bad = m.change != null && m.change <= -0.08;
+  return `<p class="small ${bad ? "ratio-bad" : "muted"}">按现价估计到手 <b class="mono">${yuan(m.est_net)}</b>（计划 ${yuan(m.plan_net)}，${m.change >= 0 ? "+" : ""}${(m.change * 100).toFixed(1)}%）· ${esc((m.updated_at || "").slice(5, 16))} 更新</p>`;
+}
+
+function marksTable(m) {
+  if (!m) return `<p class="small muted">按现价估值：填了 CSQAQ 令牌后每 3 小时更新一次（没填时用 SkinPan 快照里有的饰品）。</p>`;
+  return `<div class="card flat"><div class="row between"><h3>价格变化</h3><span class="small muted">${esc((m.updated_at || "").slice(5, 16))} 更新 · 每 3 小时</span></div>
+    <p class="small muted">保护期里卖不了，这里只是让你知道现在值多少：解锁时价格低就先挂高一点或等等，不用急着卖。</p>
+    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">计划到手/件</th><th class="r">现在到手/件</th><th class="r">变化</th><th class="r">Steam 现价</th></tr></thead><tbody>
+    ${m.rows.map((r) => `<tr><td class="name">${esc(r.name_zh)}${r.source === "snapshot" ? ` <small class="muted" title="CSQAQ 没有这件，用 SkinPan 快照">快照</small>` : ""}</td><td class="r num">${r.qty}</td>
+      <td class="r num">${yuan(r.plan_net_each)}</td><td class="r num">${r.net_each ? yuan(r.net_each) : "—"}</td>
+      <td class="r num ${r.change != null && r.change <= -0.08 ? "ratio-bad" : ""}">${r.change == null ? "—" : (r.change >= 0 ? "+" : "") + (r.change * 100).toFixed(1) + "%"}</td>
+      <td class="r num">${r.steam_price ? yuan(r.steam_price) : "—"}</td></tr>`).join("")}
+    </tbody></table></div>${marksLine(m)}</div>`;
+}
+
 function activeCard(b) {
   let extra = "";
   if (b.status === "wait") extra = `<p>预计 <b class="mono">${esc(b.unlock_at)}</b> 之后可以出售，${countdown(b.seconds_left)}。</p>`;
+  extra += marksLine(b.marks);
   return `<div class="card"><div class="row between"><h2>第 ${b.id} 批 · 目标 ${yuan(b.target_cny)}${b.kind && b.kind !== "skin" ? ` · ${esc(b.kind_label)}` : ""}</h2><span class="tag manual">${esc(b.status_zh)}</span></div>
     ${stepper(b.status)}${extra}
     <div class="row"><button class="btn" data-go="batch?id=${b.id}">打开第 ${b.id} 批</button></div></div>`;
@@ -342,7 +361,7 @@ function viewPlan() {
         <td class="r"><input type="number" min="0" step="1" value="${l.qty}" ${l.cap ? `max="${l.cap}"` : ""} data-plan-qty="${i}" style="width:64px"></td>
         <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}${depthNote(l)}</td><td class="r num opt">${yuan(l.steam_ref)}</td><td class="r num">${yuan(l.net_each)}</td>
         <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td>${riskCell(l)}<td class="r num">${l.vol24 ?? "—"}${l.cap ? `<small class="muted">（≤${l.cap}）</small>` : ""}</td>
-        ${sellCell(l)}${trendCell(l.trend_change)}${sigmaCell(l)}${trend30Cell(l)}
+        ${sellCell(l)}${trendCell(l.trend_change, l.buy_trend7, l.trend_src)}${sigmaCell(l)}${trend30Cell(l)}
         <td><div class="row"><button class="btn ghost sm" data-plan-del="${i}">删除</button><button class="btn ghost sm" data-ban="${esc(l.name)}" data-ban-zh="${esc(l.name_zh)}" data-ban-plan="${i}">拉黑</button></div></td></tr>`).join("")}
       </tbody></table></div>
       ${skippedBox(p)}
@@ -453,7 +472,7 @@ function viewReceive(b) {
 // ---- 保护期 ----
 function viewWait(b) {
   const w = S.waitInfo;
-  return stepCard(4, "等交易保护期结束", "auto", `
+  return marksTable(b.marks) + stepCard(4, "等交易保护期结束", "auto", `
     <p>通过交易得到的 CS2 饰品有大约 7 天保护期，期间不能在 Steam 市场出售。这一周什么都不用做，到期后 App 会发系统通知。</p>
     <div><div class="big" id="cd">${countdown(b.seconds_left)}</div><p class="muted">预计 <span class="mono">${esc(b.unlock_at)}</span> 之后可以出售</p></div>
     <div class="row"><button class="btn" data-act="calendar">添加到系统日历</button>
@@ -1188,8 +1207,10 @@ function riskCell(r) {
   return `<td class="r num ${ratioCls(r.risk_ratio)}" title="比例 ${r3(r.ratio)} → ${r3(r.risk_ratio)}（${r.sigma == null ? "无波动数据，按 2%" : `周波动 ±${(r.sigma * 100).toFixed(1)}%${r.sigma_src === "skinpan" ? "，SkinPan 估计" : ""}`}）">${r3(r.risk_ratio)}${gap > 0.03 ? ` <small class="ratio-bad">+${gap.toFixed(3)}</small>` : ""}</td>`;
 }
 
-function trendCell(v) {
-  return v == null ? `<td class="r num muted opt" title="没有走势数据（武器箱、TF2 钥匙没有）">—</td>` : `<td class="r num opt">${(v * 100).toFixed(1)}%</td>`;
+function trendCell(v, buy, src) {
+  const b = buy == null ? "" : `<small class="${buy <= -0.15 ? "ratio-bad" : "muted"}" style="display:block" title="买入平台（BUFF）7 日涨跌，来自 CSQAQ">BUFF ${(buy * 100).toFixed(1)}%</small>`;
+  if (v == null) return `<td class="r num muted opt" title="没有走势数据（填了 CSQAQ 令牌后会补上）">—${b}</td>`;
+  return `<td class="r num opt" title="${src === "csqaq" ? "Steam 7 日涨跌，来自 CSQAQ 历史价" : "SkinPan 7 日走势"}">${(v * 100).toFixed(1)}%${b}</td>`;
 }
 
 function trend30Cell(r) {
@@ -1223,7 +1244,9 @@ function sigmaCell(r) {
 function histStatusLine(h) {
   if (!h) return "";
   const ts = h.trend_source ? `<br>SkinPan 走势核对：${esc(h.trend_source.verdict)}` : "";
-  const head = `Steam 价格历史（用于“周波动 / 30 天”）：只取最近 3 天购物清单里和没完成批次里的饰品，共 ${h.pool} 件，已有 ${h.have} 件，待取 ${h.due} 件。没有时“周波动”用 SkinPan 7 天走势估计（带 ~）。`;
+  const head = h.source === "csqaq"
+    ? `价格历史来自 CSQAQ（Steam 出售价近 90 天，用于“周波动 / 30 天”）：最近 3 天购物清单里和没完成批次里的饰品共 ${h.pool} 件，已有 ${h.have} 件，待取 ${h.due} 件。没有的用 SkinPan 7 天走势估计（带 ~）。`
+    : `价格历史：没填 CSQAQ 令牌（在“准备与设置”里填），“周波动”用 SkinPan 7 天走势估计（带 ~）。不再请求 Steam 饰品页。`;
   // 限流时只说限流那一句（不再同时显示“每 10 分钟取一件”，两句会互相矛盾）
   if (h.last_error && h.last_error.includes("限流")) return `<p class="small muted">${head}<span class="ratio-meh">${esc(h.last_error)}</span>${ts}</p>`;
   const pace = h.due ? `后台每 ${Math.round(h.gap / 60)} 分钟取一件${h.next_in > 90 ? `，下一件约 ${Math.round(h.next_in / 60)} 分钟后` : ""}。` : "";
@@ -1326,6 +1349,15 @@ function pSetup() {
       <div class="row"><input type="password" id="itadKey" placeholder="${c.itad_key_set ? "已设置；要更换就粘贴新的 Key" : "粘贴 API Key"}" style="flex:1;min-width:260px" autocomplete="off">
         <button class="btn primary" data-act="itad-save">保存</button>${c.itad_key_set ? `<button class="btn ghost" data-act="itad-clear">清除</button>` : ""}
         <button class="btn ghost" data-open="https://isthereanydeal.com/apps/my/">打开 My Apps</button></div></div>
+    <div class="card"><div class="row between"><h2>CSQAQ 数据令牌（建议填）</h2>
+        <span class="tag ${c.csqaq_token_set ? "auto" : "grey"}">${c.csqaq_token_set ? `已设置 · …${esc(c.csqaq_token_hint)}` : "未设置"}</span></div>
+      <p class="small muted">CSQAQ（csqaq.com）是国内的 CS2 饰品数据站，免费开放数据接口（非商用）。填了以后：周波动和 30 天走势用 Steam 真实历史价；生成清单时给比例最好的几件补上 Steam 和 BUFF 的 7 日涨跌（武器箱也有）；保护期里每 3 小时按现价估一次值。获取：在 csqaq.com 注册登录 → 点头像 → 查看 ApiToken，复制令牌；同一个窗口里把本机 IP 加进白名单（“自动获取”）。令牌只保存在本机，只发给 api.csqaq.com，页面上不再显示完整令牌。</p>
+      <div class="row"><input type="password" id="csqaqToken" placeholder="${c.csqaq_token_set ? "已设置；要更换就粘贴新的令牌" : "粘贴 ApiToken"}" style="flex:1;min-width:260px" autocomplete="off">
+        <button class="btn primary" data-act="csqaq-save">保存</button>${c.csqaq_token_set ? `<button class="btn ghost" data-act="csqaq-bind" title="IP 变了（换网络）时点一下：把现在的 IP 绑到令牌白名单">绑定本机 IP</button><button class="btn ghost" data-act="csqaq-clear">清除</button>` : ""}
+        <button class="btn ghost" data-open="https://csqaq.com/home">打开 CSQAQ</button></div></div>
+    <div class="card"><h2>风险护栏（v0.15 补充）</h2>
+      <div class="grid g4">${num("max_drop_pct", "7 日跌幅上限（%）", 1, 1, 100)}${num("max_buy_drop_pct", "买入平台 7 日跌幅上限（%）", 1, 1, 100)}${num("mark_alert_pct", "持仓下跌提醒（%）", 1, 1, 50)}</div>
+      <p class="small muted">Steam 价 7 天跌超过上限、或买入平台（BUFF）7 天跌超过上限的饰品不选：平台先暴跌、Steam 价还没跟上时比例显得很好，卖出时往往已经跟着跌了。持仓按现价估计比计划少这么多时提醒一次。</p></div>
     <div class="card"><h2>比例到价提醒</h2>
       <label class="chk"><input type="checkbox" data-cfg-bool="auto_scan" ${c.auto_scan ? "checked" : ""}><span>App 开着时自动扫描，最好的比例低于阈值就发系统通知</span></label>
       <div class="row">${num("auto_scan_hours", "每隔几小时", 0.5, 0.5, 48)}${num("alert_below", "比例阈值", 0.01, 0.5, 1)}</div></div>
@@ -1695,6 +1727,20 @@ const ACTIONS = {
   async "itad-clear"() {
     if (!(await ask("清除 ITAD Key？", "清除后，愿望单不再显示史低和完整价格曲线；程序自己记录的价格不受影响。", "清除"))) return;
     S.cfg = await api("config", { itad_key: "" }); render(); toast("已清除");
+  },
+  async "csqaq-save"() {
+    const v = $("#csqaqToken").value.trim();
+    if (!v) throw new Error("请先粘贴 ApiToken");
+    S.cfg = await api("config", { csqaq_token: v }); render();
+    toast(S.cfg.csqaq_warning || "CSQAQ 令牌已验证并保存", !!S.cfg.csqaq_warning);
+  },
+  async "csqaq-bind"() {
+    const r = await api("csqaq/bind", {});
+    toast(r.message || "已绑定本机 IP");
+  },
+  async "csqaq-clear"() {
+    if (!(await ask("清除 CSQAQ 令牌？", "清除后，周波动回到 SkinPan 估计，持仓估值只用快照。", "清除"))) return;
+    S.cfg = await api("config", { csqaq_token: "" }); render(); toast("已清除");
   },
   async "snapshot-retry"() {
     S.busy = { label: "读取库存" }; render();

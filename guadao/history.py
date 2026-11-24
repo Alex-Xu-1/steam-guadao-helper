@@ -1,5 +1,9 @@
 """阶段 3a：饰品价格历史。
 
+v0.15 起数据来自 CSQAQ（csqaq.com 的数据开放 API，Steam 出售价近 90 天、约每天一个点），**不再请求 Steam 饰品页**：
+饰品页对这台电脑的 IP 一直限流（退避到 16 小时），而且同一个 IP 上架时也要用 Steam，抓历史会拖慢上架。
+没填 CSQAQ 令牌时不取价格历史，“周波动”用 SkinPan 7 天走势估计。下面是 v0.15 以前的说明（饰品页方案，代码保留、不再调度）：
+
 数据来源：Steam 饰品页（不登录）内嵌的公开价格历史——美元成交中位价 + 成交笔数，2014 年起按天，最近几天按小时。
 饰品页有自己的、比价格接口严格得多的限流（2026-11-23 实测：连续请求 5–6 页就被 429 锁住），所以：
 - 只在后台慢慢取：两页之间至少 POLL_GAP 秒；遇到 429（或“软限流”：200 但页面里没有任何价格历史数据）
@@ -27,7 +31,8 @@ from .paths import load_config
 POOL_SIZE = 40                # 旧版候选池大小（v0.13 起不再用）
 DONE_KEEP_DAYS = 14           # 结束 14 天内的批次里的饰品仍然取（账本的“同期市场涨跌”要用）
 WANT_DAYS = 3                 # 购物清单里的饰品，3 天内都算“要取价格历史”
-REFRESH_DAYS = 7
+REFRESH_DAYS = 1              # v0.15：CSQAQ 数据每天都在更新，每件每天取一次
+CSQAQ_GAP = 20               # v0.15：CSQAQ 两件之间隔 20 秒（每件 1–2 个请求，接口限 1 次/秒）
 POLL_GAP = 600                # 两页之间至少隔这么多秒（饰品页限流很严，实测锁住后 25 分钟以上都没解）
 BACKOFF_START = 2 * 3600
 BACKOFF_MAX = 24 * 3600
@@ -138,6 +143,8 @@ def store(name: str, pts: list[dict[str, Any]]) -> int:
     days = _aggregate_days(pts)
     with flow._db_lock:
         con = _con()
+        # 整件替换：v0.15 起价格是 CSQAQ 的人民币价，不能和以前 Steam 饰品页的美元价混在一起算涨跌
+        con.execute("DELETE FROM item_history WHERE name=?", (name,))
         con.executemany("INSERT OR REPLACE INTO item_history(name,day,median_usd,purchases) VALUES (?,?,?,?)",
                         [(name, d, v, n) for d, (v, n) in days.items()])
         con.execute("INSERT OR REPLACE INTO item_history_meta(name,fetched_at,points,first_day,error) VALUES (?,?,?,?,NULL)",
@@ -154,6 +161,24 @@ def _mark_error(name: str, msg: str) -> None:
         con.commit()
 
 
+NO_SOURCE = ("没填 CSQAQ 令牌，不取价格历史（v0.15 起不再请求 Steam 饰品页：会被限流，也会拖慢你上架）。"
+             "“周波动”先用 SkinPan 7 天走势估计；在“准备与设置”填上 CSQAQ 令牌后自动开始。")
+
+
+def source_ready() -> bool:
+    from . import csqaq
+    return csqaq.enabled()
+
+
+def fetch_points(name: str) -> list[dict[str, Any]] | None:
+    """一件饰品的 Steam 出售价历史（CSQAQ，近 90 天）：[{t, median, purchases}]；CSQAQ 没收录返回 None。"""
+    from . import csqaq
+    gid = csqaq.good_id(name)
+    if not gid:
+        return None
+    return [{"t": t, "median": p, "purchases": 0} for t, p in csqaq.chart(gid, "steam", 90)]
+
+
 def tick(now: float | None = None) -> str | None:
     """网络后台线程每 30 秒调用一次：到时间了就取一件饰品的历史。返回这次取的饰品名（没取返回 None）。"""
     _load_state()
@@ -165,20 +190,30 @@ def tick(now: float | None = None) -> str | None:
         _state["next_at"] = now + 30 * 60  # 都是新的，半小时后再看候选池有没有变化
         _save_state()
         return None
+    if not source_ready():
+        _state.update(next_at=now + 30 * 60, last_error=NO_SOURCE)
+        _save_state()
+        return None
     name = names[0]
     _state["last_name"] = name
-    # 请求前就先推后下一次：后面不管出什么异常（包括数据库锁这类非网络错误），都不会 30 秒后又请求一个 4 MB 的页面
-    _state["next_at"] = now + POLL_GAP
+    # 请求前就先推后下一次：后面不管出什么异常（包括数据库锁这类非网络错误），都不会马上又请求
+    _state["next_at"] = now + CSQAQ_GAP
     _save_state()
     try:
-        pts = market.fetch_price_history(name)
+        pts = fetch_points(name)
+        if pts is None:
+            raise FetchError("CSQAQ 没收录这件（多半是新上市的），周波动继续用 SkinPan 估计", kind="http")
     except FetchError as exc:
         if exc.status == 429 or exc.kind == "ratelimit":
             _state["backoff"] = min(BACKOFF_MAX, _state["backoff"] * 2 if _state["backoff"] else BACKOFF_START)
             _state["next_at"] = now + _state["backoff"]
-            _state["last_error"] = f"Steam 饰品页限流，{int(_state['backoff'] // 60)} 分钟后再试"
+            _state["last_error"] = f"CSQAQ 限流，{int(_state['backoff'] // 60)} 分钟后再试"
             _save_state()
             log.warning("价格历史：%s（%s）", _state["last_error"], name)
+        elif exc.kind == "forbidden":
+            _state.update(next_at=now + 30 * 60, last_error=str(exc))
+            _save_state()
+            return None
         else:
             _state["last_error"] = str(exc)
             _mark_error(name, str(exc))
@@ -210,7 +245,7 @@ def status() -> dict[str, Any]:
         log.exception("核对 SkinPan 走势来源失败")
         trend_src = None
     return {"pool": len(names), "due": len(left), "have": have, "next_in": wait, "last_error": _state["last_error"],
-            "last_ok": _state["last_ok"], "gap": POLL_GAP, "trend_source": trend_src}
+            "last_ok": _state["last_ok"], "gap": CSQAQ_GAP, "trend_source": trend_src, "source": "csqaq" if source_ready() else ""}
 
 
 # ---------------- 统计 ----------------

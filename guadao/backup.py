@@ -21,7 +21,7 @@ from typing import Any
 from . import flow, ledger, paths
 
 KEEP_AUTO = 14            # 自动备份最多留这么多个，更早的删掉；手动备份不自动删
-SECRET_KEYS = ("itad_key",)
+SECRET_KEYS = ("itad_key", "csqaq_token")
 NAME_RE = re.compile(r"^guadao-\d{8}-\d{6}(?:-\d+)?-(auto|manual|before-restore)\.zip$")
 _lock = threading.Lock()
 

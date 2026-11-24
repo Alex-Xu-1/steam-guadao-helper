@@ -277,6 +277,11 @@ class App:
             return {"backups": backup.list_backups(), "keep_auto": backup.KEEP_AUTO}
         if head == "advice":
             return wish.advice()
+        if head == "csqaq":
+            from . import csqaq
+            if len(parts) > 1 and parts[1] == "bind" and method == "POST":
+                return {"message": csqaq.bind_ip(), **csqaq.status()}
+            return csqaq.status()
         if head == "batches":
             return flow.active_batches()
         if head == "batch":
@@ -383,7 +388,7 @@ class App:
             time.sleep(30)
             if self.restoring:
                 continue
-            self.run_tasks((self.snapshot_tick, self.followup_tick, self.history_tick))
+            self.run_tasks((self.snapshot_tick, self.followup_tick, self.history_tick, self.marks_tick))
 
     @staticmethod
     def run_tasks(tasks) -> None:
@@ -421,6 +426,18 @@ class App:
     def followup_tick(self) -> None:
         """跟踪掉榜的回测候选（每 15 分钟最多一件）。"""
         backtest.followup_tick()
+
+    _last_marks = 0.0
+
+    def marks_tick(self, force: bool = False) -> list[str]:
+        """持仓估值：每 3 小时一次；某批按现价比计划少很多时通知一次。"""
+        if not force and time.time() - self._last_marks < flow.MARK_EVERY:
+            return []
+        self._last_marks = time.time()
+        msgs = flow.mark_holdings()
+        for m in msgs:
+            self.notify("marks", "挂刀助手：持仓估值", m)
+        return msgs
 
     def history_tick(self) -> None:
         """价格历史：每次最多取一件饰品的历史，自己控制节奏（饰品页限流很严）。"""

@@ -110,6 +110,11 @@ class HistoryQueueTests(unittest.TestCase):
     def setUp(self):
         isolate(self)
         self.fetched = []
+        # v0.15：价格历史来自 CSQAQ；这里假装填了令牌，数据源换成假的
+        orig_ready, orig_fetch = history.source_ready, history.fetch_points
+        self.addCleanup(setattr, history, "source_ready", orig_ready)
+        self.addCleanup(setattr, history, "fetch_points", orig_fetch)
+        history.source_ready = lambda: True
 
     def _seed_pool(self, names):
         # v0.13 起候选池 = 最近购物清单里的饰品（history.want）+ 没完成批次里的
@@ -121,19 +126,16 @@ class HistoryQueueTests(unittest.TestCase):
 
     def test_tick_fetches_one_then_waits(self):
         self._seed_pool(["A", "B"])
-        self.addCleanup(setattr, market, "fetch_price_history", market.fetch_price_history)
-        market.fetch_price_history = lambda name: self.fetched.append(name) or daily(60)
+        history.fetch_points = lambda name: self.fetched.append(name) or daily(60)
         self.assertEqual(history.tick(now=1000), "A")
         self.assertIsNone(history.tick(now=1000 + 10))           # 不到间隔不取下一件
-        self.assertEqual(history.tick(now=1000 + history.POLL_GAP + 1), "B")
-        self.assertEqual(history.due(), [])                     # 一周内不再取
+        self.assertEqual(history.tick(now=1000 + history.CSQAQ_GAP + 1), "B")
+        self.assertEqual(history.due(), [])                     # 一天内不再取
         self.assertEqual(history.status()["have"], 2)
 
     def test_backoff_on_429(self):
         self._seed_pool(["A"])
-        orig = market.fetch_price_history
-        self.addCleanup(setattr, market, "fetch_price_history", orig)
-        market.fetch_price_history = lambda name: (_ for _ in ()).throw(net.FetchError("429", status=429))
+        history.fetch_points = lambda name: (_ for _ in ()).throw(net.FetchError("429", status=429))
         history.tick(now=0)
         self.assertEqual(history._state["next_at"], history.BACKOFF_START)
         history.tick(now=history._state["next_at"])
@@ -143,18 +145,14 @@ class HistoryQueueTests(unittest.TestCase):
     def test_next_time_pushed_before_request(self):
         """非网络异常（比如数据库锁）也不会让下一轮 30 秒后又请求饰品页。"""
         self._seed_pool(["A"])
-        orig = market.fetch_price_history
-        self.addCleanup(setattr, market, "fetch_price_history", orig)
-        market.fetch_price_history = lambda name: (_ for _ in ()).throw(RuntimeError("database is locked"))
+        history.fetch_points = lambda name: (_ for _ in ()).throw(RuntimeError("database is locked"))
         with self.assertRaises(RuntimeError):
             history.tick(now=0)
-        self.assertEqual(history._state["next_at"], history.POLL_GAP)
+        self.assertEqual(history._state["next_at"], history.CSQAQ_GAP)
 
     def test_pacing_survives_restart(self):
         self._seed_pool(["A"])
-        orig = market.fetch_price_history
-        self.addCleanup(setattr, market, "fetch_price_history", orig)
-        market.fetch_price_history = lambda name: (_ for _ in ()).throw(net.FetchError("429", status=429))
+        history.fetch_points = lambda name: (_ for _ in ()).throw(net.FetchError("429", status=429))
         history.tick(now=0)
         history._state.update(next_at=0.0, backoff=0.0, loaded=False)  # 模拟重启：内存里的状态没了
         self.assertIsNone(history.tick(now=10))
@@ -164,6 +162,14 @@ class HistoryQueueTests(unittest.TestCase):
         flow.create_batch(300, PLAN_LINES)
         self.assertTrue({l["name"] for l in PLAN_LINES} <= set(history.pool()))
 
+
+    def test_no_token_no_requests(self):
+        """v0.15：没填 CSQAQ 令牌时不取价格历史，也不再请求 Steam 饰品页。"""
+        self._seed_pool(["A"])
+        history.source_ready = lambda: False
+        history.fetch_points = lambda name: self.fail("不该请求")
+        self.assertIsNone(history.tick(now=0))
+        self.assertIn("CSQAQ", history.status()["last_error"])
 
 class HistoryStatsTests(unittest.TestCase):
     def setUp(self):

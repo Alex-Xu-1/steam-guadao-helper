@@ -40,6 +40,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tf2_key_buy_cny": None,
     # v0.13 风险护栏：周波动超过这个百分比、或 7 天内涨了这么多的饰品不选（Steam 价格历史算的波动按 1.2 倍放宽）
     "max_sigma_pct": 10.0,
+    # v0.15：7 天跌幅超过这个百分比不选（Steam 价）；买入平台（BUFF）7 天跌幅超过这个也不选（平台先跌、Steam 还没跟上）
+    "max_drop_pct": 8.0,
+    "max_buy_drop_pct": 15.0,
+    # v0.15：持仓按现价估计比计划少这么多时提醒一次
+    "mark_alert_pct": 8.0,
+    # v0.15：CSQAQ 数据开放 API 令牌（csqaq.com 注册后在头像里查看；只存在本机，界面只显示末 4 位）
+    "csqaq_token": "",
     "max_rise_pct": 15.0,
     "pad_percent": 8,
     # 交易保护期（天）

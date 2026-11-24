@@ -25,7 +25,7 @@ APP_UA = "guadao/1 (local Steam balance helper; public market data only)"
 HONEST_UA_HOSTS = ("steamcommunity.com",)
 
 # 这些请求头里放着 Key：重定向到别的主机时一律去掉，不把 Key 转发给第三方
-SENSITIVE_HEADERS = {"itad-api-key", "authorization", "cookie"}
+SENSITIVE_HEADERS = {"itad-api-key", "apitoken", "authorization", "cookie"}
 
 _next_slot: dict[str, float] = {}
 _throttle_lock = threading.Lock()
@@ -210,11 +210,11 @@ def get_json(url: str, *, cache_seconds: float = 0, min_interval: float = 0.0, r
 
 
 def post_json(url: str, payload: Any, *, cache_seconds: float = 0, refresh: bool = False,
-              stale_ok: bool = False, **kw: Any) -> Any:
+              stale_ok: bool = False, reject=None, **kw: Any) -> Any:
     """POST 一段 JSON 并解析返回的 JSON。缓存按“网址 + 请求体”区分。请求头不参与缓存键，所以 Key 不会出现在文件名里。"""
     body = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return _cached_request(cache_path(url.encode() + b"\n" + body), url, lambda: get(url, data=body, **kw),
-                           cache_seconds, refresh, stale_ok)
+                           cache_seconds, refresh, stale_ok, reject)
 
 
 def get_text(url: str, **kw: Any) -> str:
