@@ -112,10 +112,12 @@ class HistoryQueueTests(unittest.TestCase):
         self.fetched = []
 
     def _seed_pool(self, names):
-        con = flow._con()
-        for n in names:
-            con.execute("INSERT INTO item_prices(name,ts,verified_ratio) VALUES (?,?,?)", (n, ledger.now(), 0.75))
-        con.commit()
+        # v0.13 起候选池 = 最近购物清单里的饰品（history.want）+ 没完成批次里的
+        history.want(list(reversed(names)))
+        w = ledger.get_state("hist_wanted", {})
+        for i, n in enumerate(names):  # 新的在前：给前面的名字更晚的时间
+            w[n] = ledger.now()[:-2] + f"{59 - i:02d}"
+        ledger.set_state("hist_wanted", w)
 
     def test_tick_fetches_one_then_waits(self):
         self._seed_pool(["A", "B"])

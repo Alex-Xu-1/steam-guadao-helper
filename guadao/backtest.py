@@ -23,6 +23,7 @@ Steam 饰品页只有 Steam 价，而且限流很严（见 history.py）。
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import sqlite3
@@ -86,6 +87,17 @@ CREATE TABLE IF NOT EXISTS skinpan_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_snap_name ON skinpan_snapshots(name, ts);
 CREATE INDEX IF NOT EXISTS idx_snap_ts ON skinpan_snapshots(ts, src);
+-- v0.13：SkinPan 的 7 天走势原始点（56 个点、每 3 小时一个、现价 = 1），每件每天只存一次。
+-- 不依赖 Steam 价格历史（经常被限流）也能自己算任意窗口的走势和波动；不参与降采样。
+CREATE TABLE IF NOT EXISTS skinpan_trend (
+  name TEXT NOT NULL,
+  market TEXT NOT NULL DEFAULT '',
+  day TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  change7 REAL,
+  points TEXT,
+  PRIMARY KEY (name, market, day)
+);
 """
 COLS = "ts,name,market,pay_usd,sale_usd,net_usd,ratio,volume,change7,sigma7,src"
 
@@ -182,17 +194,41 @@ def record_snapshot() -> int:
     自己的榜取不到（SkinPan 忙、断网）就抛异常、什么都不存；只是市场基准那页失败时照样存自己的榜。"""
     cfg = load_config()
     ts = ledger.now()
-    recs = _rows_to_records(market.skinpan_rows(cfg, pages=2, size=100), ts, "mine")
+    rows_seen = market.skinpan_rows(cfg, pages=2, size=100)
+    recs = _rows_to_records(rows_seen, ts, "mine")
     seen = {(r[1], r[2]) for r in recs}
     try:
-        for rec in _rows_to_records(market.skinpan_rows(dict(cfg, **flow.BASKET_CFG), pages=1, size=100), ts, "basket"):
+        basket_rows = market.skinpan_rows(dict(cfg, **flow.BASKET_CFG), pages=1, size=100)
+        rows_seen = rows_seen + basket_rows
+        for rec in _rows_to_records(basket_rows, ts, "basket"):
             if (rec[1], rec[2]) not in seen:
                 seen.add((rec[1], rec[2]))
                 recs.append(rec)
     except FetchError as exc:
         log.warning("SkinPan 快照：市场基准那页没取到（%s），只存自己的榜", exc)
     _insert(recs)
+    _store_trends(rows_seen, ts)
     return len(recs)
+
+
+def _store_trends(rows: list[dict[str, Any]], ts: str) -> int:
+    """每件饰品每天存一次 SkinPan 的 7 天走势原始点（INSERT OR IGNORE：当天已有就不重复存）。"""
+    day = ts[:10]
+    recs = []
+    for r in rows:
+        pts = (r.get("trend") or {}).get("points")
+        if not r.get("marketName") or not isinstance(pts, list) or not pts:
+            continue
+        recs.append((r["marketName"], r.get("market") or "", day, ts, float((r.get("trend") or {}).get("change") or 0),
+                     json.dumps([round(p, 6) if isinstance(p, (int, float)) else None for p in pts])))
+    if not recs:
+        return 0
+    with _lock:
+        con = _con()
+        n = con.executemany("INSERT OR IGNORE INTO skinpan_trend(name,market,day,ts,change7,points) VALUES (?,?,?,?,?,?)",
+                            recs).rowcount
+        con.commit()
+    return n
 
 
 def compact() -> int:
@@ -595,3 +631,79 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
     out["verdict"] = verdict
     ledger.set_state("backtest_result", {"key": _cache_key(st["last"]), "result": out})
     return out
+
+
+# ---------------- SkinPan 走势对应哪个价格（v0.13） ----------------
+
+TREND_STEP_H = 3          # SkinPan 走势点间隔（小时）
+TREND_MIN_CMP = 200       # 至少这么多组对照（且其中至少 50 组价格有明显变化）才下结论
+_trend_check_cache: dict[str, Any] = {"at": 0.0, "res": None}
+
+
+def trend_source_check(force: bool = False) -> dict[str, Any]:
+    """核对 SkinPan 的“7 日走势”是哪个价格的走势：拿存下来的走势点（现价 = 1，往前每 3 小时一个），
+    和我们自己每小时快照里同一件饰品的 Steam 价（sale）、第三方价（pay）、比例（ratio）在同一时刻的相对变化对照，
+    看哪一个对得最准（对数误差的平均绝对值最小）。结果缓存 1 小时。"""
+    now = time.time()
+    if not force and _trend_check_cache["res"] is not None and now - _trend_check_cache["at"] < 3600:
+        return _trend_check_cache["res"]
+    con = _con()
+    errs: dict[str, list[float]] = {"steam": [], "third": [], "ratio": []}
+    moved = 0
+    items = 0
+    latest = con.execute("SELECT name, market, ts, points FROM skinpan_trend t WHERE day=(SELECT MAX(day) FROM skinpan_trend "
+                         "WHERE name=t.name AND market=t.market)").fetchall()
+    for tr in latest:
+        try:
+            pts = json.loads(tr["points"])
+        except (TypeError, ValueError):
+            continue
+        t0 = datetime.fromisoformat(tr["ts"])
+        rows = con.execute("SELECT ts, pay_usd, sale_usd, ratio FROM skinpan_snapshots WHERE name=? AND market=? "
+                           "AND ts>=? AND ts<=? ORDER BY ts",
+                           (tr["name"], tr["market"], _shift(tr["ts"], -7), tr["ts"])).fetchall()
+        now_row = next((r for r in rows if r["ts"] == tr["ts"]), None)
+        if not now_row or not all(now_row[k] for k in ("pay_usd", "sale_usd", "ratio")):
+            continue
+        used = False
+        for r in rows:
+            hours = (t0 - datetime.fromisoformat(r["ts"])).total_seconds() / 3600
+            if hours < TREND_STEP_H - 0.5:
+                continue
+            steps = hours / TREND_STEP_H
+            k = len(pts) - 1 - round(steps)
+            if k < 0 or abs(steps - round(steps)) > 0.25:      # 只用和走势点时刻对得上的快照（±45 分钟）
+                continue
+            p = pts[k]
+            if not isinstance(p, (int, float)) or p <= 0 or not all(r[x] for x in ("pay_usd", "sale_usd", "ratio")):
+                continue
+            lp = math.log(p)
+            obs = {"steam": r["sale_usd"] / now_row["sale_usd"], "third": r["pay_usd"] / now_row["pay_usd"],
+                   "ratio": r["ratio"] / now_row["ratio"]}
+            for key, v in obs.items():
+                errs[key].append(abs(lp - math.log(v)))
+            moved += abs(lp) > 0.005 or any(abs(math.log(v)) > 0.005 for v in obs.values())
+            used = True
+        items += used
+    n = len(errs["steam"])
+    mae = {k: round(statistics.mean(v), 5) if v else None for k, v in errs.items()}
+    names = {"steam": "Steam 价", "third": "第三方（买入平台）价", "ratio": "比例"}
+    if n < TREND_MIN_CMP or moved < 50:
+        verdict = f"数据还不够（{n} 组对照、{items} 件饰品，其中价格有明显变化的 {moved} 组；需要至少 {TREND_MIN_CMP} 组、50 组有变化）"
+        best = None
+    else:
+        order = sorted((v, k) for k, v in mae.items() if v is not None)
+        best = order[0][1]
+        gap = order[0][0] / order[1][0] if len(order) > 1 and order[1][0] else 0
+        detail = f"平均误差：Steam 价 {mae['steam']:.4f}、第三方价 {mae['third']:.4f}、比例 {mae['ratio']:.4f}；{n} 组对照"
+        if gap < 0.5:
+            verdict = f"SkinPan 的 7 日走势是{names[best]}的走势（{detail}）"
+        elif gap < 0.8:
+            verdict = f"SkinPan 的 7 日走势大概是{names[best]}的走势（{detail}）"
+            best = None
+        else:
+            verdict = f"还分不清 SkinPan 的 7 日走势是哪个价格的（{detail}），继续积累数据"
+            best = None
+    res = {"n": n, "items": items, "moved": moved, "mae": mae, "best": best, "verdict": verdict}
+    _trend_check_cache.update(at=now, res=res)
+    return res

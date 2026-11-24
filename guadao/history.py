@@ -5,7 +5,8 @@
 - 只在后台慢慢取：两页之间至少 POLL_GAP 秒；遇到 429（或“软限流”：200 但页面里没有任何价格历史数据）
   暂停 2 小时，再遇到翻倍，最多 24 小时；节奏存在账本里，重启 App 不会重置；
 - 每件饰品最多每周更新一次（历史里本来就有过去每一天的数据）；
-- 只取“候选池”：最近复核过、比例合格的前 40 件 + 账本里买过的饰品。
+- 只取“候选池”：v0.13 起只有最近 3 天生成过的购物清单里的饰品 + 没完成的批次里的饰品（以前是最近复核过、
+  比例合格的前 40 件 + 账本里买过的，一件一件取要好几天，又常被限流，大部分根本没进过清单）。
 
 还负责记“复核价格快照”（item_prices），以及给选饰品算 90 天波动率、30 天走势。
 """
@@ -23,7 +24,8 @@ from .log import log
 from .net import FetchError
 from .paths import load_config
 
-POOL_SIZE = 40
+POOL_SIZE = 40                # 旧版候选池大小（v0.13 起不再用）
+WANT_DAYS = 3                 # 购物清单里的饰品，3 天内都算“要取价格历史”
 REFRESH_DAYS = 7
 POLL_GAP = 600                # 两页之间至少隔这么多秒（饰品页限流很严，实测锁住后 25 分钟以上都没解）
 BACKOFF_START = 2 * 3600
@@ -72,18 +74,32 @@ def record_prices(checked: list[market.Candidate]) -> int:
 
 # ---------------- 候选池与后台队列 ----------------
 
+def want(names: list[str]) -> None:
+    """生成购物清单时调用：这些饰品排进价格历史的待取队列（3 天内有效）。"""
+    if not names:
+        return
+    now = ledger.now()
+    w = {k: v for k, v in (ledger.get_state("hist_wanted", {}) or {}).items() if v >= _cutoff_want()}
+    for n in names:
+        w[n] = now
+    ledger.set_state("hist_wanted", w)
+
+
+def _cutoff_want() -> str:
+    return (datetime.now() - timedelta(days=WANT_DAYS)).replace(microsecond=0).isoformat(sep=" ")
+
+
 def pool() -> list[str]:
-    """要维护价格历史的饰品：最近 14 天复核过且比例在区间里的（按比例从好到差）前 40 件 + 账本里买过的。"""
-    cfg = load_config()
+    """要取价格历史的饰品（v0.13）：没完成的批次里的 + 最近 3 天购物清单里的（新的在前）。"""
     con = _con()
-    since = (datetime.now() - timedelta(days=14)).replace(microsecond=0).isoformat(sep=" ")
-    rows = con.execute(
-        "SELECT name, MIN(verified_ratio) r FROM item_prices WHERE ts>=? AND verified_ratio BETWEEN ? AND ? "
-        "GROUP BY name ORDER BY r LIMIT ?", (since, cfg["min_ratio"], cfg["max_ratio"], POOL_SIZE)).fetchall()
-    names = [r["name"] for r in rows]
-    for r in con.execute("SELECT name FROM lines GROUP BY name ORDER BY MAX(id) DESC LIMIT 60"):
-        if r["name"] not in names:
-            names.append(r["name"])
+    names = [r["name"] for r in con.execute(
+        "SELECT l.name FROM lines l JOIN batches b ON b.id=l.batch_id WHERE b.status NOT IN ('done','cancelled') "
+        "GROUP BY l.name ORDER BY MAX(l.id) DESC")]
+    w = ledger.get_state("hist_wanted", {}) or {}
+    cut = _cutoff_want()
+    for n, at in sorted(w.items(), key=lambda x: x[1], reverse=True):
+        if at >= cut and n not in names:
+            names.append(n)
     return names
 
 
@@ -183,8 +199,14 @@ def status() -> dict[str, Any]:
     con = _con()
     have = con.execute("SELECT COUNT(*) FROM item_history_meta WHERE points>0").fetchone()[0]
     wait = max(0, int(_state["next_at"] - time.time()))
+    try:
+        from . import backtest
+        trend_src = backtest.trend_source_check()
+    except Exception:  # 只是附带信息，出错不影响价格历史状态
+        log.exception("核对 SkinPan 走势来源失败")
+        trend_src = None
     return {"pool": len(names), "due": len(left), "have": have, "next_in": wait, "last_error": _state["last_error"],
-            "last_ok": _state["last_ok"], "gap": POLL_GAP}
+            "last_ok": _state["last_ok"], "gap": POLL_GAP, "trend_source": trend_src}
 
 
 # ---------------- 统计 ----------------

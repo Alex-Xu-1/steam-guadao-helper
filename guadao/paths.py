@@ -38,6 +38,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "case_min_steam": 2.0,
     # TF2 钥匙在国内平台的买入价（BUFF/悠悠要登录才能查，程序不登录，由你填）
     "tf2_key_buy_cny": None,
+    # v0.13 风险护栏：周波动超过这个百分比、或 7 天内涨了这么多的饰品不选（Steam 价格历史算的波动按 1.2 倍放宽）
+    "max_sigma_pct": 10.0,
+    "max_rise_pct": 15.0,
     "pad_percent": 8,
     # 交易保护期（天）
     "protection_days": 7,

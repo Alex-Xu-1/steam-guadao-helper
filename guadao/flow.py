@@ -144,6 +144,44 @@ def scan(cfg: dict[str, Any] | None = None, limit: int | None = None,
 MIN_INDEX_SAMPLES = 3  # 复核成功的饰品少于这个数时，这次扫描不记进挂刀指数
 
 
+DEFAULT_SIGMA = 0.02  # 没有波动数据时按 2%（2026-11-23 实测 SkinPan 200 件：中位数 1.6%、p90 3.3%）
+HIST_SIGMA_SLACK = 1.2  # Steam 价格历史算的周波动（日线）和 SkinPan 3 小时线的口径不同，上限放宽一点
+
+
+def item_sigma(d: dict[str, Any]) -> tuple[float | None, str]:
+    """一件饰品的周波动和来源：优先 Steam 价格历史（hist），其次 SkinPan 7 天走势。"""
+    h = d.get("hist") or {}
+    if h.get("sigma7") is not None:
+        return float(h["sigma7"]), "hist"
+    if d.get("trend_sigma7") is not None:
+        return float(d["trend_sigma7"]), "skinpan"
+    return None, ""
+
+
+def risk_ratio(ratio: float | None, sigma: float | None) -> float | None:
+    """风险调整比例 = 比例 ÷ (1 − 周波动)：和回测的主策略（k=1、不看走势）同一个公式。
+    含义：卖出时到手按“跌一个标准差”算，比例会变成多少。越低越好。"""
+    if not ratio:
+        return None
+    s = DEFAULT_SIGMA if sigma is None else sigma
+    return round(ratio / max(1 - s, 0.05), 4)
+
+
+def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
+    """风险护栏：周波动过大、或 7 天内刚冲高的饰品不选，返回原因。"""
+    sigma, src = item_sigma(d)
+    lim = float(cfg.get("max_sigma_pct") or 10) / 100
+    if sigma is not None:
+        cap = lim * (HIST_SIGMA_SLACK if src == "hist" else 1)
+        if sigma > cap:
+            return f"周波动 ±{sigma * 100:.1f}%，超过上限 {cap * 100:.0f}%（保护期 7 天里价格可能大幅波动）"
+    rise = float(cfg.get("max_rise_pct") or 15) / 100
+    ch = d.get("trend_change")
+    if ch is not None and ch >= rise:
+        return f"7 天内涨了 {ch * 100:.1f}%，刚冲高的价格让比例显得虚好，8 天后可能回落"
+    return None
+
+
 def _skip_row(d: dict[str, Any], reason: str) -> dict[str, Any]:
     return {"name": d["name"], "name_zh": d.get("name_zh") or d["name"], "platform": d.get("market"),
             "buy_each": d.get("buy_cny"), "net_each": d.get("net_each_cny"), "ratio": d.get("verified_ratio"),
@@ -195,7 +233,9 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         if other:
             notes.append("这些饰品在没完成的批次里还有，为了不让两批的库存件数互相算错，这次不选：" + "、".join(
                 f"{v['name_zh']}（第 {v['batch']} 批）" for v in list(other.values())[:6]) + "。")
-        good = [_candidate_from_dict(d) for d in candidates if d["name"] not in banned and d["name"] not in other]
+        risky = {d["name"]: r for d in candidates if kind == "skin" and (r := risk_block(d, cfg))}
+        good = [_candidate_from_dict(d) for d in candidates
+                if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
         good, demoted = rank_by_track(good)
         explain: list[dict[str, Any]] = []
         lines = market.build_plan(good, target, cfg, explain)
@@ -205,6 +245,11 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
                 explain.append(_skip_row(d, f"第 {other[d['name']]['batch']} 批里还有，两批同时有会让库存件数互相算错"))
             elif d["name"] in banned:
                 explain.append(_skip_row(d, "在黑名单里"))
+            elif d["name"] in risky:
+                explain.append(_skip_row(d, risky[d["name"]]))
+        if risky:
+            notes.append("风险护栏没选：" + "、".join((by_name[n].get("name_zh") or n) for n in list(risky)[:5])
+                         + "（原因见“看看没选的”，上限可在“准备与设置”里改）。")
         for x in explain:
             if x["name"] in demoted and x["reason"]:
                 x["reason"] += "（以前倒的时候亏得多，排名靠后）"
@@ -271,6 +316,16 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
                         "可以删掉一些件数，或者在设置里调低单件最高价。")
     log.info("购物清单：目标 ¥%.0f，引擎 %s，%d 种饰品，现金 ¥%.2f → 到手 ¥%.2f（比例 %s）%s", target, used_engine,
              len(lines), t["cash"], t["net"], t.get("ratio"), "，" + "；".join(notes) if notes else "")
+    if kind == "skin" and lines:
+        try:
+            from . import history
+            history.want([l["name"] for l in lines])  # 只给清单里的饰品取 Steam 价格历史
+        except Exception:
+            log.exception("记录价格历史待取队列失败")
+    for row in lines + skipped:  # 风险调整比例：只显示，不参与排序（等回测有结论再说）
+        sigma, src = item_sigma(row)
+        row["sigma"], row["sigma_src"] = sigma, src
+        row["risk_ratio"] = risk_ratio(row.get("ratio"), sigma)
     for x in skipped:
         x["buff_url"] = market.buff_url(x["name"], appid)
         x["youpin_url"] = market.youpin_url(x["name"], appid)
@@ -1437,18 +1492,19 @@ def get_config() -> dict[str, Any]:
 NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_price_cny": float,
            "min_steam_volume_24h": int, "kinds_per_batch": int, "scan_limit": int, "pad_percent": int, "protection_days": int,
            "auto_scan_hours": float, "alert_below": float, "wallet_cny": float, "case_min_steam": float,
-           "tf2_key_buy_cny": float}
+           "tf2_key_buy_cny": float, "max_sigma_pct": float, "max_rise_pct": float}
 
 
 FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
             "max_price_cny": "单件最高价", "min_steam_volume_24h": "Steam 24h 成交量", "kinds_per_batch": "每批分散几种", "scan_limit": "复核件数",
             "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
             "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额", "case_min_steam": "武器箱最低 Steam 价",
-            "tf2_key_buy_cny": "TF2 钥匙买入价"}
+            "tf2_key_buy_cny": "TF2 钥匙买入价", "max_sigma_pct": "周波动上限", "max_rise_pct": "7 日涨幅上限"}
 LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
           "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10), "scan_limit": (5, 60),
           "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2),
-          "wallet_cny": (0, 100000), "case_min_steam": (0.1, 1000), "tf2_key_buy_cny": (0.1, 1000)}
+          "wallet_cny": (0, 100000), "case_min_steam": (0.1, 1000), "tf2_key_buy_cny": (0.1, 1000),
+          "max_sigma_pct": (1, 100), "max_rise_pct": (1, 200)}
 BUY_MARKETS = {"buff163", "youpin", "c5game"}
 
 

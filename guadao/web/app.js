@@ -325,11 +325,11 @@ function viewPlan() {
     const t = calcTotals(p.lines);
     html += stepCard(2, "确认购物清单", "auto", `
       ${p.notes.map((n) => n.startsWith("⚠") ? `<div class="note">${esc(n)}</div>` : `<p class="small muted">· ${esc(n)}</p>`).join("")}
-      ${p.lines.length ? `<div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r opt">Steam 保守价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="Steam 24 小时成交量；括号里是最多买几件（成交量的 1/4，方便 8 天后卖掉）">24h 成交</th><th class="r opt">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r opt" title="Steam 成交中位价近 30 天的变化">30 天</th><th></th></tr></thead><tbody>
+      ${p.lines.length ? `<div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r opt">Steam 保守价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="${RISK_TIP}">风险调整</th><th class="r" title="Steam 24 小时成交量；括号里是最多买几件（成交量的 1/4，方便 8 天后卖掉）">24h 成交</th><th class="r opt">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r opt" title="Steam 成交中位价近 30 天的变化">30 天</th><th></th></tr></thead><tbody>
       ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small>${l.why ? `<small class="why">${esc(l.why)}</small>` : ""}</td>
         <td class="r"><input type="number" min="0" step="1" value="${l.qty}" ${l.cap ? `max="${l.cap}"` : ""} data-plan-qty="${i}" style="width:64px"></td>
         <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}</td><td class="r num opt">${yuan(l.steam_ref)}</td><td class="r num">${yuan(l.net_each)}</td>
-        <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td><td class="r num">${l.vol24 ?? "—"}${l.cap ? `<small class="muted">（≤${l.cap}）</small>` : ""}</td>
+        <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td>${riskCell(l)}<td class="r num">${l.vol24 ?? "—"}${l.cap ? `<small class="muted">（≤${l.cap}）</small>` : ""}</td>
         ${trendCell(l.trend_change)}${sigmaCell(l)}${trend30Cell(l)}
         <td><div class="row"><button class="btn ghost sm" data-plan-del="${i}">删除</button><button class="btn ghost sm" data-ban="${esc(l.name)}" data-ban-zh="${esc(l.name_zh)}" data-ban-plan="${i}">拉黑</button></div></td></tr>`).join("")}
       </tbody></table></div>
@@ -1138,6 +1138,13 @@ function driftCard(d) {
 
 // 周波动：两种来源噪声水平不同，分开标记和设阈值（SkinPan 7 天走势：200 件实测中位数 1.6%，p90 3.3%）
 const SIGMA_BAD = { hist: 0.08, skinpan: 0.05 };
+const RISK_TIP = "风险调整比例 = 比例 ÷ (1 − 周波动)：卖出时按“跌一个标准差”算的比例，越低越好。只用来对比，排序仍按比例（等回测有结论再决定要不要改）。没有波动数据时按 2% 算。";
+function riskCell(r) {
+  if (r.risk_ratio == null) return `<td class="r num muted">—</td>`;
+  const gap = r.ratio ? r.risk_ratio - r.ratio : 0;
+  return `<td class="r num ${ratioCls(r.risk_ratio)}" title="比例 ${r3(r.ratio)} → ${r3(r.risk_ratio)}（${r.sigma == null ? "无波动数据，按 2%" : `周波动 ±${(r.sigma * 100).toFixed(1)}%${r.sigma_src === "skinpan" ? "，SkinPan 估计" : ""}`}）">${r3(r.risk_ratio)}${gap > 0.03 ? ` <small class="ratio-bad">+${gap.toFixed(3)}</small>` : ""}</td>`;
+}
+
 function trendCell(v) {
   return v == null ? `<td class="r num muted opt">—</td>` : `<td class="r num opt">${(v * 100).toFixed(1)}%</td>`;
 }
@@ -1153,9 +1160,9 @@ function skippedBox(p) {
   const rule = p.item_budget ? `规则：按比例从好到差装满目标（目标 × ${S.cfg ? 1 + S.cfg.pad_percent / 100 : 1.08} 余量）；每种件数 ≤ Steam 日成交量的 1/4，每种最多投入 ${yuan(p.item_budget)}；种类数（${S.cfg ? S.cfg.kinds_per_batch : 4}）是上限，前几种买够了就不再加。` : "";
   return `<details class="skipped" ${S.skippedOpen ? "open" : ""}><summary>看看没选的（${sk.length} 件）和原因</summary>
     ${rule ? `<p class="small muted">${esc(rule)}</p>` : ""}
-    <div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">单价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r">24h 成交</th><th class="r">周波动</th><th>没选的原因</th><th></th></tr></thead><tbody>
+    <div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">单价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="${RISK_TIP}">风险调整</th><th class="r">24h 成交</th><th class="r">周波动</th><th>没选的原因</th><th></th></tr></thead><tbody>
     ${sk.map((x, i) => `<tr><td class="name">${esc(x.name_zh)}<small>${esc(x.name)}</small></td><td class="r num">${yuan(x.buy_each)}</td><td class="r num">${yuan(x.net_each)}</td>
-      <td class="r num ${ratioCls(x.ratio)}">${r3(x.ratio)}</td><td class="r num">${x.vol24 ?? "—"}</td>${sigmaCell(x)}
+      <td class="r num ${ratioCls(x.ratio)}">${r3(x.ratio)}</td>${riskCell(x)}<td class="r num">${x.vol24 ?? "—"}</td>${sigmaCell(x)}
       <td class="small">${esc(x.reason || "")}</td><td><button class="btn ghost sm" data-plan-add="${i}">加入清单</button></td></tr>`).join("")}
     </tbody></table></div>
     <p class="small muted">单价是扫描时的 SkinPan 换算价，加入后下单时以平台实际价格为准。</p></details>`;
@@ -1172,11 +1179,12 @@ function sigmaCell(r) {
 
 function histStatusLine(h) {
   if (!h) return "";
-  const head = `价格历史（用于“周波动 / 30 天”和以后的风险评估）：候选池 ${h.pool} 件，已有 ${h.have} 件，待更新 ${h.due} 件。`;
+  const ts = h.trend_source ? `<br>SkinPan 走势核对：${esc(h.trend_source.verdict)}` : "";
+  const head = `Steam 价格历史（用于“周波动 / 30 天”）：只取最近 3 天购物清单里和没完成批次里的饰品，共 ${h.pool} 件，已有 ${h.have} 件，待取 ${h.due} 件。没有时“周波动”用 SkinPan 7 天走势估计（带 ~）。`;
   // 限流时只说限流那一句（不再同时显示“每 10 分钟取一件”，两句会互相矛盾）
-  if (h.last_error && h.last_error.includes("限流")) return `<p class="small muted">${head}<span class="ratio-meh">${esc(h.last_error)}</span></p>`;
+  if (h.last_error && h.last_error.includes("限流")) return `<p class="small muted">${head}<span class="ratio-meh">${esc(h.last_error)}</span>${ts}</p>`;
   const pace = h.due ? `后台每 ${Math.round(h.gap / 60)} 分钟取一件${h.next_in > 90 ? `，下一件约 ${Math.round(h.next_in / 60)} 分钟后` : ""}。` : "";
-  return `<p class="small muted">${head}${pace}${h.last_error ? ` <span class="ratio-meh">${esc(h.last_error)}</span>` : ""}</p>`;
+  return `<p class="small muted">${head}${pace}${h.last_error ? ` <span class="ratio-meh">${esc(h.last_error)}</span>` : ""}${ts}</p>`;
 }
 
 function backtestCard() {
@@ -1265,7 +1273,10 @@ function pSetup() {
         ${num("min_steam_volume_24h", "Steam 24h 成交至少", 1, 1, 10000)}${num("kinds_per_batch", "每批分散几种", 1, 1, 8)}
         ${num("pad_percent", "余量（%）", 1, 0, 30)}${num("protection_days", "交易保护期（天）", 1, 1, 15)}
         ${num("case_min_steam", "武器箱最低 Steam 价（元）", 0.1, 0.1, 100)}</div>
-      <p class="small muted">最低比例用来排除“比例低得可疑”的饰品，通常是 Steam 挂单价卖不掉的冷门货。</p></div>
+      <p class="small muted">最低比例用来排除“比例低得可疑”的饰品，通常是 Steam 挂单价卖不掉的冷门货。</p>
+      <h3 style="margin-top:14px">风险护栏</h3>
+      <div class="grid g4">${num("max_sigma_pct", "周波动上限（%）", 0.5, 1, 100)}${num("max_rise_pct", "7 日涨幅上限（%）", 1, 1, 200)}</div>
+      <p class="small muted">周波动超过上限、或 7 天内涨幅超过上限的饰品不选（在购物清单的“看看没选的”里写明原因）。参考：2026-11-23 起的 2000 条 SkinPan 记录里，周波动中位数 1.6%、90% 的饰品低于 3.3%，超过 10% 的只有 1.4%。7 天跌 8% 以上的本来就不选。</p></div>
     <div class="card"><div class="row between"><h2>IsThereAnyDeal API Key（可选）</h2>
         <span class="tag ${c.itad_key_set ? "auto" : "grey"}">${c.itad_key_set ? `已设置 · …${esc(c.itad_key_hint)}` : "未设置"}</span></div>
       <p class="small muted">用来查愿望单游戏的 Steam 国区史低和完整价格历史。免费注册：登录 isthereanydeal.com，在“My Apps”里新建应用，复制 API Key。Key 只保存在本机，只发给 api.isthereanydeal.com，页面上不会再显示完整的 Key。</p>
