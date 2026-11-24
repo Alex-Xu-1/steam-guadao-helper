@@ -171,5 +171,5 @@ table.scan td.name{min-width:180px}
 .ev-wrap{position:relative}.ev-wrap [data-tip]{cursor:help}.ev-tip{white-space:pre-line;max-width:320px}
 .sale-ends{display:block;font-size:12.5px;margin-top:2px}
 /* 购买顺序表：默认固定高度、框内滚动，表头固定 */
-.order-scroll{max-height:440px;overflow-y:auto}
+.order-scroll{max-height:340px;overflow-y:auto}
 .order-scroll thead th{position:sticky;top:0;background:var(--panel);z-index:1}

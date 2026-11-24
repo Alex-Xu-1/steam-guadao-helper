@@ -190,6 +190,7 @@ function render() {
   const pages = { overview: pOverview, batch: pBatch, market: pMarket, wishlist: pWishlist, ledger: pLedger, setup: pSetup };
   m.innerHTML = (pages[S.page] || pOverview)();
   after[S.page] && after[S.page]();
+  fitOrderBox();
 }
 const after = {};
 
@@ -628,7 +629,16 @@ function adviceCard(a, compact) {
     <p class="small muted">最晚日期 = 大促开始 − 交易保护期 ${a.protection_days} 天 − 准备 ${a.buffer_days} 天。${compact ? `<button class="btn link" data-go="wishlist">去愿望单</button>` : ""}</p></div>`;
 }
 
-const ORDER_ROWS = 8;  // 收起时大约显示这么多行，其余在框里滚动
+const ORDER_ROWS = 6;  // 收起时显示前这么多行，其余在框里滚动
+
+// 收起时的高度按实际行高算（说明换行时行会变高），刚好露出表头 + 前 ORDER_ROWS 行
+function fitOrderBox() {
+  const box = document.querySelector(".order-scroll");
+  if (!box) return;
+  const row = box.querySelectorAll("tbody tr")[ORDER_ROWS - 1];
+  if (row) box.style.maxHeight = Math.ceil(row.getBoundingClientRect().bottom - box.getBoundingClientRect().top + box.scrollTop + 1) + "px";
+}
+window.addEventListener("resize", fitOrderBox);
 
 function orderTable(o) {
   const open = !!S.orderOpen;  // 默认收起：固定高度、可滚动；展开后显示全部
