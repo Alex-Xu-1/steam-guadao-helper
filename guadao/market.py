@@ -49,6 +49,7 @@ class Candidate:
     verified_ratio: float | None = None
     net_each_cny: float | None = None
     notes: list[str] = field(default_factory=list)
+    vol_basis: int | None = None        # v0.13.2 算件数上限用的成交量：今天的和平时（最近几次复核的中位数）取小
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -510,9 +511,27 @@ def case_candidates(cfg: dict[str, Any], progress=None) -> list[Candidate]:
 
 # ---------- 购物清单 ----------
 
+THIN_VOL = 30      # 日成交低于这个数算“成交稀薄”
+THIN_MAX = 3       # 成交稀薄的饰品一批最多买几件
+SELL_SHARE = 0.25  # 估算卖完时间时，假设能抢到这件饰品每天成交量的几成（同时在卖的还有别的挂刀的人）
+
+
+def vol_cap(vol: float | None) -> int:
+    """一种饰品最多买几件：日成交量的 1/4；日成交 < 30 的最多 3 件。"""
+    base = int(vol or 4)
+    cap = max(1, base // 4)
+    return min(cap, THIN_MAX) if base < THIN_VOL else cap
+
+
 def _cap(c: Candidate) -> int:
-    """一种饰品最多买几件：Steam 日成交量的 1/4（方便 8 天后卖得掉）。"""
-    return max(1, int(c.steam_vol_24h or 4) // 4)
+    return vol_cap(c.vol_basis if c.vol_basis is not None else c.steam_vol_24h)
+
+
+def sell_hours(qty: int, vol: float | None) -> float | None:
+    """粗估卖完要多久（小时）：件数 ÷（日成交量 × 能抢到的份额）。只是量级参考。"""
+    if not vol or qty <= 0:
+        return None
+    return round(qty / (vol * SELL_SHARE) * 24, 1)
 
 
 ITEM_SHARE_FLOOR = 0.35  # 每种饰品最多占这批的比例下限：种类数设得多、目标又小时，不至于把稍贵一点的好饰品挡在外面
@@ -617,7 +636,9 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any],
             "steam_ref": min(p for p in (c.steam_low_cny, c.steam_median_cny) if p) if (c.steam_low_cny or c.steam_median_cny) else None,
             "ratio": c.verified_ratio,
             "vol24": c.steam_vol_24h,
+            "vol_basis": c.vol_basis if c.vol_basis is not None else c.steam_vol_24h,
             "cap": cap,
+            "sell_hours": sell_hours(l["qty"], c.vol_basis if c.vol_basis is not None else c.steam_vol_24h),
             "trend_change": c.trend_change,
             "trend_sigma7": c.trend_sigma7,
             "why": "｜".join(why),

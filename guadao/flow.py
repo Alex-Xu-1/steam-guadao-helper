@@ -10,6 +10,7 @@ import math
 
 import json
 import re
+import statistics
 import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -182,10 +183,23 @@ def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     return None
 
 
+def recent_volumes(names: list[str], days: int = 7, min_obs: int = 3) -> dict[str, float]:
+    """最近几天复核时记下的 Steam 24h 成交量的中位数（至少 3 次记录才算）。"""
+    if not names:
+        return {}
+    since = (datetime.now() - timedelta(days=days)).replace(microsecond=0).isoformat(sep=" ")
+    q = ",".join("?" * len(names))
+    vals: dict[str, list[int]] = {}
+    for r in _con().execute(f"SELECT name, volume FROM item_prices WHERE ts>=? AND volume IS NOT NULL AND name IN ({q})",
+                            (since, *names)):
+        vals.setdefault(r["name"], []).append(r["volume"])
+    return {n: statistics.median(v) for n, v in vals.items() if len(v) >= min_obs}
+
+
 def _skip_row(d: dict[str, Any], reason: str) -> dict[str, Any]:
     return {"name": d["name"], "name_zh": d.get("name_zh") or d["name"], "platform": d.get("market"),
             "buy_each": d.get("buy_cny"), "net_each": d.get("net_each_cny"), "ratio": d.get("verified_ratio"),
-            "vol24": d.get("steam_vol_24h"), "cap": max(1, int(d.get("steam_vol_24h") or 4) // 4),
+            "vol24": d.get("steam_vol_24h"), "cap": market.vol_cap(d.get("steam_vol_24h")),
             "trend_change": d.get("trend_change"), "trend_sigma7": d.get("trend_sigma7"), "rank": None,
             "steam_ref": min([p for p in (d.get("steam_low_cny"), d.get("steam_median_cny")) if p] or [None]) if (d.get("steam_low_cny") or d.get("steam_median_cny")) else None,
             "reason": reason}
@@ -237,6 +251,16 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         good = [_candidate_from_dict(d) for d in candidates
                 if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
         good, demoted = rank_by_track(good)
+        usual = recent_volumes([c.name for c in good])
+        lowered = []
+        for c in good:  # 今天成交量比平时高很多时按平时的算，免得买太多卖不完
+            u = usual.get(c.name)
+            if u is not None and c.steam_vol_24h and u < c.steam_vol_24h:
+                c.vol_basis = int(u)
+                if market.vol_cap(u) < market.vol_cap(c.steam_vol_24h):
+                    lowered.append(f"{c.name_zh or c.name}（今天 {c.steam_vol_24h}，平时约 {int(u)}）")
+        if lowered:
+            notes.append("这些饰品今天的成交量比平时高，件数上限按平时的算：" + "、".join(lowered[:5]) + "。")
         explain: list[dict[str, Any]] = []
         lines = market.build_plan(good, target, cfg, explain)
         by_name = {d["name"]: d for d in candidates}

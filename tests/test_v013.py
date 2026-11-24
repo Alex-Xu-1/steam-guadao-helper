@@ -156,3 +156,33 @@ class RelativeTrendTests(unittest.TestCase):
                          backtest._score(dict(b, rel7=0.0), k, beta, basis))                     # 和大盘一样：不加分
         self.assertEqual(backtest.STRATEGIES[backtest.PRIMARY][3], "abs")                       # 主策略没变
         self.assertEqual(backtest.STRATEGIES[backtest.PRIMARY][2], 0.0)
+
+
+class VolumeSafetyTests(unittest.TestCase):
+    """v0.13.2：件数上限按保守的成交量算；日成交 < 30 的最多 3 件；预计卖完时间。"""
+
+    def setUp(self):
+        isolate(self)
+
+    def test_vol_cap(self):
+        self.assertEqual(market.vol_cap(20), 3)      # 20 // 4 = 5，但成交稀薄最多 3
+        self.assertEqual(market.vol_cap(8), 2)
+        self.assertEqual(market.vol_cap(30), 7)
+        self.assertEqual(market.vol_cap(None), 1)
+
+    def test_sell_hours(self):
+        self.assertEqual(market.sell_hours(4, 20), 19.2)   # 4 ÷ (20 × 1/4) 天
+        self.assertIsNone(market.sell_hours(2, 0))
+
+    def test_usual_volume_lowers_cap(self):
+        con = flow._con()
+        for i in range(4):
+            con.execute("INSERT INTO item_prices(name,ts,volume) VALUES (?,?,?)", ("FBI 人质营救队", ledger.now(), 32))
+        con.commit()
+        self.assertEqual(flow.recent_volumes(["FBI 人质营救队", "X"]), {"FBI 人质营救队": 32})
+        flow.update_config({"kinds_per_batch": 5, "pad_percent": 8, "buy_market": "c5game"})
+        p = flow.make_plan(200, candidates=dicts())               # 今天 FBI 的成交是 95
+        fbi = next(l for l in p["lines"] if l["name"] == "FBI 人质营救队")
+        self.assertEqual((fbi["vol24"], fbi["vol_basis"], fbi["cap"]), (95, 32, 8))
+        self.assertTrue(any("比平时高" in n for n in p["notes"]))
+        self.assertIsNotNone(fbi["sell_hours"])

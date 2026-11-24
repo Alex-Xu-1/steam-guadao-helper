@@ -325,12 +325,12 @@ function viewPlan() {
     const t = calcTotals(p.lines);
     html += stepCard(2, "确认购物清单", "auto", `
       ${p.notes.map((n) => n.startsWith("⚠") ? `<div class="note">${esc(n)}</div>` : `<p class="small muted">· ${esc(n)}</p>`).join("")}
-      ${p.lines.length ? `<div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r opt">Steam 保守价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="${RISK_TIP}">风险调整</th><th class="r" title="Steam 24 小时成交量；括号里是最多买几件（成交量的 1/4，方便 8 天后卖掉）">24h 成交</th><th class="r opt">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r opt" title="Steam 成交中位价近 30 天的变化">30 天</th><th></th></tr></thead><tbody>
+      ${p.lines.length ? `<div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r opt">Steam 保守价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="${RISK_TIP}">风险调整</th><th class="r" title="Steam 24 小时成交量；括号里是最多买几件：成交量的 1/4，日成交不到 30 的最多 3 件；今天成交量比平时高时按平时的算">24h 成交</th><th class="r" title="${SELL_TIP}">预计卖完</th><th class="r opt">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r opt" title="Steam 成交中位价近 30 天的变化">30 天</th><th></th></tr></thead><tbody>
       ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small>${l.why ? `<small class="why">${esc(l.why)}</small>` : ""}</td>
         <td class="r"><input type="number" min="0" step="1" value="${l.qty}" ${l.cap ? `max="${l.cap}"` : ""} data-plan-qty="${i}" style="width:64px"></td>
         <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}</td><td class="r num opt">${yuan(l.steam_ref)}</td><td class="r num">${yuan(l.net_each)}</td>
         <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td>${riskCell(l)}<td class="r num">${l.vol24 ?? "—"}${l.cap ? `<small class="muted">（≤${l.cap}）</small>` : ""}</td>
-        ${trendCell(l.trend_change)}${sigmaCell(l)}${trend30Cell(l)}
+        ${sellCell(l)}${trendCell(l.trend_change)}${sigmaCell(l)}${trend30Cell(l)}
         <td><div class="row"><button class="btn ghost sm" data-plan-del="${i}">删除</button><button class="btn ghost sm" data-ban="${esc(l.name)}" data-ban-zh="${esc(l.name_zh)}" data-ban-plan="${i}">拉黑</button></div></td></tr>`).join("")}
       </tbody></table></div>
       ${skippedBox(p)}
@@ -487,6 +487,7 @@ function viewList(b) {
         <li>勾选这批${b.appid === 440 ? "钥匙" : "饰品"}，用 SEE 的批量出售按钮，按上表价格或“最低价减一分”上架。想更快成交，可以直接卖给最高求购。</li>
         <li>挂好后回到这里，确认上表的挂单价和你实际填的一致。</li></ol>
       <p class="small muted">经验：晚上到凌晨在线人数多，通常成交更快（不是规则）。</p>
+      ${b.lines.some((l) => (l.received_qty || 0) >= 3) ? `<p class="small muted">同一件饰品有 3 件以上时，建议<b>错开价格</b>挂（比如每件差 1 分），第二天再看一眼；一次全挂在最低价，被别人压价后会一起排到后面。</p>` : ""}
       <div class="row between"><button class="btn" data-act="open-inventory">打开我的库存</button>
         <button class="btn primary" data-act="list-save">已全部挂好 →</button></div>`);
 }
@@ -1138,6 +1139,14 @@ function driftCard(d) {
 
 // 周波动：两种来源噪声水平不同，分开标记和设阈值（SkinPan 7 天走势：200 件实测中位数 1.6%，p90 3.3%）
 const SIGMA_BAD = { hist: 0.08, skinpan: 0.05 };
+const SELL_TIP = "粗估：件数 ÷（日成交量 × 1/4）。假设同时还有别人在卖，你大约能抢到每天成交的四分之一。超过 1 天标红：可能要降价或分几天卖。";
+function sellCell(l) {
+  const vol = l.vol_basis || l.vol24;
+  if (!vol || !l.qty) return `<td class="r num muted">—</td>`;
+  const h = l.qty / (vol * 0.25) * 24;
+  const txt = h < 1 ? "1 小时内" : h < 24 ? `约 ${Math.round(h)} 小时` : `约 ${(h / 24).toFixed(1)} 天`;
+  return `<td class="r num ${h > 24 ? "ratio-bad" : ""}" title="${l.vol_basis && l.vol_basis !== l.vol24 ? `按平时成交 ${l.vol_basis}/天算（今天 ${l.vol24}）` : `按成交 ${vol}/天算`}">${txt}</td>`;
+}
 const RISK_TIP = "风险调整比例 = 比例 ÷ (1 − 周波动)：卖出时按“跌一个标准差”算的比例，越低越好。只用来对比，排序仍按比例（等回测有结论再决定要不要改）。没有波动数据时按 2% 算。";
 function riskCell(r) {
   if (r.risk_ratio == null) return `<td class="r num muted">—</td>`;
