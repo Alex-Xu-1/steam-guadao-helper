@@ -37,7 +37,7 @@ class UnlockAfterNewBuyTests(unittest.TestCase):
         flow.step_back(self.bid)
         flow.step_back(self.bid)                                   # 收货 → 下单
         l = flow.get_batch(self.bid)["lines"][1]
-        flow.record_buy(self.bid, l["id"], l["qty"], 41.0)
+        flow.record_buy(self.bid, l["id"], l["qty"] + 1, 41.0)         # 真的多买了一件
         flow.finish_buying(self.bid)
         b = flow.mark_received(self.bid, {self.first["lines"][0]["id"]: 1})
         self.assertGreater(b["unlock_at"], ledger.now())

@@ -147,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         host, port = app.httpd.server_address[:2]
         LOCK_PATH.write_text(json.dumps({"url": url, "base": f"http://{host}:{port}", "token": app.token,
                                          "pid": os.getpid(), "code": code_fingerprint()}), encoding="utf-8")
+        os.chmod(LOCK_PATH, 0o600)  # 里面有接口令牌：只有自己能读
         print("挂刀助手已启动：", url, flush=True)
         if args.no_window:
             threading.Thread(target=_watch_parent, args=(app,), daemon=True).start()

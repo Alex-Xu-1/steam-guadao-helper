@@ -319,7 +319,12 @@ class SmallBugTests(unittest.TestCase):
     def test_b18_carryover_reported(self):
         b = buy_and_receive(self.fake)
         flow.end_batch_early(b["id"])  # 上一批收到了但一件没卖
-        b2 = flow.create_batch(100, PLAN_LINES[:1])
+        with self.assertRaises(flow.FlowError):  # v0.14：结束 30 天内、还有没卖的，同名饰品不能进新批次
+            flow.create_batch(100, PLAN_LINES[:1])
+        con = ledger.connect()
+        con.execute("UPDATE batches SET done_at='2000-01-01 00:00:00' WHERE id=?", (b["id"],))
+        con.commit()
+        b2 = flow.create_batch(100, PLAN_LINES[:1])  # 30 天以后放开，只提示
         self.assertEqual(b2["carryover"], {"P90 | 二西莫夫": 2})
 
     def test_b19_game_fee_minimum_is_one_fen(self):

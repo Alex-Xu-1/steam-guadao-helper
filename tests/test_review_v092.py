@@ -211,7 +211,7 @@ class SaleEndsTests(unittest.TestCase):
         market.post_json = lambda url, body, **kw: [{"id": "a", "deals": [
             {"shop": {"id": 61}, "price": {"amount": 17, "currency": "CNY"}, "cut": 75, "expiry": "2026-12-07T18:00:00Z"},
             {"shop": {"id": 35}, "price": {"amount": 9, "currency": "CNY"}, "cut": 80, "expiry": None}]}]
-        r = ORIGINAL_ITAD_PRICES(["a"], "0123456789abcdef")
+        r = ORIGINAL_ITAD_PRICES(["a"], "0123456789abcdef0123456789abcdef01234567")
         self.assertEqual(r["a"]["cut"], 75)                          # 只要 Steam（61）
         from datetime import datetime, timezone
         want = datetime(2026, 12, 7, 18, tzinfo=timezone.utc).astimezone().replace(tzinfo=None).isoformat(sep=" ")

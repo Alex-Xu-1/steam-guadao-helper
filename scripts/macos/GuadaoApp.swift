@@ -303,10 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = action.request.url else { decisionHandler(.cancel); return }
-        if url.host == "127.0.0.1" || url.scheme == "about" {
+        // 只允许本 App 自己的服务（同一个主机和端口）；外部链接由程序通过 /api/open 按白名单打开，这里一律拦下
+        let own = url.scheme == "http" && url.host == "127.0.0.1" && appURL != nil && url.port == appURL?.port
+        if own || url.scheme == "about" {
             decisionHandler(.allow)
         } else {
-            if url.scheme == "https" { NSWorkspace.shared.open(url) }
             decisionHandler(.cancel)
         }
     }
@@ -314,7 +315,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // target=_blank / window.open：同样交给默认浏览器
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let url = action.request.url, url.scheme == "https" { NSWorkspace.shared.open(url) }
+        // 新窗口（target=_blank / window.open）一律不开：界面里的外部链接都走 /api/open
         return nil
     }
 

@@ -1020,7 +1020,7 @@ def inventory_public(steamid: str) -> bool:
     try:
         data = get_json(url, min_interval=6, retries=0)
     except FetchError as exc:
-        if exc.kind == "forbidden":
+        if exc.kind == "forbidden" or exc.status == 404:
             return False
         raise _inventory_error(exc) from exc
     return isinstance(data, dict) and data.get("success") == 1
@@ -1063,7 +1063,8 @@ def _read_context(steamid: str, context: int, appid: int = 730) -> list[dict[str
         try:
             data = get_json(url, min_interval=6, retries=1)
         except FetchError as exc:
-            if exc.kind == "forbidden":
+            # 2026-11-24 实测：Steam 对读不到的库存有时返回 404 + null（以前是 401/403），交给调用方用社区库存判断是否公开
+            if exc.kind == "forbidden" or exc.status == 404:
                 return None
             raise _inventory_error(exc) from exc
         if not isinstance(data, dict) or data.get("success") != 1:

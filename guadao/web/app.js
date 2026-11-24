@@ -194,8 +194,19 @@ async function loadBatch() {
   const ids = S.batches.map((b) => b.id);
   let id = null;
   if (S.batchView !== "new") id = ids.includes(S.batchView) ? S.batchView : (ids.length ? ids[ids.length - 1] : null);
+  const prev = S.batch ? S.batch.id : null;
   S.batch = id ? await api(`batch/${id}`) : null;
+  if ((S.batch ? S.batch.id : null) !== prev) clearStepState();
 }
+
+// 每一批自己的步骤状态（收货检查、保护期库存、建议价、挂单监控、成交推算、下单草稿）：换批次时清掉
+function clearStepState() {
+  S.receipt = S.waitInfo = S.suggest = S.sell = S.watch = S.buffQuotes = null;
+  S.buyDraft = {};
+}
+
+// 后台任务回来时，用户可能已经切到别的批次：只有还在同一批时才写结果
+function sameBatch(id) { return !!(S.batch && S.batch.id === id); }
 
 function setBatchView(v) {
   S.batchView = v;
@@ -237,8 +248,9 @@ function pOverview() {
       <div class="stat"><span>完成批次</span><b>${t.batches}</b></div>
       <div class="stat"><span>现金支出</span><b>${yuan(t.cash)}</b></div>
       <div class="stat"><span>到手余额</span><b>${yuan(t.net)}</b></div>
-      <div class="stat"><span>实际比例 · 省下</span><b>${r3(t.ratio)} · ${t.saved ? yuan(t.saved) : "—"}</b></div>
+      <div class="stat"><span>已卖部分比例 · 省下</span><b>${r3(t.ratio)} · ${t.saved ? yuan(t.saved) : "—"}</b></div>
     </div>
+    ${t.unsold_cost > 0.005 ? `<p class="small ${t.cash_saved < 0 ? "ratio-bad" : "muted"}" style="margin:-4px 0 12px">把没卖掉、没到货的也算成本：全部现金比例 <b class="mono">${r3(t.cash_ratio)}</b>，${t.cash_saved >= 0 ? `相当于省下 ${yuan(t.cash_saved)}` : `比直接充值多花 ${yuan(-t.cash_saved)}`}（其中未卖出 / 没到货的成本 ${yuan(t.unsold_cost)}）。</p>` : ""}
     ${S.advice ? adviceCard(S.advice, true) : ""}
     ${eventsBoard(S.events, true)}
     <div class="card"><div class="row between"><h2>市场比例记录</h2><span class="small muted">${d.index_src === "basket" ? "市场基准：固定样本，后台每小时记一次" : "每次扫描自动记录"}；数值越低越划算</span></div>${spark(d.index)}</div>
@@ -431,7 +443,7 @@ function viewReceive(b) {
     ${r && r.hints && r.hints.length ? r.hints.map((h) => `<p class="small muted">Steam 显示：${esc(h)}</p>`).join("") : ""}
     <div class="tablewrap"><table><thead><tr><th>${b.appid === 440 ? "物品" : "饰品"}</th><th class="r">买了</th><th class="r">收到</th></tr></thead><tbody>
     ${lines.map((l) => `<tr><td class="name">${esc(l.name_zh)}</td><td class="r num">${l.bought_qty}</td>
-      <td class="r"><input type="number" min="0" max="${l.bought_qty}" step="1" value="${recMap[l.id] ?? l.bought_qty}" data-recv="${l.id}" data-bought="${l.bought_qty}" style="width:70px"></td></tr>`).join("")}
+      <td class="r"><input type="number" min="0" max="${l.bought_qty}" step="1" value="${recMap[l.id] ?? (b.received_at ? (l.received_qty ?? 0) : l.bought_qty)}" data-recv="${l.id}" data-bought="${l.bought_qty}" data-was="${b.received_at ? (l.received_qty ?? 0) : ""}" style="width:70px"></td></tr>`).join("")}
     </tbody></table></div>
     <div class="row between"><p class="muted">${b.protected ? "确认后开始计算交易保护期：按确认的时刻 + 7 天算，比 Steam 交易记录里每笔的“交易保护将持续至”稍晚，偏保守。" : "TF2 钥匙没有交易保护，确认后直接进入上架。"}</p>
       <button class="btn primary" data-act="receive-done">确认收货 →</button></div>`)
@@ -1114,13 +1126,21 @@ function pLedger() {
     ${L.batches.length ? L.batches.map((b) => `<details class="batch" ${S.batch && S.batch.id === b.id ? "open" : ""}><summary>
         <b>第 ${b.id} 批</b><span class="muted">${esc(b.created_at.slice(0, 16))} · 目标 ${yuan(b.target_cny)}</span>
         <span class="tag ${b.status === "done" ? "auto" : b.status === "cancelled" ? "grey" : "manual"}">${esc(b.status_zh)}</span>
-        <span class="num">${yuan(b.summary.cash)} → ${yuan(b.summary.net)}</span><span class="num ${ratioCls(b.summary.ratio)}" title="${b.summary.unsold ? `已卖部分比例；含 ${b.summary.unsold} 件未卖出/未到货的全部现金比例 ${r3(b.summary.cash_ratio)}` : "实际比例"}">${r3(b.summary.ratio)}${b.summary.unsold ? "*" : ""}</span></summary>
+        <span class="num">${yuan(b.summary.cash)} → ${yuan(b.summary.net)}</span><span class="num ${ratioCls(b.summary.ratio)}" title="${b.summary.unsold ? `已卖部分比例；含 ${b.summary.unsold} 件未卖出/未到货的全部现金比例 ${r3(b.summary.cash_ratio)}` : "实际比例"}">${r3(b.summary.ratio)}${b.summary.unsold && b.summary.cash_ratio != null ? ` <small class="${b.summary.cash_ratio > 1 ? "ratio-bad" : "muted"}">全部 ${r3(b.summary.cash_ratio)}</small>` : ""}</span></summary>
       <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">买入</th><th class="r">单价</th><th class="r">收到</th><th class="r">挂单价</th><th class="r">卖出</th><th class="r">到手</th><th class="r">比例</th></tr></thead><tbody>
       ${b.lines.map((l) => `<tr><td class="name">${esc(l.name_zh)}<small>${esc(l.notes || "")}</small></td><td class="r num">${l.bought_qty || 0}/${l.qty}</td><td class="r num">${yuan(l.buy_each)}</td>
         <td class="r num">${l.received_qty || 0}</td><td class="r num">${yuan(l.list_price_each)}</td><td class="r num">${l.sold_qty || 0}</td><td class="r num">${yuan(l.net_total)}</td>
         <td class="r num">${l.net_total ? r3((l.buy_each || 0) * l.sold_qty / l.net_total) : "—"}</td></tr>`).join("")}
-      </tbody></table></div></details>`).join("") : `<div class="card flat empty">还没有记录。完成第一批后，这里会显示每一笔的买入、卖出和实际比例。</div>`}
+      </tbody></table></div>${timeline(b.events)}</details>`).join("") : `<div class="card flat empty">还没有记录。完成第一批后，这里会显示每一笔的买入、卖出和实际比例。</div>`}
   </div>`;
+}
+
+// 账本里每批的时间线（批次日志）：回退、补买、解锁时间顺延都看得到
+const EV_LABEL = { plan: "生成清单", status: "进入", back: "回到上一步", rebuy: "补买", unlock: "解锁时间", end_early: "提前结束", relist: "重新上架" };
+function timeline(evs) {
+  if (!evs || !evs.length) return "";
+  return `<details class="timeline"><summary class="small muted">时间线（${evs.length} 条）</summary><ul class="small">
+    ${evs.map((e) => `<li><span class="mono muted">${esc(e.ts.slice(5, 16))}</span> ${esc(EV_LABEL[e.kind] || e.kind)}${e.detail ? `：${esc(e.detail)}` : ""}</li>`).join("")}</ul></details>`;
 }
 
 function driftCard(d) {
@@ -1496,6 +1516,16 @@ function clearDraft(id) {
   S.buyDraft = next;
 }
 
+// 批次完成：问一句要不要把到手加到“钱包现有余额”（愿望单的预算用它），点确定才改
+async function offerWallet(b) {
+  const net = b && b.summary && b.summary.net;
+  if (!(net > 0)) return;
+  const cur = Number((S.cfg && S.cfg.wallet_cny) || 0);
+  if (!(await ask("加到钱包余额？", `第 ${b.id} 批到手 ${yuan(net)}。要把它加到“钱包现有余额”吗？（${yuan(cur)} → ${yuan(cur + net)}，愿望单按这个算预算。以后也可以在愿望单页自己改。）`, "加上", false))) return;
+  try { S.cfg = await api("config", { wallet_cny: Math.round((cur + net) * 100) / 100 }); toast(`钱包余额已改为 ${yuan(S.cfg.wallet_cny)}`); }
+  catch (e) { fail(e); }
+}
+
 async function refreshBatch(data) {
   S.batch = data;
   if (data && !["done", "cancelled"].includes(data.status)) setBatchView(data.id);
@@ -1507,6 +1537,7 @@ async function refreshBatch(data) {
   $("#navDot").hidden = !(S.batches || []).length;
   if (data && data.status === "done") {
     S.lastDone = data; S.batch = null; S.plan = null; S.planTarget = null; S.poor = null;
+    setTimeout(() => offerWallet(data), 400);
     api(`batch/${data.id}/poor`).then((x) => { S.poor = x; if (S.page === "batch") render(); }).catch(() => {});
   }
   if (data && data.status === "cancelled") { S.batch = null; }
@@ -1584,7 +1615,8 @@ const ACTIONS = {
     const src = liveSrc();
     S.busy = { label: `查询${src}实时价` }; render();
     try {
-      const r = await runJob(api(`batch/${S.batch.id}/buff`, {}));
+      const bid = S.batch.id, r = await runJob(api(`batch/${bid}/buff`, {}));
+      if (!sameBatch(bid)) return;
       S.buffQuotes = r.quotes;
       toast(Object.keys(r.quotes).length ? `已更新${src}实时价` : `没取到${src}实时价，请直接看平台页面`, !Object.keys(r.quotes).length);
     } finally { S.busy = false; render(); }
@@ -1598,7 +1630,7 @@ const ACTIONS = {
   },
   async watch() {
     S.busy = { label: "检查挂单" }; render();
-    try { S.watch = await runJob(api(`batch/${S.batch.id}/watch`, {})); }
+    try { const bid = S.batch.id, r = await runJob(api(`batch/${bid}/watch`, {})); if (sameBatch(bid)) S.watch = r; }
     finally { S.busy = false; render(); }
   },
   async "wish-search"() {
@@ -1676,19 +1708,27 @@ const ACTIONS = {
   async "buy-done"() { refreshBatch(await api(`batch/${S.batch.id}/buy/done`, {})); },
   async "receive-check"() {
     S.busy = { label: "读取库存" }; render();
-    try { S.receipt = await runJob(api(`batch/${S.batch.id}/receive/check`, {})); }
+    try { const bid = S.batch.id, r = await runJob(api(`batch/${bid}/receive/check`, {})); if (sameBatch(bid)) S.receipt = r; }
     finally { S.busy = false; render(); }
   },
   async "receive-done"() {
-    const received = {};
-    $$("[data-recv]").forEach((i) => (received[i.dataset.recv] = Number(i.value)));
-    refreshBatch(await api(`batch/${S.batch.id}/receive/done`, { received }));
-    toast("已确认收货，开始计算交易保护期");
+    const received = {}, more = [];
+    $$("[data-recv]").forEach((i) => {
+      received[i.dataset.recv] = Number(i.value);
+      if (i.dataset.was !== "" && Number(i.value) > Number(i.dataset.was)) more.push(i.closest("tr").querySelector(".name").textContent.trim());
+    });
+    // 收过货的批次重新确认：有件数变多（晚到的到了），这些物品的保护期从现在算，解锁时间会往后推
+    if (more.length && !(await ask("解锁时间会往后推", `这些饰品的收到件数比上次记的多：${more.join("、")}。新收到的物品要从现在起再保护 7 天，这一批的解锁时间会推到 7 天后。只是改错了的话，先把件数改回去。`, "确认收货", false))) return;
+    const before = S.batch.unlock_at;
+    const data = await api(`batch/${S.batch.id}/receive/done`, { received });
+    refreshBatch(data);
+    if (before && data.unlock_at && data.unlock_at !== before) toast(`解锁时间改为 ${data.unlock_at.slice(5, 16)}。之前加进日历的提醒，重新点“加到日历”会更新同一条`);
+    else toast(data.status === "list" ? "已确认收货，保护期已经过了，可以上架" : "已确认收货，开始计算交易保护期");
   },
   async calendar() { await api(`batch/${S.batch.id}/calendar`, {}); toast("已用系统日历打开提醒文件，在日历里点“添加”即可"); },
   async "wait-check"() {
     S.busy = { label: "读取库存" }; render();
-    try { S.waitInfo = await runJob(api(`batch/${S.batch.id}/wait`, { check_inventory: true })); }
+    try { const bid = S.batch.id, r = await runJob(api(`batch/${bid}/wait`, { check_inventory: true })); if (sameBatch(bid)) S.waitInfo = r; }
     finally { S.busy = false; render(); }
   },
   async "list-start"() {
@@ -1701,9 +1741,11 @@ const ACTIONS = {
   async suggest() {
     S.busy = { label: "获取 Steam 实时价", progress: 0, total: 0 }; render();
     try {
-      S.suggest = await runJob(api(`batch/${S.batch.id}/list/suggest`, {}), (j) => {
+      const bid = S.batch.id;
+      const r = await runJob(api(`batch/${bid}/list/suggest`, {}), (j) => {
         const bar = $(".progress i"); if (bar && j.total) bar.style.width = Math.round(j.progress / j.total * 100) + "%";
       });
+      if (sameBatch(bid)) S.suggest = r;
     } finally { S.busy = false; render(); }
   },
   async "open-inventory"() {
@@ -1723,7 +1765,7 @@ const ACTIONS = {
   async confirm() { refreshBatch(await api(`batch/${S.batch.id}/confirm`, {})); },
   async "sell-guess"() {
     S.busy = { label: "读取库存" }; render();
-    try { S.sell = await runJob(api(`batch/${S.batch.id}/sell/guess`, {})); }
+    try { const bid = S.batch.id, r = await runJob(api(`batch/${bid}/sell/guess`, {})); if (sameBatch(bid)) S.sell = r; }
     finally { S.busy = false; render(); }
   },
   async "sell-use-gone"() {
@@ -1846,7 +1888,9 @@ async function ping() {
       toast(n.message);
       if (n.kind === "wish" && S.page === "wishlist") api("wishlist").then((w) => { S.wish = w; safeRender(); }).catch(() => {});
       if (n.kind === "unlock") {
-        if (S.page === "batch") loadBatch().then(() => { if (isEditing()) toast("批次状态有更新，保存当前输入后刷新页面即可看到"); else refreshBatch(S.batch); });
+        if (S.page === "batch" && n.batch && S.batch && n.batch !== S.batch.id) {
+          api("batches").then((x) => { S.batches = x; const t = $(".batch-tabs"); if (t) t.outerHTML = batchTabs(); }).catch(() => {});
+        } else if (S.page === "batch") loadBatch().then(() => { if (isEditing()) toast("批次状态有更新，保存当前输入后刷新页面即可看到"); else refreshBatch(S.batch); });
         else loadDash().then(safeRender);
       }
     }

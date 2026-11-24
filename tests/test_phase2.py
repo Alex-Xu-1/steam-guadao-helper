@@ -94,7 +94,7 @@ class ReviewLabelTests(unittest.TestCase):
         isolate(self)
         market.get_json = lambda url, **kw: {"reviews": [{"source": "Metascore", "score": 81, "count": 87},
                                                         {"source": "Steam", "score": 96, "count": 877115}]}
-        r = market.itad_steam_reviews("x", "0123456789abcdef")
+        r = market.itad_steam_reviews("x", "0123456789abcdef0123456789abcdef01234567")
         self.assertEqual((r["pct"], r["total"], r["desc"]), (96, 877115, "好评如潮"))
 
 

@@ -230,7 +230,7 @@ class BackupTests(unittest.TestCase):
 
     def test_create_excludes_key_and_restore_roundtrip(self):
         flow.create_batch(300, PLAN_LINES)
-        paths.update_config(lambda c: c.update(itad_key="0123456789abcdef", wallet_cny=11))
+        paths.update_config(lambda c: c.update(itad_key="0123456789abcdef0123456789abcdef01234567", wallet_cny=11))
         b = backup.create("manual")
         with zipfile.ZipFile(backup.backup_dir() / b["name"]) as z:
             cfg = json.loads(z.read("config.json"))

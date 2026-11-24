@@ -407,6 +407,9 @@ def export_xlsx(con: sqlite3.Connection, path: Path | None = None) -> Path:
     summary.add(["已卖部分成本", Formula(f"=SUMIF(批次!$D$2:$D${blast},{done},批次!$G$2:$G${blast})"), ""])
     summary.add(["综合比例", Formula('=IF(B4>0,B5/B4,"")'), "已卖部分成本 ÷ 到手余额，越低越划算"], [0, RATIO, 0])
     summary.add(["相当于省下", Formula('=IF(B4>0,B4-B5,"")'), "到手余额 − 已卖部分成本"], [0, BOLD_MONEY, 0])
+    summary.add(["全部现金比例", Formula('=IF(B4>0,B3/B4,"")'), "现金支出 ÷ 到手余额：没卖掉、没到货的也算成本，这是真实花费"],
+                [0, RATIO, 0])
+    summary.add(["未卖出 / 没到货的成本", Formula("=B3-B5"), "现金支出 − 已卖部分成本"], [0, MONEY, 0])
     return write(path, [summary, batches, detail])
 
 

@@ -98,6 +98,7 @@ def save_config(cfg: dict[str, Any]) -> None:
     with CONFIG_LOCK:
         tmp = CONFIG_PATH.with_name(f".config.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)  # 里面有 ITAD Key：只有自己能读
         os.replace(tmp, CONFIG_PATH)
 
 

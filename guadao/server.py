@@ -461,7 +461,7 @@ class App:
     def auto_scan_job(self, cfg: dict[str, Any], progress=None) -> list[dict[str, Any]]:
         rows = flow.scan(cfg, progress=progress)
         # 只看 Steam 实时复核过的结果：限流时降级的 SkinPan 数据偏乐观，不能拿来提醒“到价”
-        good = [g for g in rows if not g.get("unverified")]
+        good = [g for g in rows if not g.get("unverified") and g.get("verified_ratio")]
         if good and good[0]["verified_ratio"] <= float(cfg.get("alert_below") or 0.78):
             g = good[0]
             self.notify("alert", "挂刀助手：比例到价",
@@ -553,8 +553,11 @@ class App:
                     return self._json(403, {"error": "令牌无效，请从挂刀助手 App 打开"})
                 body: dict[str, Any] = {}
                 if method == "POST":
-                    n = int(self.headers.get("Content-Length") or 0)
-                    if n:
+                    try:
+                        n = int(self.headers.get("Content-Length") or 0)
+                    except ValueError:
+                        return self._json(400, {"error": "请求格式不对"})
+                    if n > 0:
                         try:
                             body = json.loads(self.rfile.read(min(n, 2_000_000)).decode("utf-8")) or {}
                         except ValueError:

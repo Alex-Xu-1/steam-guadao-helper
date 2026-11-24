@@ -318,12 +318,12 @@ class PurchaseConfigTests(unittest.TestCase):
         self.assertEqual(wish.default_ratio(), 0.8)
 
     def test_itad_key_masked_and_validated(self):
-        cfg = flow.update_config({"itad_key": "0123456789abcdef"})
+        cfg = flow.update_config({"itad_key": "0123456789abcdef0123456789abcdef01234567"})
         self.assertNotIn("itad_key", cfg)
         self.assertTrue(cfg["itad_key_set"])
-        self.assertEqual(cfg["itad_key_hint"], "cdef")
+        self.assertEqual(cfg["itad_key_hint"], "4567")
         self.assertNotIn("itad_key", flow.get_config())
-        self.assertEqual(wish.itad_key(), "0123456789abcdef")  # 程序内部仍能读到
+        self.assertEqual(wish.itad_key(), "0123456789abcdef0123456789abcdef01234567")  # 程序内部仍能读到
         with self.assertRaises(flow.FlowError):
             flow.update_config({"itad_key": "not a key!"})
         self.assertFalse(flow.update_config({"itad_key": ""})["itad_key_set"])

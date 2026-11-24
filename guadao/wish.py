@@ -639,7 +639,7 @@ def batch_arrival(bid: int, prot: int) -> dict[str, Any]:
         else:
             rec = l.get("received_qty")
             have = rec if rec is not None else (l.get("bought_qty") or 0)
-        net += l.get("net_total") or 0
+        # 已经卖掉的到手（net_total）已经进了钱包，不再算“预计到账”（v0.14：钱包余额里填了的话会算两遍）
         net += max(0, have - sold) * (l.get("plan_net_each") or 0)
     return {"batch": bid, "status": st, "eta": eta.isoformat(), "net": round(net, 2)}
 
@@ -757,9 +757,9 @@ def default_ratio() -> float | None:
             return s["cash_ratio"]
         if s["ratio"]:
             return s["ratio"]
-    # 累计比例：所有已完成批次里，已卖部分成本 ÷ 到手余额（只用一条 SQL，不调用 dashboard）
+    # 累计比例：所有已完成批次里，全部现金 ÷ 到手余额（v0.14：没卖掉的也算成本，不把游戏的真实花费算低）
     r = con.execute(
-        "SELECT SUM(COALESCE(l.buy_each,0)*COALESCE(l.sold_qty,0)), SUM(COALESCE(l.net_total,0)) "
+        "SELECT SUM(COALESCE(l.buy_each,0)*COALESCE(l.bought_qty,0)), SUM(COALESCE(l.net_total,0)) "
         "FROM lines l JOIN batches b ON b.id=l.batch_id WHERE b.status='done'").fetchone()
     return round(r[0] / r[1], 4) if r and r[1] else None
 

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 import webbrowser
 from datetime import datetime, timedelta
@@ -176,7 +177,7 @@ def make_ics(batch_id: int, when: str, title: str, body: str) -> Path:
     ics = "\r\n".join([
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//guadao//CN",
         "BEGIN:VEVENT",
-        f"UID:guadao-batch-{batch_id}-{start}@local",
+        f"UID:guadao-batch-{batch_id}-unlock@local", f"SEQUENCE:{int(time.time())}",
         f"DTSTAMP:{stamp}", f"DTSTART:{start}", f"DTEND:{end}",
         f"SUMMARY:{title}", f"DESCRIPTION:{body}",
         "BEGIN:VALARM", "TRIGGER:PT0M", "ACTION:DISPLAY", f"DESCRIPTION:{title}", "END:VALARM",

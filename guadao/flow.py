@@ -224,7 +224,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     used_engine = engine if kind == "skin" else "default"  # hangdao 引擎只会选饰品
     busy_names = in_other_batches(_con(), {kinds.TF2_KEY}) if kind == "tf2key" else {}
     if busy_names:
-        raise FlowError(f"第 {busy_names[kinds.TF2_KEY]['batch']} 批的 TF2 钥匙还没卖完。两批同时有钥匙会让库存件数互相算错，"
+        raise FlowError(f"{busy_names[kinds.TF2_KEY]['label']}的 TF2 钥匙还没卖完。两批同时有钥匙会让库存件数互相算错，"
                         "等那批卖完（或提前结束）再开新的钥匙批次。")
     if kind == "tf2key":
         candidates = candidates or scan(cfg, kind="tf2key")
@@ -247,7 +247,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         other = in_other_batches(_con(), {d["name"] for d in candidates})
         if other:
             notes.append("这些饰品在没完成的批次里还有，为了不让两批的库存件数互相算错，这次不选：" + "、".join(
-                f"{v['name_zh']}（第 {v['batch']} 批）" for v in list(other.values())[:6]) + "。")
+                f"{v['name_zh']}（{v['label']}）" for v in list(other.values())[:6]) + "。")
         risky = {d["name"]: r for d in candidates if kind == "skin" and (r := risk_block(d, cfg))}
         good = [_candidate_from_dict(d) for d in candidates
                 if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
@@ -267,7 +267,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         by_name = {d["name"]: d for d in candidates}
         for d in candidates:  # 选饰品之前就排除掉的，也放进“没选的”，说明原因
             if d["name"] in other:
-                explain.append(_skip_row(d, f"第 {other[d['name']]['batch']} 批里还有，两批同时有会让库存件数互相算错"))
+                explain.append(_skip_row(d, f"{other[d['name']]['label']}里还有，两批同时有会让库存件数互相算错"))
             elif d["name"] in banned:
                 explain.append(_skip_row(d, "在黑名单里"))
             elif d["name"] in risky:
@@ -303,7 +303,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         if other:
             lines = [l for l in lines if l["name"] not in other]
             notes.append("这些饰品在没完成的批次里还有，已从清单里去掉：" + "、".join(
-                f"{v['name_zh']}（第 {v['batch']} 批）" for v in other.values()) + "。")
+                f"{v['name_zh']}（{v['label']}）" for v in other.values()) + "。")
     tr = in_transit()
     if tr:
         notes.append("同时进行中：" + "；".join(f"第 {x['id']} 批（{x['status_zh']}）还有约 ¥{x['net']:.0f} 没到账" for x in tr)
@@ -335,7 +335,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，凑不满目标 ¥{target:.0f}："
                         "符合条件的饰品太少，或者每种饰品的件数受 Steam 日成交量限制（最多买日成交量的 1/4）。"
                         f"可以在设置里放宽价格或比例区间，或者分 {split['batches']} 批倒：每批约 ¥{split['each']:.0f}，"
-                        f"一批接一批大约要 {split['days']} 天。")
+                        f"几批可以同时开（每批不放同一种饰品），一批从下单到卖完大约 {split['lead_days']} 天。")
     elif lines and t["net"] > target * 1.3:
         notes.insert(0, f"⚠ 清单到手约 ¥{t['net']:.0f}，比目标 ¥{target:.0f} 多出不少：符合条件的饰品单价都偏高。"
                         "可以删掉一些件数，或者在设置里调低单件最高价。")
@@ -380,7 +380,7 @@ SPLIT_BUFFER_DAYS = 2  # 和 wish.BUFFER_DAYS 一致：下单、收货、上架�
 
 
 def split_plan(target: float, capacity: float, cfg: dict[str, Any]) -> dict[str, Any]:
-    """一批装不下时，按这次清单实际能凑到的到手额估算要分几批。同一时间只能有一批在进行，所以天数是累加的。"""
+    """一批装不下时，按这次清单实际能凑到的到手额估算要分几批。v0.11 起几批可以同时进行；days 是一批接一批时的总天数。"""
     cap = max(capacity, 1.0)
     n = max(2, math.ceil(target / cap))
     lead = int(cfg.get("protection_days") or 7) + SPLIT_BUFFER_DAYS
@@ -470,14 +470,17 @@ def create_batch(target: float, lines: list[dict[str, Any]], kind: str | None = 
     if not lines:
         raise FlowError("购物清单是空的")
     kind = kinds.norm(kind)
-    if kind != "tf2key" and any(l["name"] == kinds.TF2_KEY for l in lines):
+    keys = [l for l in lines if l["name"] == kinds.TF2_KEY]
+    if keys and len(keys) != len(lines):
+        raise FlowError("TF2 钥匙和 CS2 饰品不能放在同一批：两者的交易保护和库存位置不一样。请分成两批。")
+    if kind != "tf2key" and keys:
         kind = "tf2key"
     with _db_lock:
         con = _con()
         busy = in_other_batches(con, {l["name"] for l in lines})
         if busy:
             raise FlowError("这些饰品在别的批次里还没卖完，同时放进两批会让库存件数互相算错，请先从清单里删掉：" + "、".join(
-                f"{v['name_zh']}（第 {v['batch']} 批）" for v in busy.values()))
+                f"{v['name_zh']}（{v['label']}）" for v in busy.values()))
         bid = ledger.new_batch(con, target, lines, kind)
     snap = snapshot_inventory(bid)
     d = get_batch(bid)
@@ -556,6 +559,9 @@ def active_batches() -> list[dict[str, Any]]:
     return out
 
 
+DONE_HOLD_DAYS = 30  # 结束 30 天内、还有没卖完的批次，同名饰品不进新批次
+
+
 def in_other_batches(con, names: set[str], exclude: int | None = None) -> dict[str, dict[str, Any]]:
     """这些饰品名里，哪些还在别的没完成的批次里（已经卖完的行不算）。
 
@@ -566,19 +572,28 @@ def in_other_batches(con, names: set[str], exclude: int | None = None) -> dict[s
         return {}
     q = ",".join("?" * len(names))
     out: dict[str, dict[str, Any]] = {}
+    # v0.14：30 天内结束（含“提前结束”）、还有没记卖出的件数的批次也算——那些饰品多半还在库存或挂在市场上，
+    # 下架重挂会换新的资产 ID，被新批次当成自己的
+    done_since = (datetime.now() - timedelta(days=DONE_HOLD_DAYS)).replace(microsecond=0).isoformat(sep=" ")
     for r in con.execute(
             f"SELECT l.name, l.name_zh, b.id AS bid, b.status, l.qty, l.bought_qty, l.bought_at, l.received_qty, l.sold_qty "
-            f"FROM lines l JOIN batches b ON b.id=l.batch_id WHERE b.status NOT IN ('done','cancelled') "
-            f"AND b.id<>? AND l.name IN ({q}) ORDER BY b.id", (exclude or 0, *names)):
+            f"FROM lines l JOIN batches b ON b.id=l.batch_id "
+            f"WHERE (b.status NOT IN ('done','cancelled') OR (b.status='done' AND b.done_at>=?)) "
+            f"AND b.id<>? AND l.name IN ({q}) ORDER BY b.id", (done_since, exclude or 0, *names)):
         if r["status"] == "buy":
             have = (r["bought_qty"] or 0) if r["bought_at"] else (r["qty"] or 0)
         elif r["status"] == "receive":
             have = r["bought_qty"] or 0
+        elif r["status"] == "done":
+            have = r["received_qty"] or 0
         else:
             # 收货时记成 0 的可能只是还没到（晚到的照样会进库存），按买了几件算才不会让两批数到同一件
             have = max(r["bought_qty"] or 0, r["received_qty"] or 0)
-        if have - (r["sold_qty"] or 0) > 0 and r["name"] not in out:
-            out[r["name"]] = {"name_zh": r["name_zh"] or r["name"], "batch": int(r["bid"])}
+        left = have - (r["sold_qty"] or 0)
+        if left > 0 and r["name"] not in out:
+            done = r["status"] == "done"
+            out[r["name"]] = {"name_zh": r["name_zh"] or r["name"], "batch": int(r["bid"]), "done": done, "left": left,
+                              "label": f"第 {r['bid']} 批（已结束，还有 {left} 件没记卖出）" if done else f"第 {r['bid']} 批"}
     return out
 
 
@@ -735,11 +750,13 @@ def retry_snapshot(bid: int) -> dict[str, Any]:
 def record_buy(bid: int, line_id: int, qty: int, price: float, skipped: bool = False) -> dict[str, Any]:
     with _db_lock:
         con, b0 = _require(bid, "buy")
-        if b0["received_at"] and not skipped and qty > 0:
-            # 收过货又退回下单再买：记一笔，重新确认收货时保护期要从那时算（见 mark_received）
-            ledger.log(con, bid, "rebuy", f"line {line_id} ×{qty}")
-        if int(line_id) not in {l["id"] for l in ledger.batch_lines(con, bid)}:
+        old = {l["id"]: l for l in ledger.batch_lines(con, bid)}.get(int(line_id))
+        if old is None:
             raise FlowError("这一行不属于这一批，请刷新页面")
+        if b0["received_at"] and not skipped and qty > (old["bought_qty"] or 0):
+            # 收过货又退回下单、件数比原来多（真的又买了）：记一笔，重新确认收货时保护期要从那时算（见 mark_received）。
+            # 只改单价、件数不变或变少都不算，不会推迟解锁
+            ledger.log(con, bid, "rebuy", f"line {line_id} ×{old['bought_qty'] or 0}→{qty}")
         if skipped:
             ledger.update_line(con, line_id, bought_qty=0, buy_each=None, bought_at=ledger.now(), notes="跳过")
         else:
@@ -833,8 +850,10 @@ def mark_received(bid: int, received: dict[int, int] | None = None) -> dict[str,
             return get_batch(bid)
         fresh = ledger.unlock_time(received_at, int(cfg.get("protection_days", 7)))
         if prev_at and prev_unlock and not newer:
-            # 从后面的步骤退回来改件数（没有新买、没有多收）：沿用第一次的时间，保护期不会重新开始
-            ledger.set_status(con, bid, "wait")
+            # 从后面的步骤退回来改件数（没有新买、没有多收）：沿用第一次的时间，保护期不会重新开始。
+            # 解锁时间已经过了就直接回到上架（不经过保护期，免得后台再发一次“可以上架了”）
+            past = datetime.fromisoformat(prev_unlock) <= datetime.now()
+            ledger.set_status(con, bid, "list" if past else "wait")
             return get_batch(bid)
         if prev_at and prev_unlock:
             # 退回来以后又买了或多收了：取较晚的那个，新到的物品保护结束前不能上架
@@ -863,6 +882,12 @@ def verify_inventory(bid: int) -> dict[str, Any] | None:
     last_ev = con.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
     try:
         new = _new_assets(b)
+        if new is not None and not new and json.loads(b["inv_before"] or "[]"):
+            # 下单前库存里有东西，现在却一件都读不到（不只是新物品）：多半是 Steam 偶发返回空，不能当成“一件没收到”
+            sid = load_config().get("steamid64")
+            if not _inventory(sid, b["kind"]):
+                raise FetchError("Steam 这次返回的库存是空的（下单前明明有东西），多半是临时问题，稍后再核对一次。",
+                                 kind="network")
     except FetchError as exc:
         res = {"ok": False, "reason": str(exc), "checked_at": ledger.now()}
         new = None
@@ -906,6 +931,10 @@ def apply_inventory_counts(bid: int) -> dict[str, Any]:
         chk = json.loads(b["inv_check"]) if b["inv_check"] else None
         if not chk or not chk.get("ok"):
             raise FlowError("还没有核对过库存")
+        rows = chk.get("rows") or []
+        if rows and all(r["seen"] == 0 for r in rows) and any(r["recorded"] > 0 for r in rows):
+            raise FlowError("这次核对一件都没看到，多半是 Steam 返回不全或饰品已经挂上市场，不能按它把收到件数全改成 0。"
+                            "请点“重新核对”，或对照 Steam 交易记录手动改。")
         ids = {l["id"] for l in ledger.batch_lines(con, bid)}
         for r in chk["rows"]:
             if r["line_id"] in ids:
@@ -1510,8 +1539,11 @@ def dashboard() -> dict[str, Any]:
     return {
         "active": get_batch(aid) if aid else None,
         "actives": active_batches(),
+        # ratio / saved 只算已卖的部分；cash_ratio / cash_saved 把没卖掉、没到货的现金也算上（v0.14：真实盈亏）
         "totals": {"batches": len(done), "cash": round(cash, 2), "net": round(net, 2),
-                   "ratio": round(cost / net, 4) if net else None, "saved": round(net - cost, 2) if net else None},
+                   "ratio": round(cost / net, 4) if net else None, "saved": round(net - cost, 2) if net else None,
+                   "cash_ratio": round(cash / net, 4) if net else None, "cash_saved": round(net - cash, 2),
+                   "unsold_cost": round(cash - cost, 2)},
         "index": idx,
         "index_src": idx_src,
         "setup_done": sum(1 for v in (cfg.get("setup") or {}).values() if v),
@@ -1528,6 +1560,9 @@ def ledger_data() -> dict[str, Any]:
         d["status_zh"] = ledger.STATUS_ZH.get(b["status"], b["status"])
         d["summary"] = ledger.batch_summary(con, b["id"])
         d["lines"] = [_row(l) for l in ledger.batch_lines(con, b["id"])]
+        # v0.14 时间线：状态变化、回到上一步、补买、解锁时间顺延、提前结束、重新上架（逐行的买入 / 成交在明细表里，不重复）
+        d["events"] = [_row(e) for e in con.execute(
+            "SELECT ts, kind, detail FROM events WHERE batch_id=? AND kind NOT IN ('buy','sell') ORDER BY id", (b["id"],))]
         batches.append(d)
     tr = sorted(track_record().values(), key=lambda t: (-_track_penalty(t), -(t["sold"] or 0)))
     return {"batches": batches, "drift": drift_stats(), "track": tr}
@@ -1589,7 +1624,7 @@ def _check_itad_key(key: str) -> str:
 def update_config(patch: dict[str, Any]) -> dict[str, Any]:
     warning = ""
     key = str(patch.get("itad_key") or "").strip()
-    if key and re.fullmatch(r"[0-9a-fA-F]{16,64}", key):
+    if key and re.fullmatch(r"[0-9a-fA-F]{32,64}", key):
         warning = _check_itad_key(key)  # 网络请求放在锁外面，不挡住其他请求
     cfg = paths.update_config(lambda c: _apply_config_patch(c, patch))
     out = public_config(cfg)
@@ -1618,8 +1653,8 @@ def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
             cfg[k] = int(round(x)) if NUMERIC[k] is int else x
         elif k == "itad_key":
             key = str(v or "").strip()
-            if key and not re.fullmatch(r"[0-9a-fA-F]{16,64}", key):
-                raise FlowError("ITAD API Key 应该是一串 16–64 位的十六进制字符，请从 isthereanydeal.com/apps/my/ 复制")
+            if key and not re.fullmatch(r"[0-9a-fA-F]{32,64}", key):
+                raise FlowError("ITAD API Key 应该是一串 32–64 位的十六进制字符，请从 isthereanydeal.com/apps/my/ 复制")
             cfg["itad_key"] = key
         elif k == "auto_scan":
             cfg[k] = bool(v)

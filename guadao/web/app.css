@@ -187,3 +187,7 @@ table.plan td.name small.why { display: block; margin-top: 3px; color: var(--mut
 details.skipped { margin: 10px 0 4px; border: 1px solid var(--line); border-radius: var(--r, 10px); padding: 8px 12px; }
 details.skipped summary { cursor: pointer; color: var(--accent); font-size: 13.5px; }
 details.skipped[open] summary { margin-bottom: 6px; }
+
+/* v0.14 账本时间线 */
+details.timeline { margin: 8px 0 4px; }
+details.timeline ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.7; }
