@@ -628,14 +628,19 @@ function adviceCard(a, compact) {
     <p class="small muted">最晚日期 = 大促开始 − 交易保护期 ${a.protection_days} 天 − 准备 ${a.buffer_days} 天。${compact ? `<button class="btn link" data-go="wishlist">去愿望单</button>` : ""}</p></div>`;
 }
 
+const ORDER_ROWS = 8;  // 收起时大约显示这么多行，其余在框里滚动
+
 function orderTable(o) {
-  return `<h3 style="margin-top:14px">购买顺序建议</h3>
+  const open = !!S.orderOpen;  // 默认收起：固定高度、可滚动；展开后显示全部
+  const many = o.rows.length > ORDER_ROWS;
+  return `<div class="row between" style="margin-top:14px"><h3 style="margin:0">购买顺序建议 <span class="small muted">${o.rows.length} 个游戏</span></h3>
+    ${many ? `<div class="row tight">${open ? `<button class="btn ghost sm" data-act="order-collapse">收起</button>` : `<button class="btn ghost sm" data-act="order-expand">展开</button>`}</div>` : ""}</div>
     <p class="small muted">已在或接近史低（不高于史低 5%）的现在就买；其余等${o.sale ? esc(o.sale) : "大促"}，按能省多少排；没有史低数据的无法判断，排在最后。</p>
     <div class="grid g3">
       <div class="stat"><span>现在可用（钱包）</span><b>${yuan(o.wallet)}</b></div>
       <div class="stat"><span>大促前到账${o.arrival_eta ? `（约 ${esc(o.arrival_eta.slice(5))}）` : ""}</span><b>${o.counts_arrival ? yuan(o.incoming) : "—"}</b></div>
       <div class="stat"><span>大促时可用</span><b>${yuan(o.budget)}</b></div></div>
-    <div class="tablewrap"><table><thead><tr><th>#</th><th>游戏</th><th>什么时候买</th><th class="r">预计花费</th><th>说明</th><th class="r">用哪笔钱</th></tr></thead><tbody>
+    <div class="tablewrap ${many && !open ? "order-scroll" : ""}" id="orderBox"><table><thead><tr><th>#</th><th>游戏</th><th>什么时候买</th><th class="r">预计花费</th><th>说明</th><th class="r">用哪笔钱</th></tr></thead><tbody>
     ${o.rows.map((r, i) => `<tr class="${r.fits ? "" : "skip"}"><td class="num">${i + 1}</td><td class="name">${esc(r.name)}</td>
       <td><span class="tag ${r.when === "now" ? "auto" : r.when === "sale" ? "manual" : "grey"}">${{ now: "现在买", sale: "等大促", unknown: "无法判断" }[r.when]}</span></td>
       <td class="r num">${yuan(r.cost)}</td><td class="small">${esc(r.why)}</td><td class="r small">${r.fits ? (r.pool === "now" ? "钱包 ✓" : "大促时 ✓") : `<span class="ratio-bad">不够</span>`}</td></tr>`).join("")}
@@ -1562,6 +1567,12 @@ const ACTIONS = {
     S.scan.useForPlan = rows;
     S.plan = null; go("batch");
     setTimeout(() => toast("填好目标余额，点“生成购物清单”，会直接使用这些扫描结果"), 300);
+  },
+  async "order-expand"() { S.orderOpen = true; render(); },
+  async "order-collapse"() {
+    S.orderOpen = false; render();
+    const box = document.getElementById("orderBox");
+    if (box) { box.scrollTop = 0; box.closest(".card")?.scrollIntoView({ block: "nearest" }); }
   },
   async "pc-reset"() { if (S.pc) S.pc.zoom = null; rerenderPriceChart(); },
   async "backtest-run"() {
