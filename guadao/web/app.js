@@ -328,7 +328,7 @@ function viewPlan() {
       ${p.lines.length ? `<div class="tablewrap"><table class="plan"><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">预计单价</th><th class="r opt">Steam 保守价</th><th class="r">到手/件</th><th class="r">比例</th><th class="r" title="${RISK_TIP}">风险调整</th><th class="r" title="Steam 24 小时成交量；括号里是最多买几件：成交量的 1/4，日成交不到 30 的最多 3 件；今天成交量比平时高时按平时的算">24h 成交</th><th class="r" title="${SELL_TIP}">预计卖完</th><th class="r opt">7 日走势</th><th class="r" title="7 天涨跌的标准差，越大越容易在保护期里跌">周波动</th><th class="r opt" title="Steam 成交中位价近 30 天的变化">30 天</th><th></th></tr></thead><tbody>
       ${p.lines.map((l, i) => `<tr><td class="name">${esc(l.name_zh)}${l.unverified ? " *" : ""}<small>${esc(l.name)}</small>${l.why ? `<small class="why">${esc(l.why)}</small>` : ""}</td>
         <td class="r"><input type="number" min="0" step="1" value="${l.qty}" ${l.cap ? `max="${l.cap}"` : ""} data-plan-qty="${i}" style="width:64px"></td>
-        <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}</td><td class="r num opt">${yuan(l.steam_ref)}</td><td class="r num">${yuan(l.net_each)}</td>
+        <td class="r num">${yuan(l.buy_each)}${l.live ? ` <span class="tag auto" title="SkinPan 换算价 ${yuan(l.buy_est)}">${esc(l.live_src)} 实时</span>` : ""}${depthNote(l)}</td><td class="r num opt">${yuan(l.steam_ref)}</td><td class="r num">${yuan(l.net_each)}</td>
         <td class="r num ${ratioCls(l.ratio)}">${r3(l.ratio)}</td>${riskCell(l)}<td class="r num">${l.vol24 ?? "—"}${l.cap ? `<small class="muted">（≤${l.cap}）</small>` : ""}</td>
         ${sellCell(l)}${trendCell(l.trend_change)}${sigmaCell(l)}${trend30Cell(l)}
         <td><div class="row"><button class="btn ghost sm" data-plan-del="${i}">删除</button><button class="btn ghost sm" data-ban="${esc(l.name)}" data-ban-zh="${esc(l.name_zh)}" data-ban-plan="${i}">拉黑</button></div></td></tr>`).join("")}
@@ -687,7 +687,7 @@ function pMarket() {
         <div class="row tight"><button class="btn link sm" data-open="${esc(r.buff_url)}">BUFF</button><button class="btn link sm" data-open="${esc(r.steam_url)}">Steam</button><button class="btn link sm" data-ban="${esc(r.name)}" data-ban-zh="${esc(r.name_zh)}" data-ban-scan="${i}">拉黑</button></div></td>
       <td class="r num">${yuan(r.buy_cny)}</td><td class="r num opt">${yuan(r.steam_ref)}</td><td class="r num">${yuan(r.net_each_cny)}</td>
       <td class="r num ${ratioCls(r.verified_ratio)}">${r3(r.verified_ratio)}</td><td class="r num">${r.unverified ? "~" : ""}${r.steam_vol_24h ?? "—"}</td>
-      <td class="r num">${(r.trend_change * 100).toFixed(1)}%</td>
+      <td class="r num ${r.trend_change == null ? "muted" : ""}" ${r.trend_change == null ? `title="没有走势数据（武器箱、TF2 钥匙没有）"` : ""}>${r.trend_change == null ? "—" : (r.trend_change * 100).toFixed(1) + "%"}</td>
       ${sigmaCell(r)}
       <td class="r num">${r.hist && r.hist.trend30 != null ? (r.hist.trend30 >= 0 ? "+" : "") + (r.hist.trend30 * 100).toFixed(1) + "%" : "—"}</td></tr>`).join("")}
     </tbody></table></div>
@@ -1139,13 +1139,22 @@ function driftCard(d) {
 
 // 周波动：两种来源噪声水平不同，分开标记和设阈值（SkinPan 7 天走势：200 件实测中位数 1.6%，p90 3.3%）
 const SIGMA_BAD = { hist: 0.08, skinpan: 0.05 };
+// 买入平台的深度提示（和后端 flow.depth_warnings 同一规则；件数改了会跟着变）
+function depthNote(l) {
+  if (!l.live) return "";
+  const w = [], n = l.live_sell_num, q = l.qty || 0;
+  if (n && q > n * 0.2) w.push(`要买 ${q} 件，在售一共 ${n} 件`);
+  if (l.live_ref && l.buy_each && l.buy_each < l.live_ref * 0.95) w.push(`最低价比参考价 ¥${l.live_ref.toFixed(2)} 低 ${Math.round((1 - l.buy_each / l.live_ref) * 100)}%，这个价可能只有几件`);
+  const sub = n ? `在售 ${n} 件${l.live_ref ? ` · 参考价 ${yuan(l.live_ref)}` : ""}` : "";
+  return `<span class="depth">${sub ? `<small class="muted" style="display:block">${sub}</small>` : ""}${w.length ? `<small class="ratio-bad" style="display:block;white-space:normal" title="${esc(l.live_src)} 的免登录接口看不到最低价那一档有几件，只能这样估：后面几件可能更贵，下单前在 ${esc(l.live_src)} 页面看一眼">⚠ ${esc(w.join("；"))}</small>` : ""}</span>`;
+}
 const SELL_TIP = "粗估：件数 ÷（日成交量 × 1/4）。假设同时还有别人在卖，你大约能抢到每天成交的四分之一。超过 1 天标红：可能要降价或分几天卖。";
 function sellCell(l) {
   const vol = l.vol_basis || l.vol24;
-  if (!vol || !l.qty) return `<td class="r num muted">—</td>`;
+  if (!vol || !l.qty) return `<td class="r num muted" data-sell>—</td>`;
   const h = l.qty / (vol * 0.25) * 24;
   const txt = h < 1 ? "1 小时内" : h < 24 ? `约 ${Math.round(h)} 小时` : `约 ${(h / 24).toFixed(1)} 天`;
-  return `<td class="r num ${h > 24 ? "ratio-bad" : ""}" title="${l.vol_basis && l.vol_basis !== l.vol24 ? `按平时成交 ${l.vol_basis}/天算（今天 ${l.vol24}）` : `按成交 ${vol}/天算`}">${txt}</td>`;
+  return `<td class="r num ${h > 24 ? "ratio-bad" : ""}" data-sell title="${l.vol_basis && l.vol_basis !== l.vol24 ? `按平时成交 ${l.vol_basis}/天算（今天 ${l.vol24}）` : `按成交 ${vol}/天算`}">${txt}</td>`;
 }
 const RISK_TIP = "风险调整比例 = 比例 ÷ (1 − 周波动)：卖出时按“跌一个标准差”算的比例，越低越好。只用来对比，排序仍按比例（等回测有结论再决定要不要改）。没有波动数据时按 2% 算。";
 function riskCell(r) {
@@ -1155,7 +1164,7 @@ function riskCell(r) {
 }
 
 function trendCell(v) {
-  return v == null ? `<td class="r num muted opt">—</td>` : `<td class="r num opt">${(v * 100).toFixed(1)}%</td>`;
+  return v == null ? `<td class="r num muted opt" title="没有走势数据（武器箱、TF2 钥匙没有）">—</td>` : `<td class="r num opt">${(v * 100).toFixed(1)}%</td>`;
 }
 
 function trend30Cell(r) {
@@ -1379,7 +1388,11 @@ document.addEventListener("click", async (ev) => {
 document.addEventListener("input", (ev) => {
   const el = ev.target;
   if (el.dataset.planQty !== undefined) {
-    S.plan.lines[Number(el.dataset.planQty)].qty = Math.max(0, parseInt(el.value || "0", 10));
+    const line = S.plan.lines[Number(el.dataset.planQty)];
+    line.qty = Math.max(0, parseInt(el.value || "0", 10));
+    const tr = el.closest("tr"), dn = tr && tr.querySelector(".depth"), sc = tr && tr.querySelector("[data-sell]");
+    if (dn) dn.outerHTML = depthNote(line);
+    if (sc) sc.outerHTML = sellCell(line);
     const t = calcTotals(S.plan.lines);
     const p = el.closest(".card").querySelector(".row.between p");
     if (p) p.innerHTML = `预计花费 <b class="mono">${yuan(t.cash)}</b>，到手余额 <b class="mono">${yuan(t.net)}</b>（目标 ${yuan(S.plan.target)}），综合比例 <b class="mono ${ratioCls(t.ratio)}">${r3(t.ratio)}</b>`;

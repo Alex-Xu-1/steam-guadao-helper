@@ -98,7 +98,7 @@ def print_candidates(good: list[dict[str, Any]], top: int = 15) -> None:
         flag = "*" if c["unverified"] else ""
         rows.append([f"{i}{flag}", c["name_zh"], f"¥{c['buy_cny']:.2f}", f"¥{c['steam_ref']:.2f}",
                      f"¥{c['net_each_cny']:.2f}", f"{c['verified_ratio']:.3f}",
-                     f"~{c['steam_vol_24h']}" if flag else c["steam_vol_24h"], f"{c['trend_change'] * 100:+.1f}%"])
+                     f"~{c['steam_vol_24h']}" if flag else c["steam_vol_24h"], (f"{c['trend_change'] * 100:+.1f}%" if c.get('trend_change') is not None else "—")])
     ui.table(["#", "饰品", "第三方价", "Steam 保守价", "到手", "比例", "24h 成交", "7 日走势"], rows,
              right=[0, 2, 3, 4, 5, 6, 7])
     ui.say(ui.dim("比例 = 第三方价 ÷ Steam 到手额；Steam 价取最低挂单价和 24h 成交中位价中较低的一个。"))

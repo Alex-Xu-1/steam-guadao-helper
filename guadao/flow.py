@@ -70,7 +70,7 @@ def scan_tf2(cfg: dict[str, Any]) -> list[dict[str, Any]]:
            "steam_ref": ref, "steam_vol_24h": ov["volume"], "net_each_cny": net,
            "verified_ratio": round(buy / net, 4) if buy else None, "ref_buy_cny": ref_cny,
            "ref_ratio": round(ref_cny / net, 4) if ref_cny else None, "needs_price": not buy,
-           "unverified": False, "trend_change": 0.0, "trend_sigma7": None, "hist": None, "notes": [],
+           "unverified": False, "trend_change": None, "trend_sigma7": None, "hist": None, "notes": [],
            "skinpan_steam_cny": ref, "skinpan_ratio": round(buy / net, 4) if buy else 0.0, "volume": float(ov["volume"] or 0),
            "liquidity": "",
            "buff_url": market.buff_url(name, 440), "youpin_url": None, "steam_url": market.steam_listing_url(name, 440)}
@@ -406,6 +406,7 @@ def apply_live_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
         l["live"] = True
         l["live_src"] = q["src"]
         l["live_sell_num"] = q["sell_num"]
+        l["live_ref"] = q.get("ref")
         if l.get("net_each"):
             l["ratio"] = round(q["price"] / l["net_each"], 4)
             if l["ratio"] > cfg["max_ratio"]:
@@ -420,7 +421,27 @@ def apply_live_quotes(lines: list[dict[str, Any]], cfg: dict[str, Any],
             notes.append(f"没取到{src}实时价，单价是 SkinPan 的美元换算价，下单时以{src}页面为准。")
     if over:
         notes.append(f"按{src}实时价算，这些饰品比例超过了你设的上限，可以删掉：" + "、".join(over))
+    thin = [l.get("name_zh") or l["name"] for l in lines if depth_warnings(l)]
+    if thin:
+        notes.append(f"这些饰品按清单件数买，{src}上最低价那几件可能不够，后面几件会更贵（见单价下面的提示）：" + "、".join(thin[:5]) + "。")
     return notes
+
+
+DEPTH_SHARE = 0.2   # 要买的件数超过在售总数的 20%：最低价那一档多半不够
+REF_GAP = 0.05      # 最低价比参考价低 5% 以上：多半只有少数几件是这个价
+
+
+def depth_warnings(l: dict[str, Any]) -> list[str]:
+    """买入平台的免登录接口只给最低价、在售总数和参考价，看不到“最低价有几件”，所以只能这样估：
+    件数占在售总数太多，或最低价明显低于参考价，都说明按清单件数买，后面几件会比最低价贵。"""
+    out = []
+    n, qty = l.get("live_sell_num"), int(l.get("qty") or 0)
+    if n and qty > n * DEPTH_SHARE:
+        out.append(f"要买 {qty} 件，在售一共 {n} 件")
+    ref, p = l.get("live_ref"), l.get("buy_each")
+    if ref and p and p < ref * (1 - REF_GAP):
+        out.append(f"最低价比参考价 ¥{ref:.2f} 低 {(1 - p / ref) * 100:.0f}%，这个价可能只有几件")
+    return out
 
 
 def live_quotes_for_batch(bid: int) -> dict[str, Any]:

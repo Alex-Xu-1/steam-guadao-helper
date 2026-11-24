@@ -41,7 +41,7 @@ class Candidate:
     skinpan_ratio: float
     volume: float                # SkinPan 的成交活跃度
     liquidity: str
-    trend_change: float
+    trend_change: float | None   # SkinPan 7 天涨跌；None = 没有走势数据（武器箱、TF2 钥匙、SkinPan 没给）
     trend_sigma7: float | None = None   # SkinPan 7 天走势算出的 7 天波动率（阶段 3b 用）
     steam_low_cny: float | None = None
     steam_median_cny: float | None = None
@@ -211,7 +211,7 @@ def candidate_from_row(r: dict[str, Any], fx: float) -> Candidate:
         skinpan_ratio=round(float(r["ratio"]), 4),
         volume=float(r.get("volume") or 0),
         liquidity=r.get("liquidity") or "",
-        trend_change=float(trend.get("change") or 0),
+        trend_change=float(trend["change"]) if trend.get("change") is not None else None,
         trend_sigma7=trend_sigma7(trend.get("points")),
     )
 
@@ -280,7 +280,7 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
             stats["黑名单"] += 1
         elif c.volume and c.volume < vol_floor:
             stats["SkinPan成交量太低"] += 1
-        elif c.trend_change <= -0.08:
+        elif c.trend_change is not None and c.trend_change <= -0.08:
             stats["7日跌幅过大"] += 1
         elif not (lo_r - 0.15 <= c.skinpan_ratio <= hi_r + 0.05):  # 先排除明显不在区间里的，减少请求
             stats["SkinPan比例不在区间"] += 1
@@ -505,7 +505,7 @@ def case_candidates(cfg: dict[str, Any], progress=None) -> list[Candidate]:
             continue
         # skinpan_* 字段对武器箱没有意义：比例放在区间中间让预筛放行，Steam 价为 0（复核不到就直接丢掉，不会用假数据）
         out.append(Candidate(name=n, name_zh=n, market=src, buy_cny=q["price"], skinpan_steam_cny=0.0,
-                             skinpan_ratio=round((lo + hi) / 2, 4), volume=0.0, liquidity="", trend_change=0.0))
+                             skinpan_ratio=round((lo + hi) / 2, 4), volume=0.0, liquidity="", trend_change=None))  # 武器箱没有走势数据
     return out
 
 
@@ -692,7 +692,11 @@ def buff_quote(name: str, fresh: bool = False) -> dict[str, Any] | None:
         return None
     if price <= 0:
         return None
-    return {"price": price, "sell_num": int(d.get("sell_num") or 0),
+    try:
+        ref = float(d.get("sell_reference_price") or 0) or None  # BUFF 的参考价（大致是近期成交价），用来看最低价是不是少数几件的低价
+    except (TypeError, ValueError):
+        ref = None
+    return {"price": price, "sell_num": int(d.get("sell_num") or 0), "ref": ref,
             "buy_max": float(d.get("buy_max_price") or 0) or None, "goods_id": gid, "fresh": fresh}
 
 
