@@ -32,8 +32,9 @@ class GuardTests(unittest.TestCase):
     def test_risk_block_rules(self):
         self.assertIsNone(flow.risk_block({"trend_sigma7": 0.03, "trend_change": -0.05}, self.cfg))
         self.assertIn("周波动 ±28.4%", flow.risk_block({"trend_sigma7": 0.284}, self.cfg))
-        # Steam 价格历史算的波动按 1.2 倍放宽：11% 不拦，13% 拦
-        self.assertIsNone(flow.risk_block({"hist": {"sigma7": 0.11}, "trend_sigma7": 0.5}, self.cfg))
+        # v0.13.3：两种来源同一个上限（Steam 历史优先于 SkinPan 估计）：9% 不拦，11% 拦
+        self.assertIsNone(flow.risk_block({"hist": {"sigma7": 0.09}, "trend_sigma7": 0.5}, self.cfg))
+        self.assertIsNotNone(flow.risk_block({"hist": {"sigma7": 0.11}}, self.cfg))
         self.assertIsNotNone(flow.risk_block({"hist": {"sigma7": 0.13}}, self.cfg))
         self.assertIn("刚冲高", flow.risk_block({"trend_change": 0.15}, self.cfg))
         self.assertIsNone(flow.risk_block({"trend_change": 0.149}, self.cfg))

@@ -146,7 +146,8 @@ MIN_INDEX_SAMPLES = 3  # 复核成功的饰品少于这个数时，这次扫描�
 
 
 DEFAULT_SIGMA = 0.02  # 没有波动数据时按 2%（2026-11-23 实测 SkinPan 200 件：中位数 1.6%、p90 3.3%）
-HIST_SIGMA_SLACK = 1.2  # Steam 价格历史算的周波动（日线）和 SkinPan 3 小时线的口径不同，上限放宽一点
+# Steam 价格历史的周波动用日中位价算，比 SkinPan 的 3 小时点平滑、数值偏小，所以不放宽（v0.13 曾放宽 1.2 倍，方向反了）
+HIST_SIGMA_SLACK = 1.0
 
 
 def item_sigma(d: dict[str, Any]) -> tuple[float | None, str]:
@@ -169,7 +170,7 @@ def risk_ratio(ratio: float | None, sigma: float | None) -> float | None:
 
 
 def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
-    """风险护栏：周波动过大、或 7 天内刚冲高的饰品不选，返回原因。"""
+    """风险护栏：周波动过大、或 7 天内刚冲高的饰品不选，返回原因。两种来源用同一个上限。"""
     sigma, src = item_sigma(d)
     lim = float(cfg.get("max_sigma_pct") or 10) / 100
     if sigma is not None:
@@ -712,7 +713,10 @@ def retry_snapshot(bid: int) -> dict[str, Any]:
 
 def record_buy(bid: int, line_id: int, qty: int, price: float, skipped: bool = False) -> dict[str, Any]:
     with _db_lock:
-        con, _ = _require(bid, "buy")
+        con, b0 = _require(bid, "buy")
+        if b0["received_at"] and not skipped and qty > 0:
+            # 收过货又退回下单再买：记一笔，重新确认收货时保护期要从那时算（见 mark_received）
+            ledger.log(con, bid, "rebuy", f"line {line_id} ×{qty}")
         if int(line_id) not in {l["id"] for l in ledger.batch_lines(con, bid)}:
             raise FlowError("这一行不属于这一批，请刷新页面")
         if skipped:
@@ -782,28 +786,46 @@ def check_receipt(bid: int) -> dict[str, Any]:
 
 def mark_received(bid: int, received: dict[int, int] | None = None) -> dict[str, Any]:
     cfg = load_config()
+    unlock = None
     with _db_lock:
-        con, _ = _require(bid, "receive")
+        con, b = _require(bid, "receive")
+        prev_at, prev_unlock = b["received_at"], b["unlock_at"]
+        newer = False  # 第一次确认之后又买了 / 又收到了：这些物品的保护期从现在才开始
         for l in ledger.batch_lines(con, bid):
             if (l["bought_qty"] or 0) <= 0:
                 continue
             q = l["bought_qty"]
             if received and l["id"] in received:
                 q = max(0, min(int(received[l["id"]]), l["bought_qty"]))
+            if prev_at and q > (l["received_qty"] or 0):
+                newer = True
             ledger.update_line(con, l["id"], received_qty=q)
+        if prev_at and con.execute(
+                "SELECT 1 FROM events WHERE batch_id=? AND kind='rebuy' AND id > (SELECT COALESCE(MAX(id), 0) FROM events "
+                "WHERE batch_id=? AND kind='status' AND detail=?)", (bid, bid, ledger.STATUS_ZH["wait"])).fetchone():
+            newer = True
         received_at = ledger.now()
-        b = ledger.get_batch(con, bid)
-        if b["received_at"] and b["unlock_at"] and kinds.get(b["kind"])["protected"]:
-            # 从后面的步骤退回来重新确认：沿用第一次的收货和解锁时间（过了的话后台会马上推到上架）
-            ledger.set_status(con, bid, "wait")
-            return get_batch(bid)
-        if not kinds.get(b["kind"])["protected"]:
+        protected = kinds.get(b["kind"])["protected"]
+        if not protected:
             # TF2 钥匙没有交易保护：收到就能上架，跳过等待
             ledger.set_status(con, bid, "list", received_at=received_at, unlock_at=received_at)
             return get_batch(bid)
-        # 按“确认收货的时刻 + 保护期”算，比每笔交易实际的保护结束（交易时刻 + 7 天）稍晚：偏保守，不会提前提醒
-        unlock = ledger.unlock_time(received_at, int(cfg.get("protection_days", 7)))
-        ledger.set_status(con, bid, "wait", received_at=received_at, unlock_at=unlock)
+        fresh = ledger.unlock_time(received_at, int(cfg.get("protection_days", 7)))
+        if prev_at and prev_unlock and not newer:
+            # 从后面的步骤退回来改件数（没有新买、没有多收）：沿用第一次的时间，保护期不会重新开始
+            ledger.set_status(con, bid, "wait")
+            return get_batch(bid)
+        if prev_at and prev_unlock:
+            # 退回来以后又买了或多收了：取较晚的那个，新到的物品保护结束前不能上架
+            unlock = max(prev_unlock, fresh)
+            ledger.set_status(con, bid, "wait", received_at=received_at, unlock_at=unlock)
+            ledger.log(con, bid, "unlock", f"有新买入或新收到的物品，解锁时间改为 {unlock}")
+            if unlock == prev_unlock:
+                return get_batch(bid)
+        else:
+            # 按“确认收货的时刻 + 保护期”算，比每笔交易实际的保护结束（交易时刻 + 7 天）稍晚：偏保守，不会提前提醒
+            unlock = fresh
+            ledger.set_status(con, bid, "wait", received_at=received_at, unlock_at=unlock)
     ui.make_ics(bid, unlock, f"挂刀第 {bid} 批可以上架了", "打开挂刀助手，继续：上架 → 手机确认 → 记录成交。")
     return get_batch(bid)
 

@@ -25,6 +25,7 @@ from .net import FetchError
 from .paths import load_config
 
 POOL_SIZE = 40                # 旧版候选池大小（v0.13 起不再用）
+DONE_KEEP_DAYS = 14           # 结束 14 天内的批次里的饰品仍然取（账本的“同期市场涨跌”要用）
 WANT_DAYS = 3                 # 购物清单里的饰品，3 天内都算“要取价格历史”
 REFRESH_DAYS = 7
 POLL_GAP = 600                # 两页之间至少隔这么多秒（饰品页限流很严，实测锁住后 25 分钟以上都没解）
@@ -90,11 +91,14 @@ def _cutoff_want() -> str:
 
 
 def pool() -> list[str]:
-    """要取价格历史的饰品（v0.13）：没完成的批次里的 + 最近 3 天购物清单里的（新的在前）。"""
+    """要取价格历史的饰品（v0.13）：没完成的批次里的 + 14 天内结束的批次里的 + 最近 3 天购物清单里的（新的在前）。"""
     con = _con()
+    # 最近 14 天内结束的批次也要：账本的“同期市场涨跌”要看卖出那几天的价格（move() 要求数据不早于卖出日 2 天）
+    done_since = (datetime.now() - timedelta(days=DONE_KEEP_DAYS)).replace(microsecond=0).isoformat(sep=" ")
     names = [r["name"] for r in con.execute(
-        "SELECT l.name FROM lines l JOIN batches b ON b.id=l.batch_id WHERE b.status NOT IN ('done','cancelled') "
-        "GROUP BY l.name ORDER BY MAX(l.id) DESC")]
+        "SELECT l.name FROM lines l JOIN batches b ON b.id=l.batch_id "
+        "WHERE b.status NOT IN ('done','cancelled') OR (b.status='done' AND b.done_at>=?) "
+        "GROUP BY l.name ORDER BY MAX(l.id) DESC", (done_since,))]
     w = ledger.get_state("hist_wanted", {}) or {}
     cut = _cutoff_want()
     for n, at in sorted(w.items(), key=lambda x: x[1], reverse=True):

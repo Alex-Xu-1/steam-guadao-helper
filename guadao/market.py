@@ -598,11 +598,11 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any],
                 break
         if not added:
             break
-    # 超出太多：从单价高的开始减，保证仍然够目标
+    # 超出太多：从排名最靠后的开始减（不按单价：按单价会先减掉比例最好的那件），保证仍然够目标
     changed = True
     while changed and got > need * 1.08:
         changed = False
-        for l in sorted(lines, key=lambda x: -(x["cand"].net_each_cny or 0)):
+        for l in reversed(lines):
             n = l["cand"].net_each_cny or 0
             if l["qty"] > 0 and got - n >= need * 0.97:
                 l["qty"] -= 1
@@ -612,6 +612,7 @@ def build_plan(good: list[Candidate], target_cny: float, cfg: dict[str, Any],
     out = []
     for l in lines:
         if l["qty"] <= 0:
+            skipped.append({"cand": l["cand"], "reason": "凑目标时多出来，整件去掉了"})
             continue
         c = l["cand"]
         cap = _cap(c)
