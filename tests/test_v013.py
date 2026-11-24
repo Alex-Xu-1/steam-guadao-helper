@@ -142,3 +142,17 @@ class HistoryPoolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RelativeTrendTests(unittest.TestCase):
+    def test_relative_basis_ignores_market_move(self):
+        """全市场都跌 4%：绝对口径会给所有饰品同样的惩罚，相对口径只看相对大盘多跌/少跌。"""
+        a = {"name": "a", "ratio": 0.75, "sigma7": 0.02, "change7": -0.06, "rel7": -0.02}
+        b = {"name": "b", "ratio": 0.75, "sigma7": 0.02, "change7": -0.02, "rel7": 0.02}
+        follow_rel = [x for x in backtest.STRATEGIES if x[3] == "rel" and x[2] > 0][0]
+        _, k, beta, basis = follow_rel
+        self.assertLess(backtest._score(b, k, beta, basis), backtest._score(a, k, beta, basis))  # 少跌的排前
+        self.assertEqual(backtest._score(dict(a, rel7=0.0), k, beta, basis),
+                         backtest._score(dict(b, rel7=0.0), k, beta, basis))                     # 和大盘一样：不加分
+        self.assertEqual(backtest.STRATEGIES[backtest.PRIMARY][3], "abs")                       # 主策略没变
+        self.assertEqual(backtest.STRATEGIES[backtest.PRIMARY][2], 0.0)

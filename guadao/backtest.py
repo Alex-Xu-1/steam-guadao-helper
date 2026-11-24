@@ -59,15 +59,19 @@ COVERAGE_OK = 0.95
 BOOTSTRAP_N = 2000
 CI_ALPHA = 0.10
 LOSS_LINE = -0.05              # “亏损”：8 天后到手比计划少 5% 以上
+# (名称, k, β, 走势口径)：口径 "abs" = 饰品自己的 7 天涨跌；"rel" = 减去当天所有候选的中位数（v0.13.1），
+# 只看饰品相对大盘多涨/少跌了多少——全市场一起跌的那部分挑哪件都躲不开，不该影响排序。
 STRATEGIES = [
-    ("现在的排序（只看比例）", None, None),
-    ("风险调整 · 激进（k=0.5）", 0.5, 0.0),
-    ("风险调整 · 平衡（k=1）", 1.0, 0.0),
-    ("风险调整 · 稳健（k=1.5）", 1.5, 0.0),
-    ("平衡 + 跟随 7 天走势", 1.0, 0.5),
-    ("平衡 + 反向 7 天走势", 1.0, -0.5),
+    ("现在的排序（只看比例）", None, None, "abs"),
+    ("风险调整 · 激进（k=0.5）", 0.5, 0.0, "abs"),
+    ("风险调整 · 平衡（k=1）", 1.0, 0.0, "abs"),
+    ("风险调整 · 稳健（k=1.5）", 1.5, 0.0, "abs"),
+    ("平衡 + 跟随 7 天走势", 1.0, 0.5, "abs"),
+    ("平衡 + 反向 7 天走势", 1.0, -0.5, "abs"),
+    ("平衡 + 跟随相对大盘的走势", 1.0, 0.5, "rel"),
+    ("平衡 + 反向相对大盘的走势", 1.0, -0.5, "rel"),
 ]
-PRIMARY = 2                    # 事先指定的主策略（平衡 k=1）；其余只展示，避免“从 5 个里挑最好的”造成的假阳性
+PRIMARY = 2                    # 事先指定的主策略（平衡 k=1）；其余只展示，避免“从 7 个里挑最好的”造成的假阳性
 
 FOLLOWUP_EVERY = 15 * 60       # 跟踪掉榜饰品：每 15 分钟最多查一件（一天最多 96 件）
 
@@ -446,11 +450,12 @@ def _cache_key(last: str | None) -> str:
 
 # ---------------- 回测 ----------------
 
-def _score(c: dict[str, Any], k: float | None, beta: float | None) -> float:
+def _score(c: dict[str, Any], k: float | None, beta: float | None, basis: str = "abs") -> float:
     if k is None:
         return c["ratio"]
     sigma = c["sigma7"] if c["sigma7"] is not None else DEFAULT_SIGMA
-    mu = (beta or 0.0) * (c["change7"] or 0.0)
+    trend = c.get("rel7", 0.0) if basis == "rel" else (c["change7"] or 0.0)
+    mu = (beta or 0.0) * (trend or 0.0)
     eff = 1 + mu - k * sigma
     return c["ratio"] / max(eff, 0.05)  # 预期到手缩水越多，有效比例越高（越差）
 
@@ -536,7 +541,7 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
     con = _con()
     f = _filters(cfg)
     now_ts = ledger.now()
-    per: dict[str, list[dict[str, Any]]] = {name: [] for name, _, _ in STRATEGIES}
+    per: dict[str, list[dict[str, Any]]] = {name: [] for name, *_ in STRATEGIES}
     real_exits = total_picks = 0
     for t in _decision_times(con):
         if _shift(t, HOLD_DAYS + EXIT_TOLERANCE) > now_ts:
@@ -544,8 +549,11 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
         cands, has_exit = _day_candidates(con, t, f)
         if not has_exit or len(cands) < kinds:
             continue
-        for i, (name, k, beta) in enumerate(STRATEGIES):
-            picks = sorted(cands, key=lambda c: (_score(c, k, beta), c["name"]))[:kinds]
+        mid = statistics.median(c["change7"] or 0.0 for c in cands)
+        for c in cands:
+            c["rel7"] = (c["change7"] or 0.0) - mid
+        for i, (name, k, beta, basis) in enumerate(STRATEGIES):
+            picks = sorted(cands, key=lambda c: (_score(c, k, beta, basis), c["name"]))[:kinds]
             real = lambda c, key="exit_main": c["net_exit"] if c["net_exit"] is not None else c[key]
             plan = _batch(picks, lambda c: c["net"])[0]
             r_main, drift = _batch(picks, real)
@@ -561,12 +569,12 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
                               "unknown": sum(1 for c in miss if c["reason"] == "unknown") / len(picks)})
     decisions = len(per[STRATEGIES[0][0]])
     rows = []
-    for name, k, beta in STRATEGIES:
+    for name, k, beta, basis in STRATEGIES:
         rs = per[name]
         if not rs:
             continue
         drifts = [r["drift"] for r in rs]
-        rows.append({"name": name, "k": k, "beta": beta, "n": len(rs), "primary": name == STRATEGIES[PRIMARY][0],
+        rows.append({"name": name, "k": k, "beta": beta, "basis": basis, "n": len(rs), "primary": name == STRATEGIES[PRIMARY][0],
                      "plan_ratio": round(statistics.fmean(r["plan"] for r in rs), 4),
                      "real_ratio": round(statistics.fmean(r["real"] for r in rs), 4),
                      "real_ratio_opt": round(statistics.fmean(r["alt"] for r in rs), 4),
