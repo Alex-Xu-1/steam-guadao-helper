@@ -4,3 +4,7 @@ __pycache__/
 .DS_Store
 挂刀助手.app/
 build/
+
+# Claude Code 本地文件
+.claude/settings.local.json
+.claude/*.local
