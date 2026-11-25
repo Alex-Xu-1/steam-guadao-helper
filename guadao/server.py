@@ -14,7 +14,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from . import __version__, backtest, backup, diag, events, flow, history, market, ui, wish
+from . import __version__, backtest, backtest_hist, backup, diag, events, flow, history, market, ui, wish
 from . import log as logmod
 from .log import log
 from .net import FetchError
@@ -219,6 +219,15 @@ class App:
                 return wish.delete_sale(int(body["id"]))
             return events.list_events(include_past=True)
         if head == "backtest":
+            if len(parts) > 1 and parts[1] == "hist":
+                sub = parts[2] if len(parts) > 2 else ""
+                if sub == "fetch" and method == "POST":
+                    return backtest_hist.start_fetch("update" if body.get("mode") == "update" else "full")
+                if sub == "stop" and method == "POST":
+                    return backtest_hist.stop_fetch()
+                if sub == "run" and method == "POST":
+                    return {"job": self.jobs.start("bt-hist", lambda p: backtest_hist.run())}
+                return backtest_hist.status()
             if len(parts) > 1 and parts[1] == "run":
                 return {"job": self.jobs.start("backtest", lambda p: backtest.run())}
             return backtest.status()
@@ -388,7 +397,8 @@ class App:
             time.sleep(30)
             if self.restoring:
                 continue
-            self.run_tasks((self.snapshot_tick, self.followup_tick, self.history_tick, self.marks_tick))
+            self.run_tasks((self.snapshot_tick, self.followup_tick, self.history_tick, self.marks_tick,
+                            backtest_hist.ensure_running))
 
     @staticmethod
     def run_tasks(tasks) -> None:

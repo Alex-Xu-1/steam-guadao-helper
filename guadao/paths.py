@@ -48,6 +48,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # v0.15：CSQAQ 数据开放 API 令牌（csqaq.com 注册后在头像里查看；只存在本机，界面只显示末 4 位）
     "csqaq_token": "",
     "max_rise_pct": 15.0,
+    # v0.16：选饰品的排序。ratio = 只看比例；risk = 风险调整比例（历史回测通过、你点了按钮才会变成 risk）
+    "rank_mode": "ratio",
     "pad_percent": 8,
     # 交易保护期（天）
     "protection_days": 7,

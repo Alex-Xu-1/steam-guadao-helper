@@ -454,10 +454,39 @@ def _score(c: dict[str, Any], k: float | None, beta: float | None, basis: str = 
     if k is None:
         return c["ratio"]
     sigma = c["sigma7"] if c["sigma7"] is not None else DEFAULT_SIGMA
-    trend = c.get("rel7", 0.0) if basis == "rel" else (c["change7"] or 0.0)
+    if basis == "rel":
+        trend = c.get("rel7", 0.0)
+    elif basis == "lag":           # v0.16：BUFF 已经动了、Steam 还没跟上的部分（buff7 − steam7）
+        trend = c.get("lag7", 0.0)
+    else:
+        trend = c["change7"] or 0.0
     mu = (beta or 0.0) * (trend or 0.0)
     eff = 1 + mu - k * sigma
     return c["ratio"] / max(eff, 0.05)  # 预期到手缩水越多，有效比例越高（越差）
+
+
+def add_rel7(cands: list[dict[str, Any]]) -> None:
+    """相对大盘的走势：自己的 7 天涨跌减去当天所有候选的中位数。"""
+    if not cands:
+        return
+    mid = statistics.median(c["change7"] or 0.0 for c in cands)
+    for c in cands:
+        c["rel7"] = (c["change7"] or 0.0) - mid
+
+
+def pick(cands: list[dict[str, Any]], k: float | None, beta: float | None, basis: str, kinds: int) -> list[dict[str, Any]]:
+    """按某种排序挑前 kinds 种（同分按名字，结果可复现）。"""
+    return sorted(cands, key=lambda c: (_score(c, k, beta, basis), c["name"]))[:kinds]
+
+
+def row_stats(rs: list[dict[str, Any]]) -> dict[str, Any]:
+    """一种策略在所有决策日上的汇总：计划比例、实际比例、到手变化（均值、下 10%、最差）、亏 5% 以上的比例。"""
+    drifts = [r["drift"] for r in rs]
+    return {"n": len(rs), "plan_ratio": round(statistics.fmean(r["plan"] for r in rs), 4),
+            "real_ratio": round(statistics.fmean(r["real"] for r in rs), 4),
+            "drift": round(statistics.fmean(drifts), 4), "drift_p10": round(_p10(drifts), 4),
+            "worst_drift": round(min(drifts), 4),
+            "loss_rate": round(sum(1 for d in drifts if d < LOSS_LINE) / len(drifts), 3)}
 
 
 def _qty(c: dict[str, Any]) -> float:
@@ -549,11 +578,9 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
         cands, has_exit = _day_candidates(con, t, f)
         if not has_exit or len(cands) < kinds:
             continue
-        mid = statistics.median(c["change7"] or 0.0 for c in cands)
-        for c in cands:
-            c["rel7"] = (c["change7"] or 0.0) - mid
+        add_rel7(cands)
         for i, (name, k, beta, basis) in enumerate(STRATEGIES):
-            picks = sorted(cands, key=lambda c: (_score(c, k, beta, basis), c["name"]))[:kinds]
+            picks = pick(cands, k, beta, basis, kinds)
             real = lambda c, key="exit_main": c["net_exit"] if c["net_exit"] is not None else c[key]
             plan = _batch(picks, lambda c: c["net"])[0]
             r_main, drift = _batch(picks, real)
@@ -573,17 +600,11 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
         rs = per[name]
         if not rs:
             continue
-        drifts = [r["drift"] for r in rs]
-        rows.append({"name": name, "k": k, "beta": beta, "basis": basis, "n": len(rs), "primary": name == STRATEGIES[PRIMARY][0],
-                     "plan_ratio": round(statistics.fmean(r["plan"] for r in rs), 4),
-                     "real_ratio": round(statistics.fmean(r["real"] for r in rs), 4),
+        rows.append({"name": name, "k": k, "beta": beta, "basis": basis, "primary": name == STRATEGIES[PRIMARY][0],
+                     **row_stats(rs),
                      "real_ratio_opt": round(statistics.fmean(r["alt"] for r in rs), 4),
                      "missing": round(statistics.fmean(r["missing"] for r in rs), 3),
-                     "unknown": round(statistics.fmean(r["unknown"] for r in rs), 3),
-                     "drift": round(statistics.fmean(drifts), 4),
-                     "drift_p10": round(_p10(drifts), 4),
-                     "worst_drift": round(min(drifts), 4),
-                     "loss_rate": round(sum(1 for d in drifts if d < LOSS_LINE) / len(drifts), 3)})
+                     "unknown": round(statistics.fmean(r["unknown"] for r in rs), 3)})
     coverage = real_exits / total_picks if total_picks else 0.0
     out.update(strategies=rows, decisions=decisions, coverage=round(coverage, 3))
     if decisions < MIN_DECISIONS:

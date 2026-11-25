@@ -296,7 +296,13 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         risky = {d["name"]: r for d in candidates if kind in ("skin", "case") and (r := risk_block(d, cfg))}
         good = [_candidate_from_dict(d) for d in candidates
                 if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
-        good, demoted = rank_by_track(good)
+        risk_rank = cfg.get("rank_mode") == "risk"
+        good, demoted = rank_by_track(good, {d["name"]: item_sigma(d)[0] for d in candidates} if risk_rank else None)
+        if risk_rank:
+            notes.append("按风险调整比例排序（历史回测通过后你选的；可在“准备与设置”改回只看比例）。")
+            from . import backtest_hist
+            if backtest_hist.in_event(datetime.now(backtest_hist.BJ).date().isoformat(), backtest_hist._event_windows()):
+                notes.append("现在是 Major / Steam 大促前后，价格偏离平常；回测结论主要来自平常的日子，这几天的排序仅供参考。")
         usual = recent_volumes([c.name for c in good])
         lowered = []
         for c in good:  # 今天成交量比平时高很多时按平时的算，免得买太多卖不完
@@ -404,7 +410,7 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
     for x in skipped:
         x["buff_url"] = market.buff_url(x["name"], appid)
         x["youpin_url"] = market.youpin_url(x["name"], appid)
-    return {"target": target, "engine": used_engine, "lines": lines, "notes": notes, "totals": t, "split": split,
+    return {"target": target, "engine": used_engine, "rank_mode": cfg.get("rank_mode") or "ratio", "lines": lines, "notes": notes, "totals": t, "split": split,
             "kind": kind, "skipped": skipped, "item_budget": round(market.item_budget(
                 target * (1 + cfg.get("pad_percent", 8) / 100), int(cfg.get("kinds_per_batch", 4))), 2)}
 
@@ -1635,15 +1641,34 @@ def _track_penalty(t: dict[str, Any]) -> float:
     return p
 
 
-def rank_by_track(good: list[market.Candidate]) -> tuple[list[market.Candidate], dict[str, str]]:
-    """按战绩软降权：不删除，只把以前亏得多的饰品往后排（比例乘以 1+惩罚再稳定排序）。"""
+RANK_MODES = ("ratio", "risk")
+
+
+def hist_passed() -> bool:
+    """v0.16：历史回测按事先定好的六条判定通过了没有（只有通过了才允许改用风险调整排序）。"""
+    try:
+        from . import backtest_hist
+        r = backtest_hist.status().get("result") or {}
+    except Exception:  # pragma: no cover
+        log.exception("读取历史回测结果失败")
+        return False
+    return bool(r.get("better"))
+
+
+def rank_by_track(good: list[market.Candidate], sigmas: dict[str, float | None] | None = None
+                  ) -> tuple[list[market.Candidate], dict[str, str]]:
+    """按战绩软降权：不删除，只把以前亏得多的饰品往后排（比例乘以 1+惩罚再稳定排序）。
+    sigmas 不是 None 时（v0.16 rank_mode = risk）按风险调整比例排：比例 ÷ (1 − 周波动)，和回测主策略同一个公式。"""
     tr = track_record()
     demoted: dict[str, str] = {}
     def key(c: market.Candidate) -> float:
         pen = _track_penalty(tr[c.name]) if c.name in tr else 0.0
         if pen > 0:
             demoted[c.name] = c.name_zh or c.name
-        return (c.verified_ratio or c.skinpan_ratio or 9) * (1 + pen)
+        base = c.verified_ratio or c.skinpan_ratio or 9
+        if sigmas is not None and base != 9:
+            base = risk_ratio(base, sigmas.get(c.name)) or base
+        return base * (1 + pen)
     # 没拿到 Steam 实时价的（未复核）一律排在复核过的后面：SkinPan 价格偏乐观，只在复核过的凑不够时才用
     keyed = [(("未复核" in c.notes), key(c), i, c) for i, c in enumerate(good)]
     keyed.sort(key=lambda x: (x[0], x[1], x[2]))
@@ -1817,6 +1842,12 @@ def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
         elif k == "scan_kind":
             if v not in kinds.KINDS:
                 raise FlowError("不认识的类型")
+            cfg[k] = v
+        elif k == "rank_mode":
+            if v not in RANK_MODES:
+                raise FlowError("不认识的排序方式")
+            if v == "risk" and cfg.get(k) != "risk" and not hist_passed():
+                raise FlowError("历史回测还没通过事先定好的判定，暂时不能改用风险调整排序")
             cfg[k] = v
         elif k in NUMERIC:
             name = FIELD_ZH.get(k, k)
