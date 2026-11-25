@@ -1298,8 +1298,9 @@ function histCard() {
     <p class="small muted">用 CSQAQ 的 BUFF 和 Steam 日价回放过去一年：每天按你的价格区间、比例区间和风险护栏筛候选，按不同排序挑 ${(S.cfg && S.cfg.kinds_per_batch) || 4} 种，看 8 天后的 Steam 到手。拉取时每 1.1 秒一个请求，只在你点按钮后进行，可以随时停、下次接着拉。</p>
     ${H.active ? `<div class="progress"><i style="width:${pct}%"></i></div><p class="small">${esc(H.phase || "准备中")}：${H.done}/${H.total}${H.current ? ` · ${esc(H.current)}` : ""}${H.running ? "" : "（等后台接着拉）"}</p>` : ""}
     <p class="small">饰品集合 ${nItems} 件（武器箱 ${grp.A || 0}、榜单池 ${grp.B || 0}、随机对照 ${grp.C || 0}）；已拉 ${H.curves}/${H.expected || "—"} 条曲线${H.missing ? `（${H.missing} 条 CSQAQ 没收录）` : ""}${H.first ? `，${esc(H.first)} 到 ${esc(H.last)}` : ""}。${H.error ? ` <span class="ratio-meh">${esc(H.error)}</span>` : ""}</p>
+    ${R && H.result_stale && !S.btHistResult ? `<p class="small ratio-meh">这份结果是按以前的设置跑的（价格 / 比例区间、每批几种或护栏改过），点“运行历史回测”重跑。</p>` : ""}
     ${R ? `<div class="note ${R.better ? "ok" : "plain"}">${esc(R.verdict)}</div>
-      ${R.better && !rankRisk ? `<p><button class="btn primary" data-act="rank-set" data-mode="risk">改用风险调整排序</button> <span class="small muted">生成清单时按“比例 ÷ (1 − 周波动)”挑饰品；随时可在“准备与设置”改回。</span></p>` : ""}
+      ${R.better && !rankRisk && !(H.result_stale && !S.btHistResult) ? `<p><button class="btn primary" data-act="rank-set" data-mode="risk">改用风险调整排序</button> <span class="small muted">生成清单时按“比例 ÷ (1 − 周波动)”挑饰品；随时可在“准备与设置”改回。</span></p>` : ""}
       ${rankRisk ? `<p class="small">现在按风险调整比例排序。<button class="btn ghost sm" data-act="rank-set" data-mode="ratio">改回只看比例</button></p>` : ""}
       ${R.checks ? `<ul class="small">${Object.entries(R.checks).map(([k, ok]) => `<li class="${ok ? "" : "ratio-meh"}">${ok ? "✓" : "✗"} ${esc(CHECK_ZH[k] || k)}</li>`).join("")}</ul>
         <p class="small muted">主策略（★）减只看比例：全部 ${f4(R.diff.mean)}（区间 ${R.diff.ci.map(f4).join(" 到 ")}）；平常日子 ${f4(R.diff.normal)}（区间 ${R.diff.normal_ci.map(f4).join(" 到 ")}）；前 2/3 ${f4(R.diff.first)}，后 1/3 ${f4(R.diff.second)}；榜单池 ${f4(R.groups.B && R.groups.B.mean)}，随机对照 ${f4(R.groups.C && R.groups.C.mean)}${R.groups.liquid ? `，去掉最冷门 1/4 ${f4(R.groups.liquid.mean)}` : ""}。负数表示主策略比例更低（更好）。</p>` : ""}

@@ -180,12 +180,22 @@ def _cached_request(path: Path, url: str, fetch, cache_seconds: float, refresh: 
     ensure_dirs()
     if not refresh and cache_seconds > 0:
         hit, data = _read_cache(path, cache_seconds)
+        if hit and reject:
+            # 旧版本可能已经把错误回复写进了缓存（v0.16 复核：CSQAQ 的 POST 没传 reject）：这种缓存当没命中
+            try:
+                bad = reject(data)
+            except FetchError as exc:
+                bad = str(exc)
+            if bad:
+                log.info("缓存里是错误回复（%s），重新请求 %s", bad, _safe(url))
+                hit = False
         if hit:
             log.debug("缓存命中 %s", _safe(url))
             return data
     try:
         data = _parse(fetch(), url)
-        # reject(data) 返回说明文字时，这份数据不能用（比如 SkinPan 的 {"error":"busy"}）：不写缓存，按失败处理
+        # reject(data) 返回说明文字时，这份数据不能用（比如 SkinPan 的 {"error":"busy"}）：不写缓存，按失败处理。
+        # reject 也可以自己抛 FetchError，带上更准确的 kind（CSQAQ 的 401 / 429）
         why = reject(data) if reject else None
         if why:
             raise FetchError(why, status=200, kind="busy")

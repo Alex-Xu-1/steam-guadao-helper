@@ -1,7 +1,9 @@
 """v0.16：CSQAQ 历史回测（饰品集合、拉取、回放、判定）和风险调整排序开关。全部用造出来的数据，不联网。"""
 
+import json
 import math
 import random
+import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 
@@ -47,12 +49,18 @@ def at_ratio(steam: list[float], ratio: float) -> list[float]:
 
 
 class DailyPointsTest(unittest.TestCase):
-    def test_beijing_cutoff(self):
+    def test_dense_points_use_previous_close(self):
         bj = timezone(timedelta(hours=8))
-        t = lambda d, h: datetime(2026, 11, d, h, tzinfo=bj).timestamp()
-        pts = [(t(20, 0), 10.0), (t(20, 4), 11.0), (t(20, 12), 99.0), (t(21, 11), 50.0), (t(22, 9), 7.0)]
-        # 每天取北京时间 10 点之前的第一个点；10 点以后的点不用（决策时还看不到）
-        self.assertEqual(bh.daily_points(pts), {"2026-11-20": 10.0, "2026-11-22": 7.0})
+        t = lambda d, h, m=0: datetime(2026, 11, d, h, m, tzinfo=bj).timestamp()
+        pts = [(t(20, 4), 11.0), (t(20, 12), 12.0), (t(20, 23, 30), 13.0), (t(21, 0), 14.0), (t(21, 11), 50.0), (t(22, 9), 7.0)]
+        # 决策日 T 用 (T−1 日 0 点, T 日 0 点] 里最后一个点：T 日当天的价格一个都不用
+        self.assertEqual(bh.daily_points(pts), {"2026-11-21": 14.0, "2026-11-22": 50.0, "2026-11-23": 7.0})
+
+    def test_daily_curve_is_end_of_day_value(self):
+        """CSQAQ 日线：记在 D 日 0 点的值其实是 D 日收盘价，只能给 D+1 日用（v0.16 复核 #6，2026-11-25 核实）。"""
+        bj = timezone(timedelta(hours=8))
+        pts = [(datetime(2026, 11, d, 0, tzinfo=bj).timestamp(), float(d)) for d in (20, 21, 22)]
+        self.assertEqual(bh.daily_points(pts), {"2026-11-21": 20.0, "2026-11-22": 21.0, "2026-11-23": 22.0})
 
     def test_bj_day_independent_of_local_tz(self):
         ts = datetime(2026, 11, 23, 16, 30, tzinfo=timezone.utc).timestamp()  # 北京时间 11-24 00:30
@@ -69,7 +77,7 @@ class SpearmanTest(unittest.TestCase):
 class ReplayTest(unittest.TestCase):
     def setUp(self):
         isolate(self)
-        bh._state.update(thread=None, stop=False, error="")
+        bh._state.update(thread=None, error="")
 
     def volatile_vs_stable(self):
         """波动大的 10 件比例更好（0.70）但一路下跌；稳定的 10 件比例 0.72、不跌。主策略（扣波动）应该更好。"""
@@ -85,7 +93,8 @@ class ReplayTest(unittest.TestCase):
 
     def test_primary_better_passes_all_checks(self):
         self.volatile_vs_stable()
-        r = bh.run(cfg())
+        paths.save_config(cfg())
+        r = bh.run()
         self.assertTrue(r["ready"])
         self.assertTrue(r["better"], r["verdict"])
         self.assertTrue(all(r["checks"].values()))
@@ -98,6 +107,15 @@ class ReplayTest(unittest.TestCase):
         # 结果存下来：status 能读到，rank_mode 允许改成 risk
         self.assertTrue(bh.status()["result"]["better"])
         self.assertTrue(flow.hist_passed())
+        # 改了价格区间：旧结论不再放行，界面标“按以前的设置跑的”
+        paths.save_config(cfg(min_price_cny=2))
+        self.assertFalse(flow.hist_passed())
+        self.assertTrue(bh.status()["result_stale"])
+        # 重跑时提前返回（没有能回放的日子）也要保存“不通过”，旧的“通过”不能留着
+        paths.save_config(cfg(min_ratio=0.94))
+        r2 = bh.run()
+        self.assertFalse(r2["ready"])
+        self.assertFalse(bh.status()["result"]["better"])
 
     def test_random_walk_does_not_pass(self):
         rng = random.Random(7)
@@ -181,7 +199,7 @@ class ReplayTest(unittest.TestCase):
 class FetchTest(unittest.TestCase):
     def setUp(self):
         isolate(self)
-        bh._state.update(thread=None, stop=False, error="", done=0, total=0)
+        bh._state.update(thread=None, error="", done=0, total=0)
         self.calls = []
         for name in ("good_id", "chart", "prices", "enabled"):
             self.addCleanup(setattr, csqaq, name, getattr(csqaq, name))
@@ -212,23 +230,95 @@ class FetchTest(unittest.TestCase):
         st = bh.status()
         self.assertEqual(st["curves"], 8)
         self.assertEqual(st["missing"], 2)         # Missing 的两条
-        self.assertEqual(st["first"], "2026-11-01")
+        self.assertEqual(st["first"], "2026-11-02")      # 日线 11-01 的点是 11-01 收盘价，给 11-02 用
         self.calls.clear()
         self.assertEqual(bh.fetch({"mode": "full", "since": "", "active": True}, sleep=lambda s: None), 0)
         self.assertEqual(self.calls, [])           # 已经拉过的跳过
 
     def test_stop_then_continue(self):
+        job = {"mode": "full", "since": "", "active": True, "gen": "g1"}
+        bh._set(bh._con(), "fetch", job)
+
         def chart(gid, plat, period):
             self.calls.append(plat)
             if len(self.calls) == 3:
-                bh._state["stop"] = True
+                bh.stop_fetch()
             return list(self.pts)
         csqaq.chart = chart
-        first = bh.fetch({"mode": "full", "since": "", "active": True}, sleep=lambda s: None)
+        first = bh.fetch(dict(job), sleep=lambda s: None)
         self.assertEqual(first, 3)
-        bh._state["stop"] = False
-        second = bh.fetch({"mode": "full", "since": "", "active": True}, sleep=lambda s: None)
+        job2 = {"mode": "full", "since": "", "active": True, "gen": "g2"}
+        bh._set(bh._con(), "fetch", job2)
+        second = bh.fetch(dict(job2), sleep=lambda s: None)
         self.assertEqual(first + second, 8)
+        self.assertFalse(bh._get(bh._con(), "fetch")["active"])
+
+    def test_restart_while_old_thread_alive(self):
+        """停止后马上点“更新数据”：旧线程看到代号变了就退出，新的一次（30 天）接着跑，不被旧任务覆盖（复核 #3）。"""
+        import threading as th
+        gate, entered = th.Event(), th.Event()
+
+        def chart(gid, plat, period):
+            self.calls.append((gid, plat, period))
+            if period == bh.PERIOD and not gate.is_set():
+                entered.set()
+                gate.wait(5)
+            return list(self.pts)
+        csqaq.chart = chart
+        bh.build_universe()
+        bh._set(bh._con(), "fetch", {"mode": "full", "since": "", "active": True, "period": bh.PERIOD, "gen": "old"})
+        bh.ensure_running()
+        self.assertTrue(entered.wait(5))
+        bh.stop_fetch()
+        bh._set(bh._con(), "fetch", {"mode": "update", "since": "2999-01-01 00:00:00", "active": True,
+                                      "period": bh.UPDATE_PERIOD, "gen": "new"})
+        bh.ensure_running()          # 旧线程还活着：这里不开新的
+        gate.set()
+        for _ in range(100):
+            t = bh._state.get("thread")
+            job = bh._get(bh._con(), "fetch")
+            if not (t and t.is_alive()) and not job["active"]:
+                break
+            time.sleep(0.05)
+        job = bh._get(bh._con(), "fetch")
+        self.assertEqual(job["gen"], "new")
+        self.assertFalse(job["active"])
+        self.assertIn(bh.UPDATE_PERIOD, {p for _, _, p in self.calls})
+        self.assertEqual(sum(1 for _, _, p in self.calls if p == bh.PERIOD), 1)   # 旧的一次只拉了第一条就退出
+
+    def test_network_errors_stop_job(self):
+        """连续网络错误：任务标成已停止，后台不会每 30 秒又重启（复核 #2）。"""
+        def chart(gid, plat, period):
+            self.calls.append(plat)
+            raise FetchError("断网", kind="network")
+        csqaq.chart = chart
+        csqaq.good_id = lambda n: 1                  # 每件都去请求（没收录的会算成功、把连续错误清零）
+        bh._set(bh._con(), "fetch", {"mode": "full", "since": "", "active": True, "gen": "e1"})
+        bh._fetch_safe(bh._get(bh._con(), "fetch"))
+        n = len(self.calls)
+        self.assertEqual(n, bh.MAX_ERRORS)
+        self.assertFalse(bh._get(bh._con(), "fetch")["active"])
+        self.assertIn("连续", bh.status()["error"])
+        bh.ensure_running()
+        self.assertIsNone(bh._state.get("thread"))
+        self.assertEqual(len(self.calls), n)
+
+    def test_universe_not_frozen_when_incomplete(self):
+        """建集合时名单没下载到或现价查不到：不写入，网络恢复后能选出完整的集合（复核 #4）。"""
+        ids = market.marketplace_ids
+        market.marketplace_ids = lambda block=True: {}
+        with self.assertRaises(FetchError):
+            bh.build_universe()
+        market.marketplace_ids = ids
+        good = csqaq.prices
+        def bad(names):
+            raise FetchError("断网", kind="network")
+        csqaq.prices = bad
+        with self.assertRaises(FetchError):
+            bh.build_universe()
+        self.assertFalse(bh._con().execute("SELECT 1 FROM bt_universe").fetchone())
+        csqaq.prices = good
+        self.assertEqual(bh.build_universe(), {"A": 1, "B": 1, "C": 2})
 
     def test_ratelimit_waits_and_continues(self):
         hits = {"n": 0}
@@ -268,6 +358,29 @@ class FetchTest(unittest.TestCase):
         bh.fetch({"mode": "update", "since": "2999-01-01 00:00:00", "active": True, "period": 90}, sleep=lambda s: None)
         self.assertTrue(self.calls and all(p == 90 for _, _, p in self.calls))
 
+    def test_lag7_missing_is_none(self):
+        steam = [100.0] * 220
+        buff = [None] * 10 + [70.0] * 210           # 前 10 天 BUFF 没有价格
+        put({"Gap": (steam, buff)})
+        f = bh.prepare(bh._load(bh._con())[0])["Gap"]
+        self.assertIsNone(f[day(12)]["lag7"])       # 7 天前 BUFF 没价：滞后未知，不当成 0
+        self.assertEqual(f[day(30)]["lag7"], 0.0)
+
+    def test_migrates_old_day_basis(self):
+        """v0.16.0 存的日价整体后移一天，旧结果删掉。"""
+        con = bh._con()
+        con.execute("INSERT INTO bt_series VALUES ('X', 'steam', '2026-11-20', 1.0)")
+        con.execute("DELETE FROM bt_state WHERE key='day_basis'")
+        con.commit()
+        bh._set(con, "result", {"better": True})
+        bh._inited.discard(str(backtest.snap_path()))
+        con = bh._con()
+        self.assertEqual([r["day"] for r in con.execute("SELECT day FROM bt_series")], ["2026-11-21"])
+        self.assertIsNone(bh._get(con, "result"))
+        bh._inited.discard(str(backtest.snap_path()))
+        con = bh._con()                              # 再启动一次不会再挪
+        self.assertEqual([r["day"] for r in con.execute("SELECT day FROM bt_series")], ["2026-11-21"])
+
     def test_start_needs_token(self):
         csqaq.enabled = lambda: False
         with self.assertRaises(flow.FlowError):
@@ -282,7 +395,10 @@ class RankModeTest(unittest.TestCase):
         self.assertEqual(paths.load_config()["rank_mode"], "ratio")
         with self.assertRaises(flow.FlowError):
             flow.update_config({"rank_mode": "risk"})
-        bh._set(bh._con(), "result", {"better": True})
+        bh._set(bh._con(), "result", {"better": True, "settings": {"min_ratio": 0.1}})   # 别的设置下通过的不算
+        with self.assertRaises(flow.FlowError):
+            flow.update_config({"rank_mode": "risk"})
+        bh._set(bh._con(), "result", {"better": True, "settings": bh.settings_key(paths.load_config())})
         self.assertEqual(flow.update_config({"rank_mode": "risk"})["rank_mode"], "risk")
         self.assertEqual(flow.update_config({"rank_mode": "ratio"})["rank_mode"], "ratio")
         with self.assertRaises(flow.FlowError):
@@ -300,3 +416,51 @@ class RankModeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CsqaqErrorCacheTest(unittest.TestCase):
+    """CSQAQ 的接口都是 POST：HTTP 200 + JSON 里的错误码不能写进缓存，已经缓存的错误回复也不能用（复核 #1）。"""
+
+    def setUp(self):
+        isolate(self)
+        from guadao import net
+        cfg = paths.load_config()
+        cfg["csqaq_token"] = "t" * 24
+        paths.save_config(cfg)
+        csqaq._state.update(until=0.0, backoff=0.0, last_error="")
+        self.addCleanup(csqaq._state.update, until=0.0, backoff=0.0, last_error="")
+        self.replies = []
+        self.sent = 0
+
+        def fake_get(url, **kw):
+            self.sent += 1
+            return json.dumps(self.replies.pop(0)).encode()
+        net.get = fake_get
+        self.addCleanup(setattr, net, "_throttle", net._throttle)
+        net._throttle = lambda host, interval: None
+
+    def test_error_code_not_cached(self):
+        ok = {"code": 200, "data": {"timestamp": [1764000000000], "main_data": [5.0]}}
+        self.replies = [{"code": 429, "msg": "too fast"}, ok]
+        with self.assertRaises(FetchError) as cm:
+            csqaq.chart(1, "steam", 365)
+        self.assertEqual(cm.exception.kind, "ratelimit")
+        csqaq._state.update(until=0.0, backoff=0.0)
+        self.assertEqual(csqaq.chart(1, "steam", 365), [(1764000000.0, 5.0)])
+        self.assertEqual(self.sent, 2)           # 第二次真的发了请求
+
+    def test_auth_error_keeps_kind(self):
+        self.replies = [{"code": 401, "msg": "ip"}]
+        with self.assertRaises(FetchError) as cm:
+            csqaq.chart(1, "steam", 365)
+        self.assertEqual(cm.exception.kind, "forbidden")
+
+    def test_old_cached_error_is_ignored(self):
+        from guadao import net
+        body = {"good_id": 1, "key": "sell_price", "platform": 3, "period": 365, "style": "all_style"}
+        url = csqaq.BASE + "/info/chart"
+        path = net.cache_path(url.encode() + b"\n" + json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        net._write_cache(path, {"code": 429, "msg": "too fast"})   # 旧版本留下的错误缓存
+        self.replies = [{"code": 200, "data": {"timestamp": [1764000000000], "main_data": [5.0]}}]
+        self.assertEqual(csqaq.chart(1, "steam", 365), [(1764000000.0, 5.0)])
+        self.assertEqual(self.sent, 1)

@@ -297,9 +297,14 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         good = [_candidate_from_dict(d) for d in candidates
                 if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
         risk_rank = cfg.get("rank_mode") == "risk"
-        good, demoted = rank_by_track(good, {d["name"]: item_sigma(d)[0] for d in candidates} if risk_rank else None)
+        # 只用 Steam 价格历史算的周波动（和回测验证的口径一样）；没有的按 2%，不用 SkinPan 3 小时点估计的
+        sig = {d["name"]: (d.get("hist") or {}).get("sigma7") for d in candidates} if risk_rank else None
+        good, demoted = rank_by_track(good, sig)
         if risk_rank:
             notes.append("按风险调整比例排序（历史回测通过后你选的；可在“准备与设置”改回只看比例）。")
+            if not hist_passed(cfg):
+                notes.append("注意：最近一次历史回测在现在的设置下没有通过（或者改过设置还没重跑），仍按风险调整排序。"
+                             "可以到“账本”重跑回测，或在“准备与设置”改回只看比例。")
             from . import backtest_hist
             if backtest_hist.in_event(datetime.now(backtest_hist.BJ).date().isoformat(), backtest_hist._event_windows()):
                 notes.append("现在是 Major / Steam 大促前后，价格偏离平常；回测结论主要来自平常的日子，这几天的排序仅供参考。")
@@ -1644,15 +1649,14 @@ def _track_penalty(t: dict[str, Any]) -> float:
 RANK_MODES = ("ratio", "risk")
 
 
-def hist_passed() -> bool:
-    """v0.16：历史回测按事先定好的六条判定通过了没有（只有通过了才允许改用风险调整排序）。"""
+def hist_passed(cfg: dict[str, Any] | None = None) -> bool:
+    """v0.16：历史回测按事先定好的六条判定通过了没有，而且是按现在的设置跑的（只有这样才允许改用风险调整排序）。"""
     try:
         from . import backtest_hist
-        r = backtest_hist.status().get("result") or {}
+        return backtest_hist.passed(cfg)
     except Exception:  # pragma: no cover
         log.exception("读取历史回测结果失败")
         return False
-    return bool(r.get("better"))
 
 
 def rank_by_track(good: list[market.Candidate], sigmas: dict[str, float | None] | None = None
@@ -1846,8 +1850,8 @@ def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
         elif k == "rank_mode":
             if v not in RANK_MODES:
                 raise FlowError("不认识的排序方式")
-            if v == "risk" and cfg.get(k) != "risk" and not hist_passed():
-                raise FlowError("历史回测还没通过事先定好的判定，暂时不能改用风险调整排序")
+            if v == "risk" and cfg.get(k) != "risk" and not hist_passed(cfg):
+                raise FlowError("历史回测在现在的设置下还没通过事先定好的判定（改过价格 / 比例区间或护栏后要重跑），暂时不能改用风险调整排序")
             cfg[k] = v
         elif k in NUMERIC:
             name = FIELD_ZH.get(k, k)

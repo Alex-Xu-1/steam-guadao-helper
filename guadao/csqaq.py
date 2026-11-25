@@ -71,8 +71,9 @@ def _check(data: Any, path: str) -> Any:
 
 
 def _reject(data: Any) -> str | None:
-    """不要把错误回复写进缓存。"""
+    """不要把错误回复写进缓存（也不要用缓存里的错误回复）：错误码按 _check 的口径抛出，kind 不变（401 → forbidden、429 → ratelimit）。"""
     if isinstance(data, dict) and data.get("code") not in (200, "200", None):
+        _check(data, "")
         return f"CSQAQ 返回 {data.get('code')}"
     return None
 
@@ -95,7 +96,7 @@ def call(path: str, body: dict[str, Any] | None = None, query: str = "", cache_s
                                 retries=0, headers=headers, reject=_reject)
             else:
                 data = post_json(url, body, cache_seconds=cache_seconds, refresh=refresh, min_interval=MIN_INTERVAL,
-                                 retries=0, headers=headers)
+                                 retries=0, headers=headers, reject=_reject)
         out = _check(data, path)
     except FetchError as exc:
         if exc.status in (429, 503) or exc.kind in ("ratelimit", "busy"):

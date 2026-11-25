@@ -7,7 +7,8 @@
 - 没有 Steam 成交量历史：不按成交量筛选，每种饰品等额投入。
 
 每个决策日 T（北京时间的日期）：
-- 价格：CSQAQ 365 天曲线每天一个点（北京时间 0 点），取 T 当天 10 点之前的第一个点；
+- 价格：T 日北京时间 0 点之前最后一个价，也就是前一天的收盘价。CSQAQ 365 天曲线每天一个点、时间戳记在当天 0 点，
+  但值是当天最后的价格（2026-11-25 用 30 天的密集曲线核对过），所以这种点当成第二天 0 点才看得到；
 - 候选：BUFF 价在你的价格区间、比例 = BUFF 价 ÷ Steam 到手 在你的比例区间；
 - 特征只用 T 及以前的价格：周波动（T 前 30 天 Steam 日对数收益 × √7）、Steam / BUFF 7 天涨跌、相对大盘、Steam 滞后；
 - 先过 v0.15 风险护栏（flow.risk_block，阈值用你的设置），再按各种排序挑 kinds 种；
@@ -26,7 +27,8 @@ import sqlite3
 import statistics
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+import uuid
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Any, Callable
 
 from . import backtest, fees, flow, ledger, market
@@ -35,7 +37,7 @@ from .net import FetchError
 from .paths import load_config
 
 BJ = timezone(timedelta(hours=8))   # 日期一律按北京时间算，和本机时区无关
-CUTOFF_HOUR = 10                    # 决策时刻：北京时间 10 点，只用这之前的价格
+DAY_BASIS = "close_prev"            # 每天的价格口径：前一天收盘价（v0.16.0 存的是“当天收盘价记在当天”，启动时迁移）
 PERIOD = 365                        # 第一次拉取的天数
 UPDATE_PERIOD = 30                  # “更新数据”最少拉最近 30 天
 PERIODS = (30, 90, 180, 365)        # 更新时按离上次拉取过了多久，选能盖住空档的最短一档
@@ -83,7 +85,9 @@ CREATE TABLE IF NOT EXISTS bt_fetch (name TEXT NOT NULL, platform TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS bt_state (key TEXT PRIMARY KEY, value TEXT);
 """
 
-_state: dict[str, Any] = {"thread": None, "stop": False, "done": 0, "total": 0, "current": "", "error": "", "phase": ""}
+_state: dict[str, Any] = {"thread": None, "done": 0, "total": 0, "current": "", "error": "", "phase": ""}
+_inited: set[str] = set()
+_init_lock = threading.Lock()   # 建表 / 迁移用（不能用 _lock：ensure_running 拿着 _lock 时会调用 _con）
 _lock = threading.Lock()
 
 
@@ -91,8 +95,33 @@ _lock = threading.Lock()
 
 def _con() -> sqlite3.Connection:
     con = backtest._con()
-    con.executescript(SCHEMA)
+    key = str(backtest.snap_path())
+    if key not in _inited:
+        with _init_lock:
+            if key not in _inited:
+                con.executescript(SCHEMA)
+                _migrate(con)
+                _inited.add(key)
     return con
+
+
+def _migrate(con: sqlite3.Connection) -> None:
+    """v0.16.0 把 CSQAQ 日线“记在当天 0 点的当天收盘价”存成了当天的价格（决策时偷看了一整天）：整体往后挪一天。
+    旧的回测结果是在错误口径上算的，一并删掉。"""
+    r = con.execute("SELECT value FROM bt_state WHERE key='day_basis'").fetchone()
+    if r and json.loads(r["value"]) == DAY_BASIS:
+        return
+    if con.execute("SELECT 1 FROM bt_series LIMIT 1").fetchone():
+        con.executescript("""
+            CREATE TEMP TABLE bt_shift AS SELECT name, platform, date(day, '+1 day') AS day, price FROM bt_series;
+            DELETE FROM bt_series;
+            INSERT INTO bt_series(name, platform, day, price) SELECT name, platform, day, price FROM bt_shift;
+            DROP TABLE bt_shift;
+        """)
+        con.execute("DELETE FROM bt_state WHERE key='result'")
+        log.info("历史回测：价格改成前一天收盘价口径（整体后移一天），旧的回测结果已删除，需要重新运行")
+    con.execute("INSERT OR REPLACE INTO bt_state(key, value) VALUES ('day_basis', ?)", (json.dumps(DAY_BASIS),))
+    con.commit()
 
 
 def _get(con: sqlite3.Connection, key: str, default: Any = None) -> Any:
@@ -110,13 +139,20 @@ def bj_day(ts: float) -> str:
 
 
 def daily_points(pts: list[tuple[float, float]]) -> dict[str, float]:
-    """每个北京时间日期取 10 点之前的第一个点（365 天曲线本来就是每天 0 点一个点；30 天曲线更密，取最早的那个）。"""
+    """决策日 T 的价格 = 落在 (T−1 日 0 点, T 日 0 点]（北京时间）里的最后一个点，也就是前一天的收盘价。
+
+    CSQAQ 的日线（365 天曲线，点全在 0 点整）每个点的值是那一天最后的价格（2026-11-25 核对：BUFF 11-22 的日线点
+    155.0 = 30 天密集曲线 11-22 23:30 的最后一个点），所以日线的点要当成第二天 0 点才看得到。
+    密集曲线（30 / 90 天）按真实时间戳。两种来源这样处理后口径一致（密集曲线 T 日的值 = 日线 T−1 的点）。"""
+    if not pts:
+        return {}
+    at_midnight = sum(1 for t, _ in pts if datetime.fromtimestamp(t, BJ).time() == dtime(0))
+    is_daily = at_midnight >= 0.9 * len(pts)
     out: dict[str, float] = {}
     for t, p in sorted(pts):
-        dt = datetime.fromtimestamp(t, BJ)
-        if dt.hour >= CUTOFF_HOUR:
-            continue
-        out.setdefault(dt.date().isoformat(), p)
+        eff = datetime.fromtimestamp(t, BJ) + (timedelta(days=1) if is_daily else timedelta(0))
+        d = eff.date() if eff.time() == dtime(0) else eff.date() + timedelta(days=1)
+        out[d.isoformat()] = p   # 按时间排过序：同一个决策日留最后一个
     return out
 
 
@@ -137,6 +173,8 @@ def build_universe(progress: Callable[[int, int, str], None] | None = None) -> d
     if have:
         return have
     ids = market.marketplace_ids()
+    if not ids:
+        raise FetchError("饰品名单（cs2-marketplace-ids）没下载到，稍后再试", kind="network")
     cases = sorted(n for n in ids if n.endswith(" Case"))
     pool = {r["name"] for r in con.execute("SELECT DISTINCT name FROM skinpan_snapshots")} | _ledger_names()
     grp: dict[str, str] = {n: "A" for n in cases}
@@ -155,7 +193,8 @@ def build_universe(progress: Callable[[int, int, str], None] | None = None) -> d
         except FetchError as exc:
             if exc.kind == "forbidden":
                 raise
-            log.warning("历史回测：现价查不到（%s）", exc)
+            # 现价缺一块，随机对照组就选不准：这次不写集合，下次再试（v0.16 复核：残缺的集合会被永久冻结）
+            raise FetchError(f"选随机对照组时现价查不到（{exc}），稍后再试", kind=exc.kind) from exc
     picked = 0
     for n in sample:
         q = quotes.get(n) or {}
@@ -168,6 +207,8 @@ def build_universe(progress: Callable[[int, int, str], None] | None = None) -> d
             picked += 1
             if picked >= CONTROL_N:
                 break
+    if picked < min(CONTROL_N, len(sample)) // 2:   # 现价批次都成功了却选得太少：多半是 CSQAQ 回复不完整
+        raise FetchError(f"随机对照组只选到 {picked} 件（需要 {CONTROL_N} 件），稍后再试", kind="network")
     now = ledger.now()
     con.executemany("INSERT OR IGNORE INTO bt_universe(name, grp, added, steam_num) VALUES (?,?,?,?)",
                     [(n, g, now, (quotes.get(n) or {}).get("steam_num")) for n, g in grp.items()])
@@ -188,9 +229,10 @@ def start_fetch(mode: str = "full") -> dict[str, Any]:
     if mode == "update" and not last:
         mode = "full"
     period = update_period(last) if mode == "update" else PERIOD
-    _set(con, "fetch", {"mode": mode, "since": ledger.now() if mode == "update" else "", "active": True, "period": period})
-    _state.update(stop=False, error="")
-    ensure_running()
+    _set(con, "fetch", {"mode": mode, "since": ledger.now() if mode == "update" else "", "active": True, "period": period,
+                        "gen": uuid.uuid4().hex[:12]})
+    _state.update(error="")
+    ensure_running()   # 上一次的线程还没退出时，它看到代号变了会自己退出，退出时再接着开这一次
     return status()
 
 
@@ -203,13 +245,23 @@ def update_period(last_day: str | None, today: date | None = None) -> int:
     return next((p for p in PERIODS if p >= gap), PERIOD)
 
 
-def stop_fetch() -> dict[str, Any]:
+def stop_fetch(gen: str | None = None) -> dict[str, Any]:
+    """停止拉取。给了 gen 时只停那一次（已经换成新的一次就不动）。"""
     con = _con()
-    job = _get(con, "fetch") or {}
-    job["active"] = False
-    _set(con, "fetch", job)
-    _state["stop"] = True
+    with _lock:
+        job = _get(con, "fetch") or {}
+        if gen is None or job.get("gen") == gen:
+            job["active"] = False
+            _set(con, "fetch", job)
     return status()
+
+
+def _alive(con: sqlite3.Connection, job: dict[str, Any]) -> bool:
+    """这一次拉取还该不该继续：数据库里的任务还是这一次（代号一样）且没被停止。直接调用 fetch（没登记任务）时一直继续。"""
+    cur = _get(con, "fetch")
+    if not cur or "gen" not in job:
+        return True
+    return bool(cur.get("active")) and cur.get("gen") == job.get("gen")
 
 
 def ensure_running() -> None:
@@ -221,7 +273,6 @@ def ensure_running() -> None:
         job = _get(_con(), "fetch") or {}
         if not job.get("active"):
             return
-        _state["stop"] = False
         th = threading.Thread(target=_fetch_safe, args=(job,), daemon=True)
         _state["thread"] = th
         th.start()
@@ -231,14 +282,19 @@ def _fetch_safe(job: dict[str, Any]) -> None:
     try:
         fetch(job)
     except FetchError as exc:
+        # 令牌不对、连续网络错误、集合没选成：都停下（不然后台每 30 秒又重启一次），等用户点“继续拉取”
         _state["error"] = str(exc)
         log.warning("历史回测拉取停止：%s", exc)
-        if exc.kind == "forbidden":
-            stop_fetch()
+        stop_fetch(job.get("gen"))
     except Exception as exc:  # pragma: no cover
         log.exception("历史回测拉取出错")
         _state["error"] = f"程序出错：{exc}"
-        stop_fetch()
+        stop_fetch(job.get("gen"))
+    finally:
+        with _lock:
+            if _state.get("thread") is threading.current_thread():
+                _state["thread"] = None
+        ensure_running()   # 停止后马上又点了开始：新的一次在这里接上
 
 
 def _todo(con: sqlite3.Connection, since: str) -> list[tuple[str, str]]:
@@ -260,7 +316,7 @@ def fetch(job: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> i
     _state.update(phase="拉取历史价", done=0, total=len(todo))
     n = errors = 0
     for i, (name, plat) in enumerate(todo):
-        if _state["stop"]:
+        if not _alive(con, job):
             return n
         _state.update(done=i, current=name)
         while True:
@@ -280,10 +336,10 @@ def fetch(job: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> i
                     break
                 wait = max(5.0, csqaq._state["until"] - time.time())  # 限流：等退避结束再接着拉
                 _state["current"] = f"CSQAQ 限流，{int(wait)} 秒后继续"
-                while wait > 0 and not _state["stop"]:
+                while wait > 0 and _alive(con, job):
                     sleep(min(5.0, wait))
                     wait -= 5.0
-                if _state["stop"]:
+                if not _alive(con, job):
                     return n
         if pts is None:
             continue
@@ -296,8 +352,10 @@ def fetch(job: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> i
         con.commit()
         n += 1
     _state.update(done=len(todo), current="", phase="")
-    job["active"] = False
-    _set(con, "fetch", job)
+    with _lock:
+        if _alive(con, job):   # 只结束自己这一次，不覆盖新开始的
+            job["active"] = False
+            _set(con, "fetch", job)
     _set(con, "fetched_at", ledger.now())
     log.info("历史回测：拉取完成，%d 条曲线", n)
     return n
@@ -380,7 +438,7 @@ def prepare(series: dict[str, dict[str, dict[str, float]]]) -> dict[str, dict[st
             ex = steam.get(_shift(day, HOLD)) or steam.get(_shift(day, HOLD + EXIT_TOL))
             out[day] = {"name": name, "pay": b, "net": net, "ratio": b / net, "sigma7": sigma, "change7": steam7,
                         "steam7": steam7, "buff7": buff7,
-                        "lag7": (buff7 - steam7) if buff7 is not None and steam7 is not None else 0.0,
+                        "lag7": (buff7 - steam7) if buff7 is not None and steam7 is not None else None,
                         "net_exit": _net(ex) if ex else None}
         feats[name] = out
     return feats
@@ -439,7 +497,7 @@ def replay(feats, days: list[str], cfg: dict[str, Any], kinds: int, names: set[s
         for name, k, beta, basis in STRATEGIES:
             per[name].append({"t": day, **_batch(backtest.pick(cands, k, beta, basis, kinds)), "kinds": kinds})
         per[NO_GUARD].append({"t": day, **_batch(backtest.pick(raw, None, None, "abs", kinds)), "kinds": kinds})
-        pools.append({"t": day, "cands": cands})
+        pools.append({"t": day, "cands": raw})   # 相关系数用护栏之前的全部候选（护栏正是按这些特征截断的）
     return per, pools
 
 
@@ -470,16 +528,19 @@ def spearman(xs: list[float], ys: list[float]) -> float | None:
 
 
 def correlations(pools: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """每个特征和“8 天后 Steam 到手变化”的秩相关：每天算一次，取平均，8 天一块的块自助法给 90% 区间。"""
+    """每个特征和“8 天后 Steam 到手变化”的秩相关（护栏之前的全部候选）：每天算一次，取平均，8 天一块的块自助法给 90% 区间。"""
     out = []
     for key, label in FEATURES:
         daily = []
         for p in pools:
             xs, ys = [], []
+            mid = statistics.median(c["change7"] or 0.0 for c in p["cands"]) if key == "rel7" and p["cands"] else 0.0
             for c in p["cands"]:
-                if c["net_exit"] is None or c.get(key) is None:
+                # rel7 在这里按同一个池子（护栏之前的全部候选）重新算，不用回放时护栏之后算的那个
+                v = ((c["change7"] or 0.0) - mid) if key == "rel7" else c.get(key)
+                if c["net_exit"] is None or v is None:
                     continue
-                xs.append(c[key])
+                xs.append(v)
                 ys.append(c["net_exit"] / c["net"] - 1)
             if len(xs) >= CORR_MIN_N:
                 r = spearman(xs, ys)
@@ -501,6 +562,28 @@ def _diffs(per: dict[str, list[dict[str, Any]]], keep: Callable[[str], bool] = l
     return [p["real"] - b["real"] for p, b in zip(prim, base) if keep(p["t"])]
 
 
+SETTING_KEYS = ("min_ratio", "max_ratio", "min_price_cny", "max_price_cny", "kinds_per_batch", "max_sigma_pct",
+                "max_rise_pct", "max_drop_pct", "max_buy_drop_pct")
+
+
+def settings_key(cfg: dict[str, Any]) -> dict[str, Any]:
+    """回测结果依赖的设置：改了这些，旧结论就不再代表现在的选法。"""
+    return {k: cfg.get(k) for k in SETTING_KEYS}
+
+
+def passed(cfg: dict[str, Any] | None = None) -> bool:
+    """最近一次回测通过了、而且是按现在的设置跑的。"""
+    r = _get(_con(), "result") or {}
+    return bool(r.get("better")) and r.get("settings") == settings_key(cfg or load_config())
+
+
+def _save(con: sqlite3.Connection, out: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    out["settings"] = settings_key(cfg)
+    out["ran_at"] = ledger.now()
+    _set(con, "result", out)
+    return out
+
+
 def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str, Any]:
     cfg = cfg or load_config()
     kinds = kinds or int(cfg.get("kinds_per_batch") or 4)
@@ -511,7 +594,7 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
     all_days = sorted({d for s in series.values() for d in s["steam"]})
     if not all_days:
         out["verdict"] = "还没有历史价：点“拉取历史价”（约 1 小时，只需要一次）。"
-        return out
+        return _save(con, out, cfg)
     last = all_days[-1]
     days = [d for d in all_days if _shift(d, HOLD + EXIT_TOL) <= last and d >= _shift(all_days[0], SIGMA_WINDOW)]
     windows = _event_windows()
@@ -538,7 +621,7 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
     out["group_items"] = {g: len(v) for g, v in by_grp.items()}
     if decisions < MIN_DECISIONS:
         out["verdict"] = f"能回放的决策日只有 {decisions} 个（需要 {MIN_DECISIONS} 个），可能是价格区间或比例区间里饰品太少。"
-        return out
+        return _save(con, out, cfg)
     out["ready"] = True
     diffs = _diffs(per)
     normal = _diffs(per, lambda t: t not in event_days)
@@ -555,10 +638,9 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
         gd = _diffs(gp)
         groups[g] = {"days": len(gd), "mean": round(statistics.fmean(gd), 4) if gd else None, "items": len(by_grp[g])}
     # 敏感性分析（只报告）：去掉今天 Steam 在售数最少的 1/4（代替没有的成交量筛选）
-    nums = sorted(v for n, v in num.items() if n in series and v is not None)
-    if len(nums) >= 20:
-        cut = nums[len(nums) // 4]
-        liquid = {n for n in series if (num.get(n) or 0) > cut}
+    ranked = sorted((n for n in series if num.get(n) is not None), key=lambda n: (num[n], n))
+    if len(ranked) >= 20:
+        liquid = set(ranked[len(ranked) // 4:])   # 按名次去掉在售数最少的 1/4（并列很多时也只去 1/4）
         lp, _ = replay(feats, days, cfg, kinds, liquid)
         ld = _diffs(lp)
         groups["liquid"] = {"days": len(ld), "mean": round(statistics.fmean(ld), 4) if ld else None, "items": len(liquid)}
@@ -609,9 +691,7 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
                     "（只报告：回测没有成交量筛选，不加护栏时挑中的多是 Steam 上很少人卖的冷门饰品，按挂单价算的比例实际卖不出来，"
                     "不能说明护栏没用）。")
     out["verdict"] = verdict
-    out["ran_at"] = ledger.now()
-    _set(con, "result", out)
-    return out
+    return _save(con, out, cfg)
 
 
 def _fmt(v: float | None) -> str:
@@ -624,6 +704,7 @@ def status() -> dict[str, Any]:
     fetched = con.execute("SELECT COUNT(*) n, SUM(n < 0) miss FROM bt_fetch").fetchone()
     span = con.execute("SELECT MIN(day) a, MAX(day) b, COUNT(*) n FROM bt_series").fetchone()
     job = _get(con, "fetch") or {}
+    res = _get(con, "result")
     th = _state.get("thread")
     running = bool(th and th.is_alive())
     total = sum(grp.values()) * 2
@@ -632,4 +713,5 @@ def status() -> dict[str, Any]:
             "active": bool(job.get("active")), "mode": job.get("mode"), "running": running,
             "phase": _state["phase"] if running else "", "done": _state["done"], "total": _state["total"],
             "current": _state["current"] if running else "", "error": _state["error"],
-            "fetched_at": _get(con, "fetched_at"), "result": _get(con, "result")}
+            "fetched_at": _get(con, "fetched_at"), "result": res,
+            "result_stale": bool(res) and res.get("settings") != settings_key(load_config())}
