@@ -85,7 +85,7 @@ python3 -m guadao batch --engine hangdao   # 用开源 steam-hangdao-calc 选饰
 | Steam 商店接口 | 愿望单 | 商店搜索、国区价格、公开愿望单（IWishlistService）、在线人数（GetNumberOfCurrentPlayers）、评测 |
 | [IsThereAnyDeal API](https://github.com/IsThereAnyDeal/API) | 愿望单史低、价格曲线 | 可选。需要免费注册的 API Key，在“准备与设置”里填写；Key 只存在本机、只放在请求头里发给 api.isthereanydeal.com，界面上只显示末 4 位 |
 
-刻意没有整合的：Steamauto 自动收货、steamguard-cli / ASF 自动确认、任何需要令牌文件或 Cookie 的工具。原因见 [挂刀充值手册](https://claude.ai/artifact/Tj6vMYVCqtGfqgNrJTN3dY)。
+刻意没有整合的：Steamauto 自动收货、steamguard-cli / ASF 自动确认、任何需要令牌文件或 Cookie 的工具。原因见 [挂刀充值手册](docs/挂刀充值手册.html)（下载后用浏览器打开）。
 
 ## 定时提醒（可选）
 
