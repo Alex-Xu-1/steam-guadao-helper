@@ -5,6 +5,12 @@ __pycache__/
 挂刀助手.app/
 build/
 
-# Claude Code 本地文件
-.claude/settings.local.json
-.claude/*.local
+# 只留在本地的文件
+CLAUDE.md
+AGENTS.md
+.claude/
+.agents/
+
+# docs/ 只公开充值手册
+docs/*
+!docs/挂刀充值手册.html
