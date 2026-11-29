@@ -190,9 +190,10 @@ class App:
                 return {"job": self.jobs.start("wishlist", lambda p: self._notify_all(wish.refresh_all(True, p)))}
             if sub == "import":
                 def run_import(p):
-                    r = flow.wishlist_import(p)
-                    v = wish.refresh_all(True, p)
-                    v["imported"], v["skipped"] = r["imported"], r["skipped"]
+                    r = flow.wishlist_import(p)   # 导入就是一次同步；读取失败时报错给界面
+                    v = wish.refresh_all(True, p, sync=False)
+                    v.update(imported=r.get("imported"), skipped=r.get("skipped"),
+                             sync_removed=r.get("removed"), sync_restored=r.get("restored"))
                     return self._notify_all(v)
                 return {"job": self.jobs.start("wishimport", run_import)}
             if sub == "detail":

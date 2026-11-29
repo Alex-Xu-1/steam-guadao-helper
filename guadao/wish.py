@@ -22,7 +22,8 @@ def _con():
 
 
 def _items(include_purchased: bool = False) -> list[dict[str, Any]]:
-    sql = "SELECT * FROM wishlist" + ("" if include_purchased else " WHERE purchased_at IS NULL") + " ORDER BY added_at"
+    sql = ("SELECT * FROM wishlist WHERE removed_at IS NULL" + ("" if include_purchased else " AND purchased_at IS NULL")
+           + " ORDER BY added_at")
     return [dict(r) for r in _con().execute(sql)]
 
 
@@ -729,12 +730,20 @@ def wishlist_view(with_advice: bool = True) -> dict[str, Any]:
     total = round(sum(g["price"] or 0 for g in items), 2)
     sale_total = round(sum(g["sale_est"] for g in items), 2)
     bought = [dict(r) for r in _con().execute("SELECT * FROM wishlist WHERE purchased_at IS NOT NULL ORDER BY purchased_at DESC")]
+    removed = [dict(r) for r in _con().execute(
+        "SELECT * FROM wishlist WHERE removed_at IS NOT NULL AND purchased_at IS NULL ORDER BY removed_at DESC")]
+    for g in removed:
+        try:
+            gone = (datetime.now() - datetime.fromisoformat(g["removed_at"])).days
+        except ValueError:
+            gone = 0
+        g["days_left"] = max(0, flow.REMOVED_KEEP_DAYS - gone)
     paid = round(sum(b["purchase_price"] or 0 for b in bought), 2)
     via = [b for b in bought if b["purchase_cash"] is not None]  # 用挂刀余额买的（填了挂刀比例）
     paid_via = round(sum(b["purchase_price"] or 0 for b in via), 2)
     cash = round(sum(b["purchase_cash"] for b in via), 2)
     out = {
-        "items": items, "purchased": bought, "wallet": wallet, "has_key": bool(itad_key()),
+        "items": items, "purchased": bought, "removed": removed, "wallet": wallet, "has_key": bool(itad_key()),
         "unknown_count": sum(1 for g in items if g["price_unknown"]),
         "total": total, "full_total": round(sum((g["initial"] or g["price"] or 0) for g in items), 2),
         "need": round(max(0.0, total - wallet), 2),
@@ -775,8 +784,9 @@ def mark_purchased(appid: int, price: float, ratio: float | None) -> dict[str, A
     cash = round(price * ratio, 2) if ratio else None
     with flow._db_lock:
         con = _con()
-        con.execute("UPDATE wishlist SET purchased_at=?, purchase_price=?, purchase_ratio=?, purchase_cash=? WHERE appid=?",
-                    (ledger.now(), price, ratio, cash, int(appid)))
+        # 从“最近从 Steam 愿望单移除”里补记的：移到“已购买”（removed_at 清掉，撤销时回到愿望单，下次同步再按 Steam 判断）
+        con.execute("UPDATE wishlist SET purchased_at=?, purchase_price=?, purchase_ratio=?, purchase_cash=?, removed_at=NULL "
+                    "WHERE appid=?", (ledger.now(), price, ratio, cash, int(appid)))
         con.commit()
     return wishlist_view()
 
@@ -792,8 +802,19 @@ def unmark_purchased(appid: int) -> dict[str, Any]:
 
 # ======================= 刷新（手动 / 后台） =======================
 
-def refresh_all(force: bool = True, progress: Progress = None) -> dict[str, Any]:
-    """价格快照 + 史低。手动刷新时 force=True。"""
+def refresh_all(force: bool = True, progress: Progress = None, sync: bool = True) -> dict[str, Any]:
+    """（v0.17）先和 Steam 愿望单同步，再做价格快照 + 史低。手动刷新时 force=True。
+    同步失败（没填个人资料、隐私设置、网络）只记一句提示，价格照常刷新、不动任何游戏。"""
+    synced: dict[str, Any] | None = None
+    sync_note = ""
+    if sync and load_config().get("steamid64"):
+        if progress:
+            progress(0, 1, "读取 Steam 愿望单")
+        try:
+            synced = flow.wishlist_sync(progress)
+        except Exception as e:  # FetchError / 网络错误：这次不同步
+            log.warning("愿望单同步失败：%s", e)
+            sync_note = f"这次没读到 Steam 愿望单（{e}），只刷新了价格，没有增减游戏。"
     a = snapshot_prices(force=force, progress=progress)
     b = sync_itad(force=force, progress=progress)
     try:
@@ -808,4 +829,8 @@ def refresh_all(force: bool = True, progress: Progress = None) -> dict[str, Any]
     v = wishlist_view()
     v["alerts"] = alerts
     v["itad_found"] = b.get("found")
+    if synced:
+        v.update(imported=synced.get("imported"), skipped=synced.get("skipped"),
+                 sync_removed=synced.get("removed"), sync_restored=synced.get("restored"))
+    v["sync_note"] = sync_note
     return v

@@ -1431,7 +1431,7 @@ def poor_lines(bid: int) -> list[dict[str, Any]]:
 
 def wishlist_data() -> dict[str, Any]:
     cfg = load_config()
-    items = [_row(r) for r in _con().execute("SELECT * FROM wishlist ORDER BY added_at")]
+    items = [_row(r) for r in _con().execute("SELECT * FROM wishlist WHERE removed_at IS NULL ORDER BY added_at")]
     total = round(sum(i["price"] or 0 for i in items), 2)
     wallet = float(cfg.get("wallet_cny") or 0)
     need = round(max(0.0, total - wallet), 2)
@@ -1443,12 +1443,12 @@ def wishlist_search(term: str) -> list[dict[str, Any]]:
     term = (term or "").strip()
     if not term:
         return []
-    have = {r["appid"] for r in _con().execute("SELECT appid FROM wishlist")}
+    have = {r["appid"] for r in _con().execute("SELECT appid FROM wishlist WHERE removed_at IS NULL")}
     return [{**r, "added": r["appid"] in have} for r in market.store_search(term)]
 
 
 def wishlist_add(appid: int, name: str, price: float | None = None, initial: float | None = None,
-                 fetch: bool = True) -> dict[str, Any]:
+                 fetch: bool = True, source: str = "manual") -> dict[str, Any]:
     """加入愿望单。price 为 None 且 fetch=True 时去商店查价格；查不到（不是免费）时价格存为 NULL（未知），
     不写 0 元的价格记录，等每日快照查到后再补上。"""
     if price is None and fetch:
@@ -1461,9 +1461,13 @@ def wishlist_add(appid: int, name: str, price: float | None = None, initial: flo
     with _db_lock:
         con = _con()
         # 加入时已经在打折的，视为“已经看到过这次折扣”，不再弹打折通知（否则导入大促期间的愿望单会刷屏）
-        cur = con.execute("INSERT OR IGNORE INTO wishlist(appid,name,price,initial,discount,notified_discount,updated_at,added_at) "
-                          "VALUES (?,?,?,?,?,?,?,?)",
-                          (int(appid), name, price, initial, discount, discount, now, now))
+        cur = con.execute("INSERT OR IGNORE INTO wishlist(appid,name,price,initial,discount,notified_discount,updated_at,added_at,source) "
+                          "VALUES (?,?,?,?,?,?,?,?,?)",
+                          (int(appid), name, price, initial, discount, discount, now, now, source))
+        if not cur.rowcount:
+            # 已经在“最近从 Steam 愿望单移除”里：手动加回来就回到愿望单（记成手动添加，之后同步不再移出）
+            con.execute("UPDATE wishlist SET removed_at=NULL, source=? WHERE appid=? AND removed_at IS NOT NULL",
+                        (source, int(appid)))
         if cur.rowcount and price is not None:
             # 第一条价格记录，价格曲线从加入这天开始
             con.execute("INSERT INTO price_history(appid,ts,price,initial,discount,source) VALUES (?,?,?,?,?,'steam')",
@@ -1481,7 +1485,7 @@ def wishlist_remove(appid: int) -> dict[str, Any]:
 
 
 def wishlist_refresh(progress: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
-    appids = [r["appid"] for r in _con().execute("SELECT appid FROM wishlist")]
+    appids = [r["appid"] for r in _con().execute("SELECT appid FROM wishlist WHERE removed_at IS NULL")]
     if progress:
         progress(0, 1, "查询 Steam 商店价格")
     prices = market.store_prices(appids) if appids else {}
@@ -1496,11 +1500,36 @@ def wishlist_refresh(progress: Callable[[int, int, str], None] | None = None) ->
     return wishlist_data()
 
 
-def wishlist_import(progress: Callable[[int, int, str], None] | None = None, limit: int = 60) -> dict[str, Any]:
+REMOVED_KEEP_DAYS = 30  # 从 Steam 愿望单消失的游戏保留这么多天（可以补记“已购买”），之后删除
+
+
+def wishlist_sync(progress: Callable[[int, int, str], None] | None = None, limit: int = 60) -> dict[str, Any]:
+    """和公开的 Steam 愿望单同步（v0.17）：Steam 上新加的导入；app 里有、Steam 上已经没有的（买了或在 Steam 上删了）
+    移出愿望单，放进“最近从 Steam 愿望单移除”保留 30 天；Steam 上又加回来的恢复。只处理从 Steam 导入的游戏，
+    在 app 里手动添加的不动。读取失败时抛 FetchError，什么都不改；Steam 返回空列表时只导入、不移出（防止接口抽风清空）。"""
     sid = load_config().get("steamid64")
     if not sid:
         raise FlowError("先在“准备与设置”里填写 Steam 个人资料链接")
     appids = market.steam_wishlist(sid)
+    on_steam = set(appids)
+    now = ledger.now()
+    removed = restored = pruned = 0
+    with _db_lock:
+        con = _con()
+        if on_steam:
+            rows = con.execute("SELECT appid, removed_at, purchased_at, COALESCE(source,'steam') AS src FROM wishlist").fetchall()
+            for r in rows:
+                if r["removed_at"] and r["appid"] in on_steam:
+                    con.execute("UPDATE wishlist SET removed_at=NULL WHERE appid=?", (r["appid"],))
+                    restored += 1
+                elif (not r["removed_at"] and not r["purchased_at"] and r["src"] == "steam"
+                      and r["appid"] not in on_steam):
+                    con.execute("UPDATE wishlist SET removed_at=? WHERE appid=?", (now, r["appid"]))
+                    removed += 1
+        cutoff = (datetime.now() - timedelta(days=REMOVED_KEEP_DAYS)).replace(microsecond=0).isoformat(sep=" ")
+        pruned = con.execute("DELETE FROM wishlist WHERE removed_at IS NOT NULL AND purchased_at IS NULL AND removed_at<?",
+                             (cutoff,)).rowcount
+        con.commit()
     have = {r["appid"] for r in _con().execute("SELECT appid FROM wishlist")}
     todo = [a for a in appids if a not in have][:limit]
     prices = market.store_prices(todo) if todo else {}
@@ -1509,11 +1538,16 @@ def wishlist_import(progress: Callable[[int, int, str], None] | None = None, lim
         if progress:
             progress(i, len(todo), name)
         p = prices.get(a, {})
-        wishlist_add(a, name, p.get("price"), p.get("initial"), fetch=False)
+        wishlist_add(a, name, p.get("price"), p.get("initial"), fetch=False, source="steam")
     d = wishlist_data()
-    d["imported"] = len(todo)
-    d["skipped"] = max(0, len([a for a in appids if a not in have]) - len(todo))
+    d.update(imported=len(todo), skipped=max(0, len([a for a in appids if a not in have]) - len(todo)),
+             removed=removed, restored=restored, pruned=pruned)
     return d
+
+
+def wishlist_import(progress: Callable[[int, int, str], None] | None = None, limit: int = 60) -> dict[str, Any]:
+    """“从 Steam 愿望单导入”按钮：就是一次同步。"""
+    return wishlist_sync(progress, limit)
 
 
 # ======================= 挂刀指数 =======================

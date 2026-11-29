@@ -229,6 +229,9 @@ MIGRATIONS = {
         # v0.9.4：当前折扣预计结束时间（ITAD，本机时间）和上次查询时间；折扣结束或变化时清空
         "sale_ends": "TEXT", "sale_ends_checked": "TEXT",
         "purchased_at": "TEXT", "purchase_price": "REAL", "purchase_ratio": "REAL", "purchase_cash": "REAL",
+        # v0.17：从哪来（steam = 从 Steam 愿望单导入，manual = 在 app 里搜索添加；旧数据为空，按 steam 处理）
+        # 和 Steam 愿望单上没有了的时间（买了或在 Steam 上删了；保留 REMOVED_KEEP_DAYS 天，可以补记“已购买”）
+        "source": "TEXT", "removed_at": "TEXT",
     },
 }
 

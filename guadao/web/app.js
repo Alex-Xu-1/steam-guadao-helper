@@ -1075,6 +1075,15 @@ function sortedWish(items) {
   return a;
 }
 
+// v0.17：和 Steam 愿望单同步的结果（新导入 / 移出 / 恢复）
+function wishSyncText(w, skipImported) {
+  const parts = [];
+  if (!skipImported && w.imported) parts.push(`从 Steam 新导入 ${w.imported} 个`);
+  if (w.sync_removed) parts.push(`${w.sync_removed} 个在 Steam 愿望单上已经没有了，已移出（买了的可以在页面底部补记）`);
+  if (w.sync_restored) parts.push(`${w.sync_restored} 个又出现在 Steam 愿望单上，已恢复`);
+  return parts.length ? "；" + parts.join("；") : "";
+}
+
 function pWishlist() {
   const w = S.wish;
   if (!w) return `<div class="page"><p class="muted">加载中…</p></div>`;
@@ -1099,6 +1108,7 @@ function pWishlist() {
       <div class="row"><button class="btn" data-act="wish-plan" data-amount="${w.need}" ${w.need > 0 ? "" : "disabled"}>按现价 ${yuan(w.need)} 开新批次</button>
         <button class="btn primary" data-act="wish-plan" data-amount="${w.need_sale}" ${w.need_sale > 0 ? "" : "disabled"}>按大促预估 ${yuan(w.need_sale)} 开新批次 →</button></div></div>
       <p class="small muted">大促预估：有史低的游戏按史低算，其余按现价算。开新批次时程序会再加 ${S.cfg ? S.cfg.pad_percent : 8}% 余量。</p></div>
+    ${w.sync_note ? `<div class="note">${esc(w.sync_note)}</div>` : ""}
     ${w.unknown_count ? `<div class="note">${w.unknown_count} 个游戏这次没查到国区价格（可能下架、锁区或接口临时故障），合计里暂时按 0 计算。点“刷新价格”或等每日自动更新。</div>` : ""}
     ${!key ? `<div class="note">设置 IsThereAnyDeal API Key 后可以看到史低和完整价格曲线（免费注册）。<button class="btn link" data-go="setup">去设置</button></div>` : ""}
     <div class="card"><h2>添加游戏</h2>
@@ -1128,6 +1138,13 @@ function pWishlist() {
         <td class="r num">${r3(b.purchase_ratio)}</td><td class="r num">${yuan(b.purchase_cash)}</td>
         <td class="r num ratio-good">${b.purchase_cash != null ? yuan(b.purchase_price - b.purchase_cash) : "—"}</td>
         <td><button class="btn ghost sm" data-wish-unbuy="${b.appid}">撤销</button></td></tr>`).join("")}</tbody></table></div></div>` : ""}
+    ${w.removed && w.removed.length ? `<details class="card"><summary><b>最近从 Steam 愿望单移除（${w.removed.length}）</b>
+        <span class="small muted">在 Steam 上买了或删掉的游戏会自动移出愿望单。买了的点“这是买了的”记进“已购买”（算挂刀省了多少）；不点的 30 天后自动清理。</span></summary>
+      <div class="tablewrap"><table><thead><tr><th>游戏</th><th>移出时间</th><th class="r">最后看到的价格</th><th class="r">还保留</th><th></th></tr></thead><tbody>
+      ${w.removed.map((g) => `<tr><td class="name">${esc(g.name)}</td><td class="num small">${esc((g.removed_at || "").slice(0, 10))}</td>
+        <td class="r num">${g.price != null ? yuan(g.price) : "—"}</td><td class="r num">${g.days_left} 天</td>
+        <td><div class="row"><button class="btn sm" data-wish-detail="${g.appid}" data-wish-name="${esc(g.name)}">这是买了的</button><button class="btn ghost sm" data-wish-remove="${g.appid}">删除</button></div></td></tr>`).join("")}
+      </tbody></table></div></details>` : ""}
     ${salesCard()}
   </div>`;
 }
@@ -1724,7 +1741,7 @@ const ACTIONS = {
     try {
       S.wish = await runJob(api("wishlist/refresh", {}), (j) => { S.busy = { ...jobPhase(j, "查询 Steam 商店价格"), progress: j.progress, total: j.total }; paintProgress(S.busy); });
       const n = (S.wish.alerts || []).length;
-      toast(S.wish.has_key ? `价格和史低已更新${n ? `，有 ${n} 条新提醒` : ""}` : "价格已更新");
+      toast((S.wish.has_key ? `价格和史低已更新${n ? `，有 ${n} 条新提醒` : ""}` : "价格已更新") + wishSyncText(S.wish));
       if (S.wishDetail) openWishDetail(S.wishDetail.appid, S.wishDetail.name).catch(fail);
     } finally { S.busy = false; render(); }
   },
@@ -1732,7 +1749,7 @@ const ACTIONS = {
     S.busy = { label: "读取 Steam 愿望单", progress: 0, total: 0 }; render();
     try {
       S.wish = await runJob(api("wishlist/import", {}), (j) => { S.busy = { ...jobPhase(j, "导入中"), progress: j.progress, total: j.total }; paintProgress(S.busy); });
-      toast(`导入了 ${S.wish.imported} 个游戏` + (S.wish.skipped ? `，还有 ${S.wish.skipped} 个超出单次上限，可以再点一次` : ""));
+      toast(`导入了 ${S.wish.imported} 个游戏` + (S.wish.skipped ? `，还有 ${S.wish.skipped} 个超出单次上限，可以再点一次` : "") + wishSyncText(S.wish, true));
     } finally { S.busy = false; render(); }
   },
   async "wish-wallet"() {
