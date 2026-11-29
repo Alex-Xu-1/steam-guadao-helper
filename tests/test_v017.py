@@ -133,3 +133,51 @@ class WishlistSyncTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RulesJudgeTests(unittest.TestCase):
+    """事先定好的判定（backtest_rules.judge_*），逐条触发。"""
+
+    def test_event_passes(self):
+        from guadao import backtest_rules as br
+        r = br.judge_event([-0.02, -0.015, -0.01, 0.002], -0.01, -0.012, -0.01)
+        self.assertTrue(r["passed"], r)
+
+    def test_event_each_check(self):
+        from guadao import backtest_rules as br
+        ok = dict(ep_means=[-0.02, -0.015, -0.01], delay7_mean=-0.01, early_mean=-0.02, recent_mean=-0.01)
+        self.assertTrue(br.judge_event(**ok)["passed"])
+        self.assertFalse(br.judge_event(**{**ok, "ep_means": [-0.009, -0.009, -0.009]})["checks"]["effect"])
+        self.assertFalse(br.judge_event(**{**ok, "ep_means": [-0.03, -0.02]})["checks"]["episodes"])       # 不到 3 次
+        self.assertFalse(br.judge_event(**{**ok, "ep_means": [-0.06, 0.01, 0.01]})["checks"]["episodes"])  # 方向不一致
+        self.assertFalse(br.judge_event(**{**ok, "delay7_mean": 0.001})["checks"]["delay7"])
+        self.assertFalse(br.judge_event(**{**ok, "recent_mean": 0.001})["checks"]["periods"])
+        self.assertTrue(br.judge_event(**{**ok, "recent_mean": None})["checks"]["periods"])   # 近一年没有这类活动：不要求
+        self.assertFalse(br.judge_event(**{**ok, "early_mean": None, "recent_mean": None})["checks"]["periods"])
+
+    def test_guard_each_check(self):
+        from guadao import backtest_rules as br
+        ok = dict(mean=-0.004, ci_hi=-0.001, normal_mean=-0.002, b_mean=-0.003, c_mean=-0.001, loss_new=0.30,
+                  loss_cur=0.29, days_new=95, days_cur=100, recent_mean=-0.001)
+        self.assertTrue(br.judge_guard(**ok)["passed"])
+        for k, v, check in [("mean", -0.0029, "effect"), ("ci_hi", 0.0001, "effect"), ("normal_mean", 0.0, "normal"),
+                            ("c_mean", 0.001, "groups"), ("b_mean", None, "groups"), ("loss_new", 0.32, "loss"),
+                            ("days_new", 89, "days"), ("recent_mean", 0.0, "recent")]:
+            r = br.judge_guard(**{**ok, k: v})
+            self.assertFalse(r["passed"], k)
+            self.assertFalse(r["checks"][check], k)
+
+    def test_pick_closest_to_current(self):
+        from guadao import backtest_rules as br
+        self.assertEqual(br.pick_guard("max_buy_drop_pct", [10.0, 20.0], 15.0), 10.0)   # 一样近时取小的（更严）
+        self.assertEqual(br.pick_guard("max_drop_pct", [12.0, 100.0], 8.0), 12.0)
+        self.assertEqual(br.pick_guard("max_lag_pct", [8.0, 12.0], 0.0), 12.0)          # 不拦 ≈ L 无穷大，12 更近
+        self.assertIsNone(br.pick_guard("max_rise_pct", [], 15.0))
+
+    def test_candidates_and_dates_fixed(self):
+        """标准写死：改了这些常量，这个测试会提醒（只能修 bug，不能在看结果后改标准）。"""
+        from guadao import backtest_rules as br
+        self.assertEqual((br.ANALYSIS_START, br.ANALYSIS_END, br.SPLIT_DAY), ("2023-10-27", "2026-11-16", "2025-11-25"))
+        self.assertEqual((br.EVENT_MIN_EFFECT, br.GUARD_MIN_EFFECT, br.ACTIVE_MIN_DAYS, br.ACTIVE_MIN_CHANGES),
+                         (-0.010, -0.003, 25, 8))
+        self.assertEqual(len(br.GUARD_CANDIDATES), 8)

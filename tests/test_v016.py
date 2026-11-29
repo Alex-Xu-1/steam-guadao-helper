@@ -12,7 +12,7 @@ from helpers import isolate
 from guadao import backtest, backtest_hist as bh, csqaq, flow, market, paths
 from guadao.net import FetchError
 
-START = date(2025, 1, 1)   # 在所有活动窗口之前，回放日都算“平常”
+START = date(2022, 1, 1)   # 在所有活动窗口之前，回放日都算“平常”（v0.17 补了 2023 年以后的活动）
 N_DAYS = 230
 
 
@@ -101,7 +101,7 @@ class ReplayTest(unittest.TestCase):
         rows = {x["name"]: x for x in r["strategies"]}
         base, prim = rows[backtest.STRATEGIES[0][0]], rows[backtest.STRATEGIES[backtest.PRIMARY][0]]
         self.assertLess(prim["real_ratio"], base["real_ratio"] - 0.005)
-        self.assertEqual(r["normal_days"], r["decisions"])  # 2025 年上半年没有活动
+        self.assertEqual(r["normal_days"], r["decisions"])  # 2022 年上半年没有活动
         self.assertIn(bh.NO_GUARD, rows)
         self.assertTrue(rows[bh.NO_GUARD]["report_only"])
         # 结果存下来：status 能读到，rank_mode 允许改成 risk
