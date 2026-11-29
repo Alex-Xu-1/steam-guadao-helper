@@ -43,6 +43,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # v0.15：7 天跌幅超过这个百分比不选（Steam 价）；买入平台（BUFF）7 天跌幅超过这个也不选（平台先跌、Steam 还没跟上）
     "max_drop_pct": 8.0,
     "max_buy_drop_pct": 15.0,
+    "max_lag_pct": 0.0,   # v0.17：Steam 滞后护栏（0 = 不拦）
     # v0.15：持仓按现价估计比计划少这么多时提醒一次
     "mark_alert_pct": 8.0,
     # v0.15：CSQAQ 数据开放 API 令牌（csqaq.com 注册后在头像里查看；只存在本机，界面只显示末 4 位）

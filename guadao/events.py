@@ -282,6 +282,13 @@ def plan(horizon: int = HORIZON) -> dict[str, Any]:
     if today_check["risks"]:
         names = "、".join(r["name"] for r in today_check["risks"])
         lines.append(f"今天开始一批的话，{today_check['sell_from'][5:]}–{today_check['sell_to'][5:]} 卖出，正好碰上{names}的风险期。")
+        try:
+            from . import backtest_rules  # v0.17：历史回测里推迟开批的数字
+            extra = backtest_rules.event_note([r["kind"] for r in today_check["risks"]], prot)
+            if extra:
+                lines.append(extra)
+        except Exception:  # pragma: no cover
+            log.exception("活动期回测提示失败")
     else:
         lines.append(f"今天开始一批，{today_check['sell_from'][5:]}–{today_check['sell_to'][5:]} 卖出，不碰任何已知的风险活动。")
     if best:

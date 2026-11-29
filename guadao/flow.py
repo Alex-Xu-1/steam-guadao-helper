@@ -190,6 +190,11 @@ def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     b7 = d.get("buy_trend7")
     if b7 is not None and b7 <= -bdrop:
         return f"买入平台 7 天内跌了 {-b7 * 100:.1f}%，Steam 价往往还没跟上，比例显得虚好，卖出时可能已经跟着跌了"
+    # v0.17：Steam 滞后（BUFF 7 天比 Steam 7 天多跌 L 以上）。默认 0 = 不拦，历史回测通过、你点了“采用”才启用
+    lag_lim = float(cfg.get("max_lag_pct") or 0) / 100
+    if lag_lim > 0 and b7 is not None and ch is not None and b7 - ch <= -lag_lim:
+        return (f"买入平台 7 天比 Steam 多跌了 {(ch - b7) * 100:.1f}%（Steam 滞后），"
+                "历史上这种饰品 Steam 之后往往跟着跌")
     return None
 
 
@@ -386,8 +391,11 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
                                  int(cfg.get("protection_days") or 7) if kinds.get(kind)["protected"] else 0)
         if chk["risks"]:
             names = "、".join(f"{r['name']}（{r['kind_zh']}）" for r in chk["risks"])
+            from . import backtest_rules  # v0.17：历史回测里“推迟开批”的数字（只提示，不拦）
+            extra = backtest_rules.event_note([r["kind"] for r in chk["risks"]],
+                                              int(cfg.get("protection_days") or 7))
             notes.insert(0, f"⚠ 今天开始这批，预计 {chk['sell_from'][5:]}–{chk['sell_to'][5:]} 卖出，正好碰上{names}的风险期，"
-                            "卖出价可能被压低。不急的话可以看总览里的“活动与挂刀周期”，挑个避开的日子。")
+                            "卖出价可能被压低。" + (extra or "不急的话可以看总览里的“活动与挂刀周期”，挑个避开的日子。"))
     except Exception:
         log.exception("检查活动风险期失败")
     split = None
@@ -1827,7 +1835,7 @@ NUMERIC = {"min_ratio": float, "max_ratio": float, "min_price_cny": float, "max_
            "min_steam_volume_24h": int, "kinds_per_batch": int, "scan_limit": int, "pad_percent": int, "protection_days": int,
            "auto_scan_hours": float, "alert_below": float, "wallet_cny": float, "case_min_steam": float,
            "tf2_key_buy_cny": float, "max_sigma_pct": float, "max_rise_pct": float, "max_drop_pct": float,
-           "max_buy_drop_pct": float, "mark_alert_pct": float}
+           "max_buy_drop_pct": float, "mark_alert_pct": float, "max_lag_pct": float}
 
 
 FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price_cny": "单件最低价",
@@ -1835,13 +1843,14 @@ FIELD_ZH = {"min_ratio": "最低比例", "max_ratio": "最高比例", "min_price
             "pad_percent": "余量", "protection_days": "交易保护期", "auto_scan_hours": "自动扫描间隔",
             "alert_below": "提醒阈值", "wallet_cny": "钱包现有余额", "case_min_steam": "武器箱最低 Steam 价",
             "tf2_key_buy_cny": "TF2 钥匙买入价", "max_sigma_pct": "周波动上限", "max_rise_pct": "7 日涨幅上限",
-            "max_drop_pct": "7 日跌幅上限", "max_buy_drop_pct": "买入平台 7 日跌幅上限", "mark_alert_pct": "持仓下跌提醒"}
+            "max_drop_pct": "7 日跌幅上限", "max_buy_drop_pct": "买入平台 7 日跌幅上限", "mark_alert_pct": "持仓下跌提醒",
+            "max_lag_pct": "Steam 滞后上限"}
 LIMITS = {"min_ratio": (0.1, 1.2), "max_ratio": (0.1, 1.2), "min_price_cny": (0.1, 100000),
           "max_price_cny": (0.1, 100000), "min_steam_volume_24h": (0, 100000), "kinds_per_batch": (1, 10), "scan_limit": (5, 60),
           "pad_percent": (0, 50), "protection_days": (0, 30), "auto_scan_hours": (0.25, 168), "alert_below": (0.1, 1.2),
           "wallet_cny": (0, 100000), "case_min_steam": (0.1, 1000), "tf2_key_buy_cny": (0.1, 1000),
           "max_sigma_pct": (1, 100), "max_rise_pct": (1, 200), "max_drop_pct": (1, 100), "max_buy_drop_pct": (1, 100),
-          "mark_alert_pct": (1, 50)}
+          "mark_alert_pct": (1, 50), "max_lag_pct": (0, 100)}
 BUY_MARKETS = {"buff163", "youpin", "c5game"}
 
 

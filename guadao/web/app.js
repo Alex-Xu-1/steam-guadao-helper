@@ -173,7 +173,7 @@ async function route() {
     if (S.page === "ledger") { S.ledger = await api("ledger"); S.btStatus = await api("backtest").catch(() => null); S.btHist = await api("backtest/hist").catch(() => null); if (!S.cfg) S.cfg = await api("config").catch(() => null); }
     if (S.page === "market") { S.index = await api("index", { days: S.indexDays }); S.events = await api("events").catch(() => null); S.histStatus = await api("history").catch(() => null); }
     if (S.page === "wishlist") { S.wish = await api("wishlist"); S.sales = await api("sales"); }
-    if (S.page === "setup") { S.blacklist = await api("blacklist"); S.backups = await api("backup").catch(() => null); }
+    if (S.page === "setup") { S.blacklist = await api("blacklist"); S.backups = await api("backup").catch(() => null); S.btHist = await api("backtest/hist").catch(() => null); }
     if (S.page === "setup" || !S.cfg) S.cfg = await api("config");
   } catch (e) { fail(e); }
   render();
@@ -1328,8 +1328,47 @@ function histCard() {
       ${R.corr && R.corr.length ? `<h3>7 日走势是跟随还是反向</h3><div class="tablewrap"><table><thead><tr><th>特征</th><th class="r">天数</th><th class="r" title="每天在候选里算一次和“8 天后 Steam 到手变化”的秩相关，取平均">平均秩相关</th><th class="r">90% 区间</th><th>结论</th></tr></thead><tbody>
         ${R.corr.map((c) => `<tr><td>${esc(c.label)}</td><td class="r num">${c.n}</td><td class="r num">${c.mean == null ? "—" : c.mean.toFixed(3)}</td><td class="r num">${c.ci ? c.ci.map((v) => v.toFixed(3)).join(" 到 ") : "—"}</td><td>${esc(c.verdict)}</td></tr>`).join("")}</tbody></table></div>
         <p class="small muted">走势类特征正相关 = 跟随（涨了的接着涨），负相关 = 反向（涨了的会回落）。只报告，不会自动改护栏阈值。</p>` : ""}
+      ${rulesBlock(R.rules)}
       <p class="small muted">注意：只用了今天还能在 CSQAQ 查到的饰品，榜单池是今天 SkinPan 榜单上的饰品，结果可能偏好；没有 Steam 成交量历史，所以没按成交量筛选、每种等额投入；价格是挂单最低价，实际比例会差一点；Major 和大促前后单独统计。判定标准在看到结果之前就定好了，只看主策略，其余排序只展示。</p>` : ""}
   </div>`;
+}
+
+// v0.17：历史回测给护栏阈值的建议（通过事先定好的六条才出现），点“采用”才改设置
+function guardAdvice() {
+  const R = S.btHist && S.btHist.result, G = R && R.rules && R.rules.guards;
+  if (!G) return "";
+  const rows = G.rows.filter((r) => r.chosen);
+  const fmt = (k, v) => k === "max_lag_pct" && !v ? "不拦" : k === "max_drop_pct" && v >= 100 ? "不拦" : `${v}%`;
+  if (!rows.length) return `<p class="small muted">历史回测（3 年、去掉冷门饰品）：${G.compared} 个候选阈值都没有按事先定好的标准通过，护栏保持现在的设置。</p>`;
+  return rows.map((r) => {
+    const on = S.cfg && Number(S.cfg[r.key]) === r.value;
+    return `<p class="small">历史回测建议：<b>${esc(r.label)}</b> ${fmt(r.key, r.current)} → <b>${fmt(r.key, r.value)}</b>（早两年 8 天后比例平均 ${r.mean > 0 ? "+" : ""}${r.mean.toFixed(4)}，约多到手 ${(-r.mean / 0.75 * 100).toFixed(1)}%）
+      ${on ? `已采用 <button class="btn ghost sm" data-act="guard-set" data-key="${r.key}" data-value="${r.current}">改回 ${fmt(r.key, r.current)}</button>` : `<button class="btn sm primary" data-act="guard-set" data-key="${r.key}" data-value="${r.value}" data-adopt="1">采用</button>`}</p>`;
+  }).join("");
+}
+
+function rulesBlock(X) {
+  if (!X) return "";
+  if (!X.ready) return X.note ? `<h3>活动期开批 / 护栏阈值（v0.17）</h3><p class="small muted">${esc(X.note)}</p>` : "";
+  const f4 = (v) => v == null ? "—" : (v >= 0 ? "+" : "") + v.toFixed(4);
+  const ok = (b) => b ? "✓" : "✗";
+  const ED = X.event_delay || {}, G = X.guards || { rows: [] };
+  const evTable = (e) => `<p class="small"><b>${esc(e.label)}</b>：${e.passed ? "推迟开批有用（四条都满足）" : "推迟开批的差别不明显"}——${e.episodes} 次活动，推迟到最近的安全日（平均等 ${e.wait ?? "—"} 天）8 天后比例平均 ${f4(e.mean)}（${e.negative}/${e.episodes} 次更好）；固定推迟 7 天 ${f4(e.delay7)}；早两年 ${f4(e.early)}，近一年 ${f4(e.recent)}；其中买入时的比例差 ${f4(e.plan)}。
+      <span class="muted">${ok(e.checks.effect)} 平均至少低 0.010 · ${ok(e.checks.episodes)} 至少 3 次、2/3 方向一致 · ${ok(e.checks.delay7)} 推迟 7 天也更好 · ${ok(e.checks.periods)} 早两年和近一年方向一致</span></p>
+    ${e.events.length ? `<details><summary class="small muted">每次活动</summary><div class="tablewrap"><table><thead><tr><th>活动</th><th class="r">风险日</th><th class="r">推迟 − 当天</th><th class="r">买入比例差</th><th class="r">平均等</th><th class="r">推迟 3 天</th><th class="r">推迟 7 天</th></tr></thead><tbody>
+      ${e.events.map((r) => `<tr><td>${esc(r.name)}${r.early ? "" : ' <span class="tag grey">近一年</span>'}</td><td class="r num">${r.days}</td><td class="r num">${f4(r.mean)}</td><td class="r num">${f4(r.plan)}</td><td class="r num">${r.wait ?? "—"} 天</td><td class="r num">${f4(r.d3)}</td><td class="r num">${f4(r.d7)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}`;
+  const fmt = (k, v) => (k === "max_lag_pct" && !v) || (k === "max_drop_pct" && v >= 100) ? "不拦" : `${v}%`;
+  return `<h3>活动期开批（v0.17，事先定好的标准）</h3>
+    <p class="small muted">${X.span ? `${esc(X.span[0])} 到 ${esc(X.span[1])}，` : ""}去掉冷门饰品（30 天里 Steam 有价不到 25 天或变动不到 8 次）后只看比例 + 现在的护栏回放 ${X.decisions} 天。app 标成“开批会在风险期卖出”的日子，和推迟到之后第一个安全日比；负数 = 推迟更好。</p>
+    ${["sale", "major"].filter((k) => ED[k]).map((k) => evTable(ED[k])).join("")}
+    <h3>“接飞刀”护栏阈值</h3>
+    <p class="small muted">每条规则单独换一个候选值，其余保持现在的设置；判定用早两年（没看过的数据），近一年只看方向。共比了 ${G.compared} 个候选值；同一条规则有几个通过时选离现在近的（★）。</p>
+    <div class="tablewrap"><table><thead><tr><th>规则</th><th class="r">现在 → 候选</th><th class="r">早两年差</th><th class="r">90% 区间</th><th class="r opt">平常日子</th><th class="r opt">B / C</th><th class="r opt">亏 5%+</th><th class="r opt">凑够一批的天数</th><th class="r">近一年</th><th class="r opt" title="今天在售数最少的 1/4 去掉后（只报告）">去冷门</th><th class="r opt" title="换阈值后多拦下 / 多放进来的候选，8 天后到手平均变化（只报告）">变化的候选</th><th>结论</th></tr></thead><tbody>
+    ${G.rows.map((r) => `<tr${r.chosen ? ' class="done"' : ""}><td>${r.chosen ? "★ " : ""}${esc(r.label)}</td><td class="r num">${fmt(r.key, r.current)} → ${fmt(r.key, r.value)}</td><td class="r num">${f4(r.mean)}</td><td class="r num">${r.ci.map(f4).join(" 到 ")}</td>
+      <td class="r num opt">${f4(r.normal)}</td><td class="r num opt">${f4(r.B)} / ${f4(r.C)}</td><td class="r num opt">${(r.loss_cur * 100).toFixed(0)}% → ${(r.loss_new * 100).toFixed(0)}%</td><td class="r num opt">${r.days_cur} → ${r.days_new}</td>
+      <td class="r num">${f4(r.recent)}</td><td class="r num opt">${f4(r.liquid)}</td><td class="r num opt">${r.flipped ? `${r.flipped} 个 ${r.flipped_drift == null ? "" : (r.flipped_drift * 100).toFixed(1) + "%"}` : "—"}</td>
+      <td class="small">${r.passed ? "通过" : "没通过：" + Object.entries(r.checks).filter(([, v]) => !v).map(([k]) => ({ effect: "差不够大", normal: "平常日子", groups: "B/C 方向", loss: "亏损变多", days: "拦得太狠", recent: "近一年方向" })[k]).join("、")}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted">通过的阈值会在“准备与设置 → 风险护栏”里出现“采用”按钮，点了才改。注意：早两年的饰品集合是今天选的（幸存者偏差更重），回测没有 Steam 成交量历史，价格是挂单最低价。</p>`;
 }
 
 function refreshHistCard() {
@@ -1418,8 +1457,9 @@ function pSetup() {
         <button class="btn primary" data-act="csqaq-save">保存</button>${c.csqaq_token_set ? `<button class="btn ghost" data-act="csqaq-bind" title="IP 变了（换网络）时点一下：把现在的 IP 绑到令牌白名单">绑定本机 IP</button><button class="btn ghost" data-act="csqaq-clear">清除</button>` : ""}
         <button class="btn ghost" data-open="https://csqaq.com/home">打开 CSQAQ</button></div></div>
     <div class="card"><h2>风险护栏（v0.15 补充）</h2>
-      <div class="grid g4">${num("max_drop_pct", "7 日跌幅上限（%）", 1, 1, 100)}${num("max_buy_drop_pct", "买入平台 7 日跌幅上限（%）", 1, 1, 100)}${num("mark_alert_pct", "持仓下跌提醒（%）", 1, 1, 50)}</div>
-      <p class="small muted">Steam 价 7 天跌超过上限、或买入平台（BUFF）7 天跌超过上限的饰品不选：平台先暴跌、Steam 价还没跟上时比例显得很好，卖出时往往已经跟着跌了。持仓按现价估计比计划少这么多时提醒一次。</p></div>
+      <div class="grid g4">${num("max_drop_pct", "7 日跌幅上限（%）", 1, 1, 100)}${num("max_buy_drop_pct", "买入平台 7 日跌幅上限（%）", 1, 1, 100)}${num("max_lag_pct", "Steam 滞后上限（%，0 = 不拦）", 1, 0, 100)}${num("mark_alert_pct", "持仓下跌提醒（%）", 1, 1, 50)}</div>
+      <p class="small muted">Steam 价 7 天跌超过上限、或买入平台（BUFF）7 天跌超过上限的饰品不选：平台先暴跌、Steam 价还没跟上时比例显得很好，卖出时往往已经跟着跌了。Steam 滞后 = BUFF 7 天比 Steam 7 天多跌的部分（v0.17，默认不拦）。持仓按现价估计比计划少这么多时提醒一次。</p>
+      ${guardAdvice()}</div>
     <div class="card"><h2>选饰品的排序</h2>
       <p>${c.rank_mode === "risk" ? `现在：<b>风险调整比例</b>（比例 ÷ (1 − 周波动)）。 <button class="btn ghost sm" data-act="rank-set" data-mode="ratio">改回只看比例</button>` : "现在：<b>只看比例</b>。"}</p>
       <p class="small muted">只有“账本 → 历史回测”按事先定好的六条标准通过后，才能改用风险调整排序（按钮出现在回测结论下面）。</p></div>
@@ -1940,6 +1980,11 @@ const ACTIONS = {
     S.busy = { label: "历史回测中" }; render();
     try { S.btHistResult = await runJob(api("backtest/hist/run", {})); S.btHist = await api("backtest/hist").catch(() => S.btHist); }
     finally { S.busy = false; render(); }
+  },
+  async "guard-set"(t) {
+    const k = t.dataset.key, v = Number(t.dataset.value);
+    if (t.dataset.adopt && !(await ask("采用历史回测建议的护栏阈值？", "生成清单时按新阈值拦饰品。随时可以在这里改回，或在上面的输入框里手动改。", "采用"))) return;
+    S.cfg = await api("config", { [k]: v }); render(); toast("护栏阈值已更新");
   },
   async "rank-set"(t) {
     const risk = t.dataset.mode === "risk";

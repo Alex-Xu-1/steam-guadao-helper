@@ -223,3 +223,211 @@ class ExtendFetchTests(unittest.TestCase):
         bh.start_fetch("extend")                    # 停了再点：接着上次的延长（同一个 since）
         self.assertEqual(bh._get(bh._con(), "fetch")["since"], job["since"])
         self.assertTrue(bh.status()["extending"])
+
+
+def _days(a: str, b: str) -> list[str]:
+    from datetime import date
+    d, end, out = date.fromisoformat(a), date.fromisoformat(b), []
+    while d <= end:
+        out.append(d.isoformat())
+        d += timedelta(days=1)
+    return out
+
+
+class ActiveDaysTests(unittest.TestCase):
+    def test_flat_is_inactive_moving_is_active(self):
+        from guadao import backtest_rules as br
+        ds = _days("2025-01-01", "2025-03-01")
+        flat = {d: 10.0 for d in ds}
+        moving = {d: 10.0 + (i % 3) * 0.1 for i, d in enumerate(ds)}
+        self.assertEqual(br.active_days(flat), set())
+        act = br.active_days(moving)
+        self.assertNotIn("2025-01-20", act)          # 不满 25 天
+        self.assertIn("2025-02-15", act)
+
+    def test_gaps_make_inactive(self):
+        from guadao import backtest_rules as br
+        ds = _days("2025-01-01", "2025-03-01")
+        sparse = {d: 10.0 + i * 0.1 for i, d in enumerate(ds) if i % 3}   # 30 天里只有 20 天有价
+        self.assertEqual(br.active_days(sparse), set())
+
+    def test_no_lookahead(self):
+        from guadao import backtest_rules as br
+        ds = _days("2025-01-01", "2025-04-01")
+        px = {d: 10.0 + (i % 4) * 0.1 for i, d in enumerate(ds)}
+        a = br.active_days(px)
+        px2 = {d: (p if d <= "2025-03-01" else 10.0) for d, p in px.items()}   # 之后的价格不动了
+        b = br.active_days(px2)
+        self.assertEqual({d for d in a if d <= "2025-03-01"}, {d for d in b if d <= "2025-03-01"})
+
+
+class RiskDaysTests(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+
+    def test_same_as_events_check_start(self):
+        from datetime import date
+        from guadao import backtest_rules as br, events
+        ranges = br._risk_ranges()
+        evs = [{"id": i, "name": r["name"], "kind": r["kind"], "kind_zh": "", "why": "", "risk_from": r["from"],
+                "risk_to": r["to"]} for i, r in enumerate(ranges)]
+        for d in _days("2024-02-20", "2024-04-20") + _days("2025-05-20", "2025-07-20"):
+            a = {r["name"] for r in br.risk_hits(d, ranges)}
+            b = {r["name"] for r in events.check_start(date.fromisoformat(d), 7, evs)["risks"]}
+            self.assertEqual(a, b, d)
+        # 春促 2024（03-14 → 03-21，风险期从 03-09 起）：02-28 开批 03-07 … 03-08 卖，不碰；03-05 开批 03-13 卖，碰上
+        self.assertEqual(br.risk_hits("2024-02-28", ranges), [])
+        self.assertIn("Steam 春季特卖 2024", {r["name"] for r in br.risk_hits("2024-03-05", ranges)})
+
+
+class EventDelayTests(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+        from guadao import backtest_rules as br
+        self.br = br
+        self.days = _days("2023-11-01", "2026-11-16")
+        self.ranges = br._risk_ranges()
+
+    def base(self, risky: float, noise: bool = False):
+        import random
+        rng = random.Random(7)
+        out = {}
+        for d in self.days:
+            r = 0.73 + (rng.uniform(-0.03, 0.03) if noise else 0.0)
+            if self.br.risk_hits(d, self.ranges) and not noise:
+                r = risky
+            out[d] = {"t": d, "plan": 0.72, "real": r, "drift": 0.0, "missing": 0}
+        return out
+
+    def test_risky_days_worse_passes(self):
+        r = self.br.event_delay(self.base(0.78), self.days)
+        for k in ("sale", "major"):
+            self.assertTrue(r[k]["passed"], (k, r[k]["checks"]))
+            self.assertAlmostEqual(r[k]["mean"], -0.05, places=3)
+            self.assertGreaterEqual(r[k]["episodes"], 3)
+        self.assertIn("Steam 秋季特卖 2025", [e["name"] for e in r["sale"]["events"]])
+
+    def test_noise_does_not_pass(self):
+        r = self.br.event_delay(self.base(0.73, noise=True), self.days)
+        self.assertFalse(r["sale"]["passed"] and r["major"]["passed"])
+        self.assertFalse(r["sale"]["checks"]["effect"])
+
+
+class GuardSweepTests(unittest.TestCase):
+    """造一组“BUFF 先跌 10%、Steam 还没跟上、8 天后跌 15%”的饰品：滞后 8% 和 BUFF 跌 10% 能拦下，应该通过。"""
+
+    def setUp(self):
+        isolate(self)
+
+    def pools(self):
+        days = _days("2024-01-01", "2026-11-10")
+        pools = {}
+        for d in days:
+            cs = []
+            for j in range(4):
+                grp = "B" if j % 2 else "C"
+                cs.append({"name": f"Knife {grp}{j}", "pay": 65.0, "net": 100.0, "ratio": 0.65, "net_exit": 85.0,
+                           "sigma7": 0.02, "steam7": 0.0, "change7": 0.0, "buff7": -0.10})
+                cs.append({"name": f"Ok {grp}{j}", "pay": 72.0 + j * 0.1, "net": 100.0, "ratio": 0.72 + j * 0.001,
+                           "net_exit": 100.0, "sigma7": 0.02, "steam7": 0.0, "change7": 0.0, "buff7": 0.0})
+            pools[d] = cs
+        groups = {"B": {f"Knife B{j}" for j in range(4)} | {f"Ok B{j}" for j in range(4)},
+                  "C": {f"Knife C{j}" for j in range(4)} | {f"Ok C{j}" for j in range(4)}}
+        return pools, days, groups
+
+    def test_lag_and_buff_drop_pass(self):
+        from guadao import backtest_rules as br
+        pools, days, groups = self.pools()
+        c = paths.load_config()
+        c.update(max_sigma_pct=50, max_rise_pct=15, max_drop_pct=8, max_buy_drop_pct=15, max_lag_pct=0)
+        g = br.guard_sweep(pools, days, c, 2, groups, None)
+        rows = {(r["key"], r["value"]): r for r in g["rows"]}
+        self.assertTrue(rows[("max_lag_pct", 8.0)]["passed"], rows[("max_lag_pct", 8.0)]["checks"])
+        self.assertFalse(rows[("max_lag_pct", 12.0)]["passed"])      # 滞后 10% 拦不下
+        self.assertTrue(rows[("max_buy_drop_pct", 10.0)]["passed"])
+        self.assertFalse(rows[("max_rise_pct", 20.0)]["passed"])     # 没变化：差 = 0
+        self.assertEqual(g["chosen"], {"max_lag_pct": 8.0, "max_buy_drop_pct": 10.0})
+        self.assertLess(rows[("max_lag_pct", 8.0)]["flipped_drift"], -0.1)   # 多拦下的那些 8 天后跌 15%
+        self.assertEqual(g["compared"], 8)
+
+    def test_risk_block_lag_rule(self):
+        d = {"hist": {"sigma7": 0.02}, "trend_change": 0.0, "buy_trend7": -0.10}
+        c = {"max_sigma_pct": 50, "max_rise_pct": 15, "max_drop_pct": 8, "max_buy_drop_pct": 15}
+        self.assertIsNone(flow.risk_block(d, {**c, "max_lag_pct": 0}))          # 默认不拦，和以前一样
+        self.assertIn("Steam 滞后", flow.risk_block(d, {**c, "max_lag_pct": 8}))
+        self.assertIsNone(flow.risk_block({**d, "buy_trend7": None}, {**c, "max_lag_pct": 8}))   # 没补走势的不拦
+        self.assertEqual(paths.load_config()["max_lag_pct"], 0.0)
+
+
+class EventNoteTests(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+
+    def store(self, passed: bool, settings=None):
+        from guadao import backtest_hist as bh
+        ed = {"sale": {"label": "Steam 大促", "passed": passed, "episodes": 9, "negative": 8, "mean": -0.03, "wait": 6.0}}
+        bh._set(bh._con(), "result", {"rules": {"ready": True, "event_delay": ed},
+                                      "settings": settings or bh.settings_key(paths.load_config())})
+
+    def test_passed_gives_numbers_and_date(self):
+        from guadao import backtest_rules as br
+        self.store(True)
+        t = br.event_note(["sale"], 7)
+        self.assertIn("9 次Steam 大促", t)
+        self.assertIn("0.030", t)
+        self.assertIn("建议推迟到", t)
+
+    def test_not_passed_says_unclear(self):
+        from guadao import backtest_rules as br
+        self.store(False)
+        self.assertIn("差别不明显", br.event_note(["sale"], 7))
+        self.assertEqual(br.event_note(["major"], 7), "")            # 没有这类活动的结论
+
+    def test_stale_result_shows_nothing(self):
+        from guadao import backtest_rules as br
+        self.store(True, settings={"min_ratio": 0.1})
+        self.assertEqual(br.event_note(["sale"], 7), "")
+
+
+class RulesRunTests(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+
+    def test_needs_extended_data(self):
+        from guadao import backtest_hist as bh
+        from test_v016 import put, at_ratio, N_DAYS
+        items = {f"S{j}": ([100 + (i % 5) for i in range(N_DAYS)], at_ratio([100 + (i % 5) for i in range(N_DAYS)], 0.7))
+                 for j in range(6)}
+        put(items)
+        r = bh.run()
+        self.assertFalse(r["rules"]["ready"])
+        self.assertIn("延长到 3 年", r["rules"]["note"])
+
+    def test_full_run_on_three_years(self):
+        import random
+        from guadao import backtest_hist as bh, fees
+        rng = random.Random(3)
+        days = _days("2023-09-20", "2026-11-28")
+        con = bh._con()
+        for j in range(12):
+            p = 100.0
+            con.execute("INSERT INTO bt_universe VALUES (?,?,?,?)", (f"I{j}", "B" if j % 2 else "C", "2026-11-24", 50 + j))
+            for d in days:
+                p = max(20.0, p * (1 + rng.uniform(-0.02, 0.02)))
+                st = round(p, 2)
+                con.execute("INSERT INTO bt_series VALUES (?,?,?,?)", (f"I{j}", "steam", d, st))
+                con.execute("INSERT INTO bt_series VALUES (?,?,?,?)",
+                            (f"I{j}", "buff", d, round(0.72 * fees.net_from_price(round(st * 100)) / 100, 2)))
+        con.commit()
+        c = paths.load_config()
+        c.update(min_ratio=0.5, max_ratio=0.95, min_price_cny=1, max_price_cny=5000, kinds_per_batch=3, max_sigma_pct=50)
+        paths.save_config(c)
+        r = bh.run()
+        X = r["rules"]
+        self.assertTrue(X["ready"], X)
+        self.assertEqual(X["span"][0], "2023-10-27")
+        self.assertLessEqual(X["span"][1], "2026-11-16")
+        self.assertIn("sale", X["event_delay"])
+        self.assertEqual(len(X["guards"]["rows"]), 8)
+        # v0.16 的排序回测仍只回放最近一年
+        self.assertGreaterEqual(r["period"][0], "2025-11-28")

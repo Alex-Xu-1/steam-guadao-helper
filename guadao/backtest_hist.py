@@ -589,7 +589,7 @@ def _diffs(per: dict[str, list[dict[str, Any]]], keep: Callable[[str], bool] = l
 
 
 SETTING_KEYS = ("min_ratio", "max_ratio", "min_price_cny", "max_price_cny", "kinds_per_batch", "max_sigma_pct",
-                "max_rise_pct", "max_drop_pct", "max_buy_drop_pct")
+                "max_rise_pct", "max_drop_pct", "max_buy_drop_pct", "max_lag_pct")
 
 
 def settings_key(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -604,6 +604,14 @@ def passed(cfg: dict[str, Any] | None = None) -> bool:
 
 
 def _save(con: sqlite3.Connection, out: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    if "rules" not in out:
+        # v0.17：活动期推迟、护栏阈值（backtest_rules，判定标准事先定好）。数据不够时它自己说明
+        from . import backtest_rules
+        try:
+            out["rules"] = backtest_rules.run(cfg, int(cfg.get("kinds_per_batch") or 4))
+        except Exception as exc:  # pragma: no cover  不影响 v0.16 的结论
+            log.exception("历史回测：活动期 / 护栏分析出错")
+            out["rules"] = {"ready": False, "note": f"活动期 / 护栏分析出错：{exc}"}
     out["settings"] = settings_key(cfg)
     out["ran_at"] = ledger.now()
     _set(con, "result", out)
