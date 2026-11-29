@@ -14,3 +14,4 @@ AGENTS.md
 # docs/ 只公开充值手册
 docs/*
 !docs/挂刀充值手册.html
+!docs/guadao-top-up-manual-en.html

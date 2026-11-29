@@ -1,0 +1,514 @@
+<title>Guadao Top-up Manual</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: one reading column, a ledger-style timeline up top, numbered step rail for the real sequence */
+:root{
+  --bg:#F1F3F5; --surface:#FFFFFF; --ink:#15202B; --muted:#5B6773; --line:#D6DCE2;
+  --accent:#1E6B5A; --accent-soft:#E2EFEB; --warn:#A8501B; --warn-soft:#F7E9DF; --ok:#2E7A4C; --bad:#B23A3A;
+  --f-body:"Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;
+  --f-display:"Space Grotesk","Noto Sans SC","PingFang SC",system-ui,sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,"SFMono-Regular",Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0F151B; --surface:#161E26; --ink:#E5EAEF; --muted:#97A3AF; --line:#27323D;
+  --accent:#55B79E; --accent-soft:#17302A; --warn:#E08A55; --warn-soft:#33231A; --ok:#5DBB84; --bad:#E06A6A; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#0F151B; --surface:#161E26; --ink:#E5EAEF; --muted:#97A3AF; --line:#27323D;
+  --accent:#55B79E; --accent-soft:#17302A; --warn:#E08A55; --warn-soft:#33231A; --ok:#5DBB84; --bad:#E06A6A; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--ink);font-family:var(--f-body);font-size:15.5px;line-height:1.7;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:40px 80px}
+.wrap{max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:56px}
+h1,h2,h3{font-family:var(--f-display);text-wrap:balance;line-height:1.3;margin:0}
+h1{font-size:clamp(28px,5vw,38px);font-weight:700;letter-spacing:-.01em}
+h2{font-size:22px;font-weight:700;display:flex;align-items:baseline;gap:10px}
+h3{font-size:16.5px;font-weight:700}
+p{margin:0}
+a{color:var(--accent);text-underline-offset:3px}
+a:focus-visible,button:focus-visible,input:focus-visible,label:focus-within{outline:2px solid var(--accent);outline-offset:2px}
+.eyebrow{font-family:var(--f-mono);font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.lede{color:var(--muted);max-width:62ch;margin-top:12px}
+section{display:flex;flex-direction:column;gap:18px}
+.sec-tag{font-family:var(--f-mono);font-size:12px;color:var(--accent);font-weight:600;letter-spacing:.06em}
+.mono{font-family:var(--f-mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)}
+.small{font-size:13.5px}
+
+/* summary strip */
+.flow{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.flow div{background:var(--surface);padding:14px 16px;display:flex;flex-direction:column;gap:4px;min-width:0}
+.flow b{font-family:var(--f-display);font-size:15px}
+.flow span{font-size:13px;color:var(--muted)}
+.flow .k{font-family:var(--f-mono);font-size:12px;color:var(--accent)}
+
+/* timeline */
+.timeline{display:grid;grid-template-columns:1fr 2.2fr 1fr;align-items:stretch;gap:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--surface)}
+.timeline > div{padding:16px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.timeline .wait{background:repeating-linear-gradient(135deg,transparent 0 8px,var(--accent-soft) 8px 16px);border-inline:1px dashed var(--line);justify-content:center;align-items:center;text-align:center}
+.timeline .day{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.timeline .mins{font-family:var(--f-display);font-size:26px;font-weight:700;color:var(--accent)}
+@media (max-width:560px){.timeline{grid-template-columns:1fr}.timeline .wait{border-inline:0;border-block:1px dashed var(--line);padding:12px}}
+
+/* tool cards */
+.tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+.tool{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:16px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.tool .role{font-family:var(--f-mono);font-size:12px;color:var(--muted)}
+.chip{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-family:var(--f-mono);padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);width:fit-content}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.chip.bad{background:var(--warn-soft);color:var(--bad)}
+.notuse{border:1px solid var(--line);border-radius:10px;padding:14px 16px;background:var(--surface);display:flex;flex-direction:column;gap:6px}
+.notuse ul{margin:0;padding-left:1.2em}
+
+/* checklist */
+.check{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;background:var(--surface);overflow:hidden}
+.check label{display:grid;grid-template-columns:22px 1fr;gap:12px;padding:12px 16px;border-top:1px solid var(--line);cursor:pointer;align-items:start}
+.check label:first-child{border-top:0}
+.check input{width:18px;height:18px;margin-top:4px;accent-color:var(--accent)}
+.check label:has(input:checked) .t{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--line)}
+.check .t b{font-weight:600}
+.check.steps label.inl{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface);width:fit-content;grid-template-columns:none}
+.check.steps label.inl input{margin-top:0}
+.check .d{display:block;font-size:13.5px;color:var(--muted);margin-top:2px}
+.progress{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--muted)}
+.bar{flex:1;height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .25s}
+.resetbtn{font:inherit;font-size:13px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:6px;padding:3px 10px;cursor:pointer}
+.resetbtn:hover{color:var(--ink)}
+
+/* steps */
+.steps{display:flex;flex-direction:column;gap:0;counter-reset:s}
+.step{display:grid;grid-template-columns:44px 1fr;gap:16px;position:relative;padding-bottom:28px}
+.step:last-child{padding-bottom:0}
+.step::before{content:"";position:absolute;left:21px;top:40px;bottom:0;width:2px;background:var(--line)}
+.step:last-child::before{display:none}
+.num{width:44px;height:44px;border-radius:50%;border:2px solid var(--accent);display:grid;place-items:center;font-family:var(--f-mono);font-weight:600;color:var(--accent);background:var(--bg);position:relative;z-index:1}
+.step.pause .num{border-style:dashed;color:var(--muted);border-color:var(--muted)}
+.body{display:flex;flex-direction:column;gap:10px;min-width:0;padding-top:6px}
+.meta{display:flex;flex-wrap:wrap;gap:8px}
+.body ol,.body ul{margin:0;padding-left:1.25em;display:flex;flex-direction:column;gap:4px}
+.tip{border-left:3px solid var(--warn);background:var(--warn-soft);padding:10px 14px;border-radius:0 8px 8px 0;font-size:14px}
+.tip b{color:var(--warn)}
+.ok{border-left:3px solid var(--accent);background:var(--accent-soft);padding:10px 14px;border-radius:0 8px 8px 0;font-size:14px}
+
+/* tables */
+.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+table{border-collapse:collapse;width:100%;min-width:520px;font-size:14px}
+th,td{text-align:left;padding:10px 14px;border-top:1px solid var(--line);vertical-align:top}
+thead th{border-top:0;font-family:var(--f-mono);font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.04em;background:var(--bg)}
+td.n{font-family:var(--f-mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* calculator */
+.calc{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:20px;display:grid;grid-template-columns:1fr 1fr;gap:24px}
+@media (max-width:640px){.calc{grid-template-columns:1fr}}
+.calc fieldset{border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:12px;min-width:0}
+.calc legend{font-family:var(--f-display);font-weight:700;font-size:15.5px;margin-bottom:6px;padding:0}
+.field{display:flex;flex-direction:column;gap:4px}
+.field label{font-size:13px;color:var(--muted)}
+.field input{font:inherit;font-family:var(--f-mono);font-size:16px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);width:100%}
+.out{border-top:1px dashed var(--line);padding-top:12px;display:flex;flex-direction:column;gap:6px}
+.out .row{display:flex;justify-content:space-between;gap:12px;font-size:14px}
+.out .row b{font-family:var(--f-mono);font-variant-numeric:tabular-nums}
+.out .big{font-family:var(--f-display);font-size:30px;font-weight:700}
+.verdict{font-size:13px;font-family:var(--f-mono);padding:3px 10px;border-radius:999px;width:fit-content}
+.v-great{background:var(--accent-soft);color:var(--ok)}
+.v-ok{background:var(--accent-soft);color:var(--accent)}
+.v-meh{background:var(--warn-soft);color:var(--warn)}
+.v-bad{background:var(--warn-soft);color:var(--bad)}
+
+/* red lines */
+.redlines{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+.red{background:var(--surface);border:1px solid var(--line);border-top:3px solid var(--bad);border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:6px;min-width:0}
+.red h3{font-size:15px}
+.red p{font-size:13.5px;color:var(--muted)}
+
+details{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:12px 16px}
+details+details{margin-top:-8px}
+summary{cursor:pointer;font-weight:600}
+details p{margin-top:8px;color:var(--muted);font-size:14.5px}
+.sources{font-size:13px;color:var(--muted);columns:2 260px;column-gap:24px;padding-left:1.2em;margin:0}
+.sources li{break-inside:avoid;margin-bottom:4px}
+footer{font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:16px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+
+<div class="wrap">
+
+<header>
+  <div class="eyebrow">CS2 items → Steam Wallet · semi-manual method · Nov 2026 edition</div>
+  <h1 style="margin-top:8px">Guadao Top-up Manual</h1>
+  <p class="lede">For one purpose only: buying Steam games cheaper. Buy CS2 items with CNY on a third-party platform, wait for the trade protection period to end, sell them on the Steam Community Market and keep the wallet balance. At current prices, about ¥80–85 in cash turns into ¥100 of balance. The whole method never hands over any account credentials, and each batch takes two manual sessions, about 15 minutes in total.</p>
+  <p class="small muted" style="margin-top:8px">中文版：<a href="挂刀充值手册.html">挂刀充值手册</a></p>
+</header>
+
+<section>
+  <div class="flow" aria-label="Process overview">
+    <div><span class="k">FIND</span><b>Pick items on SkinPan</b><span>Ratio 0.78–0.85, high liquidity</span></div>
+    <div><span class="k">BUY</span><b>Order on BUFF</b><span>Manual, about 30 s per item</span></div>
+    <div><span class="k">RECEIVE</span><b>Accept offers on Steam</b><span>Receive only, no authenticator confirmation</span></div>
+    <div><span class="k">WAIT</span><b>Trade protection</b><span>About 7 days, cannot sell</span></div>
+    <div><span class="k">SELL</span><b>Bulk list with SEE</b><span>Confirm everything once on your phone</span></div>
+  </div>
+  <div class="timeline" aria-label="Timeline of one batch">
+    <div><span class="day">Day 1</span><span class="mins">≈10 min</span><span class="small muted">Pick items, order, receive</span></div>
+    <div class="wait"><span class="day">Days 2–7</span><span class="small muted">Trade protection, nothing to do</span></div>
+    <div><span class="day">About day 8</span><span class="mins">≈5 min</span><span class="small muted">List, confirm, check sales</span></div>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">TOOLS</span>
+  <h2>Only three things</h2>
+  <div class="tools">
+    <div class="tool">
+      <span class="role">Pick items · read-only</span>
+      <h3><a href="https://skinpan.com/zh/steam-balance" target="_blank" rel="noopener">SkinPan top-up market</a></h3>
+      <p class="small muted">Compares each platform's lowest buy price with Steam proceeds after fees, and shows the ratio, liquidity and 7-day trend directly. No login, no account access.</p>
+      <span class="chip">Zero risk</span>
+    </div>
+    <div class="tool">
+      <span class="role">Buy · platform with guarantees</span>
+      <h3><a href="https://buff.163.com" target="_blank" rel="noopener">NetEase BUFF</a></h3>
+      <p class="small muted">A seller who reverses a trade loses their deposit and compensates the buyer, and payment is only released to the seller after trade protection ends. Youpin (悠悠有品) works as a backup.</p>
+      <span class="chip">Compensation rules</span>
+    </div>
+    <div class="tool">
+      <span class="role">List · browser userscript</span>
+      <h3><a href="https://github.com/Nuklon/Steam-Economy-Enhancer" target="_blank" rel="noopener">Steam Economy Enhancer</a></h3>
+      <p class="small muted">An open-source userscript that adds "sell in bulk at market price" to your Steam inventory page. It only acts when you click, and every listing still has to be confirmed on your phone.</p>
+      <span class="chip">Very low risk</span>
+    </div>
+  </div>
+  <div class="notuse">
+    <h3>Deliberately not used</h3>
+    <ul class="small">
+      <li><b>Steamauto auto-accept</b>: saves a minute or two per batch, but requires your token file (maFile) and platform cookies.</li>
+      <li><b>steamguard-cli / ASF auto-confirm</b>: one wrong rule and phishing offers get approved automatically too.</li>
+      <li><b>Closed-source "auto guadao" tools</b>: your credentials sit on someone else's server, risking both rule violations and account theft.</li>
+      <li><b>Cheap gift cards, top-up services, keys of unknown origin</b>: this is not guadao but money from stolen cards, the fastest way to get a red-flag account lock.</li>
+    </ul>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">ONCE</span>
+  <h2>Preparation</h2>
+  <p class="muted small">Checkbox state is saved only in this browser. Steam's help pages are authoritative for the exact conditions.</p>
+  <div class="progress"><div class="bar"><i id="setupBar"></i></div><span id="setupCount" class="mono">0/8</span><button class="resetbtn" type="button" data-reset="setup">Clear</button></div>
+  <div class="check" data-group="setup">
+    <label><input type="checkbox" id="s1"><span class="t"><b>Enable the Steam Mobile Authenticator</b> and have it for 7+ days<span class="d">Without it, or within the first 7 days, trades and market listings are held (up to 15 days), dragging out the whole cycle.</span></span></label>
+    <label><input type="checkbox" id="s2"><span class="t"><b>Make sure the Community Market works for you</b><span class="d">Usual requirements: authenticator for 15 days, a Steam purchase within the past year, no recent password change or login on a new device. Open steamcommunity.com/market; if you see the sell option, you are fine.</span></span></label>
+    <label><input type="checkbox" id="s3"><span class="t"><b>Set inventory privacy to "Public"</b><span class="d">Profile → Edit → Privacy Settings → Inventory: Public. Third-party platforms need to see your inventory to confirm delivery.</span></span></label>
+    <label><input type="checkbox" id="s4"><span class="t"><b>Copy your trade URL</b><span class="d">Open <a href="https://steamcommunity.com/my/tradeoffers/privacy" target="_blank" rel="noopener">steamcommunity.com/my/tradeoffers/privacy</a> (log in to Steam in the browser first); under "Third-Party Sites" at the bottom, it is the link starting with <span class="mono">https://steamcommunity.com/tradeoffer/new/?partner=</span>. In the client: Inventory → Trade Offers → "Who can send me Trade Offers?". Only paste it into BUFF's official pages.</span></span></label>
+    <label><input type="checkbox" id="s5"><span class="t"><b>Register on BUFF and link your Steam account and trade URL</b><span class="d">The official site is <a href="https://buff.163.com" target="_blank" rel="noopener">buff.163.com</a> (by NetEase); check the domain, as search results are full of fakes. Authorize only through Steam's official login page. <b>Buyers never need to provide a Steam API key</b>; be wary of any site that asks for one.</span></span></label>
+    <label><input type="checkbox" id="s6"><span class="t"><b>Check for and revoke unknown API keys</b><span class="d">Open steamcommunity.com/dev/apikey. If there is a key you did not create, revoke it immediately and change your password. This is the most common backdoor after an account is compromised.</span></span></label>
+    <label><input type="checkbox" id="s7"><span class="t"><b>Install Tampermonkey and Steam Economy Enhancer</b><span class="d">After installing Tampermonkey, open the official one-click install link <a href="https://raw.githubusercontent.com/Nuklon/Steam-Economy-Enhancer/master/code.user.js" target="_blank" rel="noopener">code.user.js</a> and click "Install" on the page that appears. In Chrome, first enable "Allow user scripts" in the extension details, or the script will not run. SEE's README mentions Violentmonkey; Tampermonkey usually works too, but if no sell buttons appear on the inventory page, try Violentmonkey.</span></span></label>
+    <label><input type="checkbox" id="s8"><span class="t"><b>Prepare a ledger</b><span class="d">For each batch record: date, item, buy price, Steam proceeds, actual ratio. After two or three batches you will know your real discount. The Guadao Helper app keeps the ledger automatically and exports CSV.</span></span></label>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">EVERY BATCH</span>
+  <h2>Steps</h2>
+  <div class="progress"><div class="bar"><i id="batchBar"></i></div><span id="batchCount" class="mono">0/7</span><button class="resetbtn" type="button" data-reset="batch">Start a new batch</button></div>
+
+  <div class="steps check" data-group="batch" style="border:0;background:none;overflow:visible">
+
+    <div class="step">
+      <div class="num">1</div>
+      <div class="body">
+        <h3>Set a target: how much balance</h3>
+        <div class="meta"><span class="chip">1 min</span><span class="chip">Day 1</span></div>
+        <p>Work out how much balance the games you want still need, and add a 5–10% margin for price drops. Keep a batch within <span class="mono">¥200–¥2,000</span>.</p>
+        <label class="inl"><input type="checkbox" id="b1"> <span class="t small">Target balance set</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">2</div>
+      <div class="body">
+        <h3>Pick items on SkinPan</h3>
+        <div class="meta"><span class="chip">3–5 min</span></div>
+        <ol>
+          <li>Open SkinPan's top-up market, choose "Cash → Steam balance" and filter the buy platform to BUFF.</li>
+          <li><b>Do not just take the top of the list.</b> Ratios around 0.3 are mostly stickers worth a few cents whose Steam listings never actually sell.</li>
+          <li>Use the "item criteria" below to spread purchases over 3–5 items instead of betting on one.</li>
+          <li>Double-check with the calculator below: BUFF price ÷ Steam proceeds.</li>
+        </ol>
+        <label class="inl"><input type="checkbox" id="b2"> <span class="t small">Shopping list ready</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">3</div>
+      <div class="body">
+        <h3>Order on BUFF</h3>
+        <div class="meta"><span class="chip">About 5 min</span><span class="chip">About 30 s per item</span></div>
+        <ol>
+          <li>Search for the item and make sure the wear matches what you saw on SkinPan.</li>
+          <li>Pick a listing at or near the lowest price and pay.</li>
+          <li>The order moves to "waiting for seller to deliver". The seller will send you a Steam trade offer.</li>
+        </ol>
+        <div class="tip"><b>Pay only inside the platform.</b> Ignore any seller who asks for a private transfer via WeChat, Alipay or QQ. That is the standard setup for the "7-day trade reversal" scam.</div>
+        <label class="inl"><input type="checkbox" id="b3"> <span class="t small">All orders placed</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">4</div>
+      <div class="body">
+        <h3>Accept offers on Steam</h3>
+        <div class="meta"><span class="chip">10–20 s per item</span><span class="chip warn">Don't wait too long</span></div>
+        <ol>
+          <li>When the Steam client or mobile app notifies you of an offer, open it.</li>
+          <li><b>Check: your side is empty</b> (you give nothing), and the other side holds the items you bought.</li>
+          <li>Accept. Offers where you only receive need no authenticator confirmation.</li>
+          <li>Go back to BUFF and make sure the order shows as completed.</li>
+        </ol>
+        <div class="tip"><b>If anything is on your side, decline.</b> Buying never requires you to give items. If you leave an offer too long the order may be cancelled and refunded; you lose nothing but have to buy again.</div>
+        <label class="inl"><input type="checkbox" id="b4"> <span class="t small">Everything received</span></label>
+      </div>
+    </div>
+
+    <div class="step pause">
+      <div class="num">7d</div>
+      <div class="body">
+        <h3>Wait for trade protection to end</h3>
+        <div class="meta"><span class="chip">0 min</span><span class="chip">About 7 days</span></div>
+        <p>CS2 items obtained through trades are protected for about 7 days and cannot be sold on the Steam Market meanwhile; your inventory shows when they become sellable.</p>
+        <div class="tip"><b>Never click "Reverse trade".</b> It reverses every protected trade from the past 7 days and locks your trading and Community Market for 30 days.</div>
+        <p class="small muted">Prices may fall during this week; that is the main cost of guadao. With high-liquidity items spread across several kinds, you usually lose only a point or two.</p>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">5</div>
+      <div class="body">
+        <h3>Bulk list with SEE</h3>
+        <div class="meta"><span class="chip">1–2 min</span><span class="chip">About day 8</span></div>
+        <ol>
+          <li>Open your Steam inventory page in the browser (not the client) and switch to the CS2 inventory.</li>
+          <li>SEE adds sell buttons to the page: select this batch's items and list them in bulk at the lowest listing price. Exact button names depend on the current script version.</li>
+          <li>To sell faster, set the price one cent below the lowest in SEE's settings, or sell to the highest buy order (instant, slightly lower price).</li>
+        </ol>
+        <label class="inl"><input type="checkbox" id="b5"> <span class="t small">Everything listed</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">6</div>
+      <div class="body">
+        <h3>Confirm listings on your phone</h3>
+        <div class="meta"><span class="chip">About 30 s</span></div>
+        <p>Open the Steam mobile app → Steam Guard → Confirmations. <b>Check that the list contains only the items you just listed</b>, then "Confirm all". If you see a trade confirmation you don't recognize, don't tap it; check your account security first.</p>
+        <label class="inl"><input type="checkbox" id="b6"> <span class="t small">Confirmed</span></label>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="num">7</div>
+      <div class="body">
+        <h3>Watch sales, reprice, record</h3>
+        <div class="meta"><span class="chip">0–3 min</span></div>
+        <p>High-liquidity items usually sell within minutes to hours. If something is still unsold the next day, delist it and relist at the new lowest price. Once everything sells, record the actual proceeds and ratio in your ledger.</p>
+        <div class="ok">Once the balance arrives, go buy your games. Top up ahead of time while ratios are low, rather than starting on the day a sale begins.</div>
+        <label class="inl"><input type="checkbox" id="b7"> <span class="t small">All sold and recorded</span></label>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">CALCULATE</span>
+  <h2>Discount calculator</h2>
+  <p class="muted small">Steam charges 15% of the seller's proceeds (5% transaction fee + 10% game fee), each rounded down to the cent with a 0.01 minimum, about 13% of the sale price. The calculator follows these rules.</p>
+  <div class="calc">
+    <fieldset>
+      <legend>Is this item worth buying?</legend>
+      <div class="field"><label for="cBuy">BUFF buy price (¥)</label><input id="cBuy" type="number" inputmode="decimal" min="0" step="0.01" value="68.5"></div>
+      <div class="field"><label for="cSteam">Steam lowest listing (¥)</label><input id="cSteam" type="number" inputmode="decimal" min="0" step="0.01" value="96"></div>
+      <div class="out">
+        <div class="row"><span>Balance received</span><b id="oNet">—</b></div>
+        <div class="row"><span>Steam fee</span><b id="oFee">—</b></div>
+        <div class="big mono" id="oRatio">—</div>
+        <span class="verdict" id="oVerdict">—</span>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>How much cash for the balance you want?</legend>
+      <div class="field"><label for="cTarget">Target balance (¥)</label><input id="cTarget" type="number" inputmode="decimal" min="0" step="1" value="500"></div>
+      <div class="field"><label for="cRate">Expected ratio</label><input id="cRate" type="number" inputmode="decimal" min="0.3" max="1.2" step="0.01" value="0.82"></div>
+      <div class="out">
+        <div class="row"><span>With a suggested 8% margin</span><b id="oPad">—</b></div>
+        <div class="row"><span>Expected cash cost</span><b id="oCash">—</b></div>
+        <div class="big mono" id="oSave">—</div>
+        <span class="small muted">Saved compared with topping up at face value</span>
+      </div>
+    </fieldset>
+  </div>
+  <p class="small muted">Example numbers are for illustration only. Real ratios change with the market; go by SkinPan's current data.</p>
+</section>
+
+<section>
+  <span class="sec-tag">CRITERIA</span>
+  <h2>Item criteria</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Metric</th><th>Suggested</th><th>Why</th></tr></thead>
+      <tbody>
+        <tr><td>Ratio</td><td class="n">0.78–0.85</td><td>Below 0.7 is mostly obscure stuff whose listings never sell; above 0.88 is barely worth it</td></tr>
+        <tr><td>Liquidity</td><td>Marked "high liquidity" on SkinPan</td><td>Items must sell quickly once listed; a low ratio is useless if they don't sell</td></tr>
+        <tr><td>Unit price</td><td class="n">¥20–¥300</td><td>Very cheap items suffer from fee rounding; expensive ones concentrate price swings and reversal risk</td></tr>
+        <tr><td>7-day trend</td><td>Flat or slightly rising</td><td>An item falling during protection may already be at a loss when you can sell</td></tr>
+        <tr><td>Diversification</td><td>3–5 kinds</td><td>Limits the loss when one item suddenly drops</td></tr>
+        <tr><td>Avoid</td><td colspan="2">Stickers worth cents, newly released cases and skins, team stickers swinging wildly during a Major</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Timing</th><th>Ratio tends to be</th><th>Advice</th></tr></thead>
+      <tbody>
+        <tr><td>Normal times</td><td class="n">Lower</td><td>Best time to top up; do it ahead</td></tr>
+        <tr><td>Big releases, before Steam sales</td><td class="n">Higher</td><td>Everyone is listing and ratios worsen; avoid if possible</td></tr>
+        <tr><td>During a Major</td><td class="n">Volatile</td><td>Item prices are unstable, so protection-period risk is higher</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">RED LINES</span>
+  <h2>Five red lines</h2>
+  <div class="redlines">
+    <div class="red"><h3>No black-market balance</h3><p>Cheap gift cards, discounted top-up services and keys of unknown origin are usually funded by stolen credit cards. When the cardholder charges back, your account gets red-flagged and games revoked.</p></div>
+    <div class="red"><h3>Never reverse a trade</h3><p>It reverses every protected trade from the past 7 days and locks trading and the Market for 30 days.</p></div>
+    <div class="red"><h3>No off-platform deals</h3><p>Pay only on BUFF or Youpin. With a private transfer, you have no recourse when the seller pulls the items back.</p></div>
+    <div class="red"><h3>No shuffling between alt accounts</h3><p>Moving items between your own accounts, selling cheap items to yourself at high prices or moving balance around looks like money laundering and can trigger a red flag.</p></div>
+    <div class="red"><h3>Never hand over credentials</h3><p>Token files, Steam password, API keys, platform cookies: give them to no tool and no person.</p></div>
+  </div>
+</section>
+
+<section>
+  <span class="sec-tag">FAQ</span>
+  <h2>Frequently asked questions</h2>
+  <details><summary>Why does the top of SkinPan show ratios as low as 0.25?</summary><p>Those are mostly stickers worth one or two yuan whose lowest Steam listing was left long ago and never sells; add fee rounding and the ratio looks extremely low. Filter by "high liquidity" and a unit price above ¥20 to see ratios that actually trade, currently around 0.8.</p></details>
+  <details><summary>What if the seller reverses the trade during protection?</summary><p>The items return to the seller and your account is not affected. Under BUFF's rules, a seller who reverses loses the full deposit and compensates the buyer according to the case; payment is only released to the seller after protection ends. When buying on Youpin, its current compensation rules apply.</p></details>
+  <details><summary>Should I compare several platforms at once?</summary><p>BUFF as the main platform and Youpin for comparison is enough: if the same item differs by more than 2–3%, buy on the cheaper side. Adding more platforms, especially overseas ones, is not recommended: payment, withdrawal and support rules all differ, and the point or two saved is not worth the hassle and risk. SkinPan already compares over twenty platforms, so it tells you which is cheaper.</p></details>
+  <details><summary>Can Steam Economy Enhancer get me banned?</summary><p>It only acts when you click, and every listing still needs phone confirmation, so it is a human-operated helper. It is very widely used and no bans caused by it were found. The riskier ones are unattended bots that list, reprice and confirm automatically.</p></details>
+  <details><summary>Is there a balance limit?</summary><p>The Steam Wallet limit is the local-currency equivalent of US$2,000. Anything above it cannot be added, and the Market will not let you sell items that would push your balance over. You rarely hit it if you only buy games.</p></details>
+  <details><summary>Can I make it in time for a sale that ends soon?</summary><p>From order to balance takes about 7–9 days. If the sale ends within 7 days, you basically won't make it; top up at face value or wait for the next sale. Topping up ahead of time as a habit is the easiest.</p></details>
+  <details><summary>Can I turn the balance back into cash?</summary><p>You can do the reverse, but each trip loses value. Buying in at 75% and cashing out at 70% loses about 6.7% per round trip, before fees. This manual is only for buying games; going back and forth is not recommended.</p></details>
+</section>
+
+<section>
+  <span class="sec-tag">APP</span>
+  <h2>Let Guadao Helper do the work</h2>
+  <p class="muted">The local macOS app <a href="https://github.com/Alex-Xu-1/steam-guadao-helper" target="_blank" rel="noopener">Guadao Helper (挂刀助手)</a> turns the process above into a wizard: the app checks prices, does the maths, sends reminders and keeps the books, while anything touching your accounts is still done by you. It reads only public data and never asks for passwords, token files, API keys or cookies. Its interface is in Chinese.</p>
+  <div class="tablewrap">
+    <table>
+      <thead><tr><th>Feature</th><th>Matching step in this manual</th></tr></thead>
+      <tbody>
+        <tr><td>Item selection: SkinPan candidates + live Steam CNY price re-check + live lowest BUFF listing</td><td>Step 2, item criteria</td></tr>
+        <tr><td>Inventory-based receipt check, protection period calculation, calendar reminders and expiry notifications</td><td>Step 4, protection</td></tr>
+        <tr><td>Suggested listing prices, listing monitor (checks every 30 minutes for undercutting or items back in inventory, with repricing)</td><td>Steps 5–7</td></tr>
+        <tr><td>Guadao index chart: one point per scan, tells you whether now is above or below average</td><td>"Timing" table</td></tr>
+        <tr><td>Wishlist: CN prices, historical lows, price charts (IsThereAnyDeal), player counts; target / low / discount alerts; how much to top up at current prices or historical lows, start a batch in one click</td><td>Step 1, set a target</td></tr>
+        <tr><td>Steam sale calendar: computes the latest day to start topping up (sale start − 7 days protection − 2 days preparation)</td><td>"Timing" table, the sale FAQ</td></tr>
+        <tr><td>Purchase records: real cash cost of games bought with balance and how much guadao saved</td><td>—</td></tr>
+        <tr><td>Item blacklist: items that didn't sell or lost money are skipped next time</td><td>Item criteria</td></tr>
+        <tr><td>Automatic bookkeeping, Excel (with formulas) and CSV export</td><td>Preparation: "prepare a ledger"</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="small muted">The app cannot tell whether a listing has sold: Steam's sale history is only visible when logged in. Sold quantities still have to be entered from "My Market History".</p>
+</section>
+
+<section>
+  <span class="sec-tag">SOURCES</span>
+  <h2>References</h2>
+  <ul class="sources">
+    <li><a href="https://skinpan.com/zh/steam-balance" target="_blank" rel="noopener">SkinPan · Steam top-up market</a></li>
+    <li><a href="https://github.com/Nuklon/Steam-Economy-Enhancer" target="_blank" rel="noopener">Steam Economy Enhancer · GitHub</a></li>
+    <li><a href="https://buff.163.com/news/76264" target="_blank" rel="noopener">BUFF · official notes on Steam trade protection (Chinese)</a></li>
+    <li><a href="https://buff.163.com/news/76284" target="_blank" rel="noopener">BUFF · trade protection adjustments (Chinese)</a></li>
+    <li><a href="https://skinport.com/blog/how-to-reverse-cs2-trades" target="_blank" rel="noopener">Skinport · How to reverse CS2 trades</a></li>
+    <li><a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3527947019" target="_blank" rel="noopener">Steam Community · Trade Protection Scam Guide</a></li>
+    <li><a href="https://404panda.com/blog/lockdown" target="_blank" rel="noopener">Steam red-flag lockdowns explained</a></li>
+    <li><a href="https://cs2.io/en/guides/scam-protection" target="_blank" rel="noopener">CS2 Scam Protection</a></li>
+  </ul>
+</section>
+
+<footer>Compiled from public information as of November 2026; platform rules may change at any time, so check Steam's and BUFF's official notes before acting. This is not investment advice: item prices fluctuate, and guadao is only for getting discounted balance for games you would buy anyway.</footer>
+
+</div>
+
+<script>
+(function(){
+  var KEY='guadao-guide-v1';
+  var state={};
+  try{state=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(e){state={};}
+  function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch(e){}}
+  var groups={setup:{bar:'setupBar',count:'setupCount'},batch:{bar:'batchBar',count:'batchCount'}};
+  function boxes(g){return Array.prototype.slice.call(document.querySelectorAll('[data-group="'+g+'"] input[type=checkbox]'));}
+  function render(g){
+    var b=boxes(g),n=b.filter(function(x){return x.checked;}).length;
+    document.getElementById(groups[g].bar).style.width=(b.length?n/b.length*100:0)+'%';
+    document.getElementById(groups[g].count).textContent=n+'/'+b.length;
+  }
+  Object.keys(groups).forEach(function(g){
+    boxes(g).forEach(function(x){
+      if(state[x.id])x.checked=true;
+      x.addEventListener('change',function(){state[x.id]=x.checked;save();render(g);});
+    });
+    render(g);
+  });
+  document.querySelectorAll('[data-reset]').forEach(function(btn){
+    btn.addEventListener('click',function(){
+      var g=btn.getAttribute('data-reset');
+      boxes(g).forEach(function(x){x.checked=false;delete state[x.id];});
+      save();render(g);
+    });
+  });
+
+  // Steam fee: buyer price = net + max(1, floor(net*0.05)) + max(1, floor(net*0.10)), in cents
+  function priceFromNet(c){return c+Math.max(1,Math.floor(c*0.05))+Math.max(1,Math.floor(c*0.10));}
+  function netFromPrice(p){
+    var c=Math.floor(p/1.15)+3;
+    while(c>0&&priceFromNet(c)>p)c--;
+    return c;
+  }
+  function fmt(c){return '¥'+(c/100).toFixed(2);}
+  function verdict(r){
+    if(!isFinite(r)||r<=0)return ['—',''];
+    if(r<0.70)return ['Suspiciously low: check that the Steam listing actually sells','v-meh'];
+    if(r<=0.80)return ['Great','v-great'];
+    if(r<=0.85)return ['Good to buy','v-ok'];
+    if(r<=0.90)return ['So-so','v-meh'];
+    return ['Not worth it','v-bad'];
+  }
+  var $=function(id){return document.getElementById(id);};
+  function calc1(){
+    var buy=parseFloat($('cBuy').value),st=parseFloat($('cSteam').value);
+    if(!(buy>0)||!(st>0)){$('oNet').textContent=$('oFee').textContent=$('oRatio').textContent='—';$('oVerdict').textContent='Enter prices';$('oVerdict').className='verdict';return;}
+    var p=Math.round(st*100),net=netFromPrice(p),r=(buy*100)/net;
+    $('oNet').textContent=fmt(net);
+    $('oFee').textContent=fmt(p-net)+' ('+((p-net)/p*100).toFixed(1)+'%)';
+    $('oRatio').textContent='Ratio '+r.toFixed(3);
+    var v=verdict(r);$('oVerdict').textContent=v[0];$('oVerdict').className='verdict '+v[1];
+  }
+  function calc2(){
+    var t=parseFloat($('cTarget').value),r=parseFloat($('cRate').value);
+    if(!(t>0)||!(r>0)){$('oPad').textContent=$('oCash').textContent=$('oSave').textContent='—';return;}
+    var pad=t*1.08,cash=pad*r;
+    $('oPad').textContent='¥'+pad.toFixed(0);
+    $('oCash').textContent='¥'+cash.toFixed(0);
+    $('oSave').textContent='Save ¥'+(pad-cash).toFixed(0);
+  }
+  ['cBuy','cSteam'].forEach(function(id){$(id).addEventListener('input',calc1);});
+  ['cTarget','cRate'].forEach(function(id){$(id).addEventListener('input',calc2);});
+  calc1();calc2();
+})();
+</script>

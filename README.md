@@ -1,3 +1,240 @@
+**For Chinese, [click here](#chinese).** 中文说明请[点这里](#chinese)。
+
+# Guadao Helper (挂刀助手)
+
+A semi-automatic tool for turning cash into discounted Steam Wallet balance ("guadao" / 挂刀): buy CS2 items with cash on BUFF or Youpin, sell them on the Steam Community Market, and keep the wallet balance. The program checks prices, computes ratios, builds shopping lists, checks inventory, sends reminders and keeps the books. Anything that touches your accounts (ordering, accepting trades, listing, mobile confirmations) is done by you; the program tells you what to do and waits.
+
+**Safety boundary**: the program reads only public market data and your public Steam inventory. It **never asks for passwords, token files (maFile), API keys or platform cookies**, and never places orders, lists items or confirms trades for you.
+
+Requires Python 3.10+ and only the standard library; nothing to install. macOS only for the native app. **The user interface is in Chinese.**
+
+## Quick start
+
+### Get the code
+
+```bash
+git clone --recursive https://github.com/Alex-Xu-1/steam-guadao-helper.git
+cd steam-guadao-helper
+```
+
+`--recursive` also downloads the submodule `vendor/steam-hangdao-calc`. If you already cloned without it:
+
+```bash
+git submodule update --init
+```
+
+The submodule is optional: it is only used by the alternative item-selection engine (`--engine hangdao`). Everything else works without it.
+
+### Install the app
+
+Run this once, and again after every code update:
+
+```bash
+bash scripts/build_mac_app.sh
+```
+
+It compiles a **native Mac app** and installs it into Applications (/Applications if writable, otherwise ~/Applications). Open **挂刀助手** from Launchpad, Finder or Spotlight. The window is a system WebKit window with its own Dock icon; right-click the icon → Options → **Keep in Dock**. There are six pages:
+
+| Page | What it does |
+|---|---|
+| Overview | Current batch progress, trade-protection countdown, total spent and saved, market ratio trend (market baseline), **events and guadao cycle board** |
+| Current batch | A step-by-step wizard; each step is marked "automatic" or "needs you", with buttons and instructions. **Several batches can run in parallel** (switcher bar at the top), and every step can **go back to the previous step** |
+| Market | Guadao index chart (7 / 30 / 90 days / all), switchable between the **market baseline** (fixed sample, unaffected by settings) and **my filter**; scan items with good current ratios, then start a batch from the selection or blacklist items |
+| Wishlist | CN price, **historical low**, **price chart** (SteamDB-style: range buttons, drag to zoom, hover for the price and the low at that time, stepped low line), **next expected low**, player count, **review rating**; store pages open in the Steam client; target-price / historical-low / discount alerts; **event calendar** (Steam sales converted from 10:00 Pacific to your local time, plus CS2 Majors, holidays and other risk windows) and "when to start topping up" advice (including whether the current batch pays out before the sale, and a **purchase order**); start a batch from current prices or sale estimates (historical lows); record purchased games and their real cash cost |
+| Ledger | All batches and line items; **trade-protection loss** (planned vs actual proceeds); **item track record**; one-click export to Excel (with formulas) and CSV |
+| Setup & settings | First-time checklist, Steam profile link, item selection criteria, ratio alerts, item blacklist, **ledger backup and restore**, **logs and diagnostics bundle** |
+
+- Steam / BUFF / Youpin links open in **your usual browser**, where you are logged in to Steam and have Steam Economy Enhancer installed.
+- **Closing the window does not quit**: the app stays in the Dock and keeps running in the background, reminding you about trade-protection unlocks, listing changes and wishlist price drops, recording the market baseline hourly and backing up the ledger daily. Click the Dock icon (or Window → Show Main Window, ⌘0) to reopen; **⌘Q** quits completely and stops the background server. Progress is saved in `data/ledger.db`.
+- The View menu has Reload (⌘R), Restart background server (⌘⇧R), Open data folder and View log. If the server exits unexpectedly, a "Restart server" button appears in the window.
+- After updating and reinstalling, the app asks the old server to exit, so it never connects to old code.
+- The app is only a shell; the code still runs from the project folder. **If you move the project folder**, run `bash scripts/build_mac_app.sh` again.
+- Building the native app needs `swiftc` from Xcode or the Command Line Tools (`xcode-select --install`). Without it the script falls back to a standalone Chrome window, which has no Dock icon of its own and exits about 3 minutes after the window closes.
+- If macOS says it cannot verify the developer on first launch, right-click the app in Finder → Open.
+- You can also run `python3 -m guadao` in a terminal to open the GUI (Chrome window mode).
+- The native shell source is `scripts/macos/GuadaoApp.swift`.
+
+## A full batch
+
+| Step | Who | What the program does |
+|---|---|---|
+| 1 Target balance | You | Enter the target amount; an 8% margin is added |
+| 2 Pick items | **Automatic** | Take high-liquidity BUFF candidates from SkinPan (skipping the blacklist) → re-check with live Steam CNY prices (the lower of lowest listing and 24h median sale) → filter by ratio, volume and price range → push down items that lost money before (**track record**) → **fill the target from best ratio down** (v0.12): per item at most 1/4 of Steam daily volume (v0.13.2: volume is the smaller of today and the median of recent re-checks; at most 3 for items under 30 sales a day; an "expected sell-out" column, red above 1 day), at most "target × margin × max(1.6 / item types, 35%)" per item, item types as an upper bound, stop once the target is reached. Each row says why it was picked and which cap it hit; "see what wasn't picked" lists top-ratio items left out and why (too expensive, target reached, in another batch, blacklisted), with one-click add. **Risk guardrails** (v0.13): skip items with weekly volatility above 10% or a 7-day rise above 15% (a fresh spike makes the ratio look better than it is); limits editable in settings. An extra "risk-adjusted ratio" column (ratio ÷ (1 − weekly volatility)) is for comparison only; ranking stays by ratio until backtests decide → replace unit prices with the live lowest listing on the buy platform (BUFF or Youpin) and recompute ratios. If one batch cannot reach the target, suggest **how many batches, how much each, and roughly how many days** |
+| 3 Order | You | Open each BUFF item page (with a Youpin comparison link), refresh live prices any time, record actual quantity and unit price |
+| 4 Receive | You + automatic check | Remind you to accept the offer on Steam; compare public inventory before and after to confirm how many arrived |
+| 5 Trade protection | **Automatic** | Compute when items become sellable, create a calendar reminder (.ics), send a system notification when it ends |
+| 6 List | You + automatic pricing | Fetch live Steam prices for suggested listing prices and expected proceeds; open the inventory page and list in bulk with Steam Economy Enhancer; "commodity" items such as cases, stickers and TF2 keys can use Steam's official bulk listing page |
+| 7 Mobile confirm | You | Remind you to check and confirm everything |
+| 8 Record sales | You + automatic monitor | The **listing monitor** checks every 30 minutes whether listings were undercut or items returned to inventory, notifies on changes and lets you edit listing prices; you enter sales from your market history, and the program applies Steam fee rules to compute proceeds and the actual ratio, then exports the ledger. Poor performers are suggested for the blacklist |
+
+## Command line (fallback)
+
+The GUI and the CLI share the same business logic (`guadao/flow.py`) and the same ledger.
+
+```bash
+python3 -m guadao init                 # first-time setup
+python3 -m guadao batch                # start a batch or resume; type q to quit any time
+python3 -m guadao scan                 # market only
+python3 -m guadao status               # batch progress, trade-protection countdown
+python3 -m guadao report               # totals + market ratios from past scans + ledger export
+python3 -m guadao export               # export Excel (with formulas) and CSV ledgers
+python3 -m guadao links                # useful links
+python3 -m guadao watch --below 0.78   # for cron: notify when the ratio drops below a threshold
+python3 -m guadao batch --engine hangdao   # pick items with the open-source steam-hangdao-calc (more conservative; needs the submodule)
+```
+
+## Ledger
+
+- Recorded automatically in `data/ledger.db`, and written to `data/exports/` when a batch completes or on "Export":
+  - `账本.xlsx`: three sheets. In "details", total cost, actual ratio and savings are formulas; "batches" sums the details with SUMIF; "summary" covers all completed batches. Edit a number in the details and the other sheets recalculate
+  - `ledger.csv`: one row per item per batch, with planned price, actual buy price, receive time, sellable time, listing price, sale price, proceeds and actual ratio
+  - `batches.csv`: one summary row per batch
+- You can also keep books by hand: copy `templates/ledger_template.csv` and open it in Excel or Numbers.
+
+## Open-source projects and data sources used
+
+| Project | Where | How |
+|---|---|---|
+| [Steam Economy Enhancer](https://github.com/Nuklon/Steam-Economy-Enhancer) (MIT) | Step 6 bulk listing | Userscript, [one-click install](https://raw.githubusercontent.com/Nuklon/Steam-Economy-Enhancer/master/code.user.js) |
+| [steam-hangdao-calc](https://github.com/skysskkyy/steam-hangdao-calc) (MIT) | Step 2 optional engine | `vendor/` submodule; `--engine hangdao` calls its market and recommendation modules; its BUFF login and Chrome cookie reading are not used |
+| [cs2-marketplace-ids](https://github.com/ModestSerhat/cs2-marketplace-ids) | Open BUFF / Youpin item pages directly | Public data, cached 7 days |
+| [SkinPan](https://skinpan.com/zh/steam-balance) | Step 2 candidates | Public API |
+| BUFF item info API | Steps 2–3 live prices (BUFF as buy platform) | The public API BUFF's own web pages use, no login, at most once every 2.5 s |
+| Youpin item list API | Steps 2–3 live prices (Youpin as buy platform) | The public API Youpin's item pages use (`GetCsGoPagedList`), no login, `MinPrice` as lowest listing, at most once every 2.5 s. No no-login API was found for C5, so C5 gets no live prices |
+| Steam store APIs | Wishlist | Store search, CN prices, public wishlist (IWishlistService), player counts (GetNumberOfCurrentPlayers), reviews |
+| [IsThereAnyDeal API](https://github.com/IsThereAnyDeal/API) | Wishlist historical lows and price charts | Optional. Needs a free API key entered in settings; the key stays on your machine and is sent only in a request header to api.isthereanydeal.com; the UI shows only its last 4 characters |
+
+Deliberately not integrated: Steamauto auto-accept, steamguard-cli / ASF auto-confirm, and any tool that needs token files or cookies. See the [top-up manual](docs/guadao-top-up-manual-en.html) ([中文版](docs/挂刀充值手册.html); download and open in a browser) for why.
+
+## Scheduled alerts (optional)
+
+Notify when the ratio reaches a threshold, e.g. scan every 2 hours:
+
+```bash
+crontab -e
+# add a line (adjust the path to your clone):
+0 */2 * * * cd ~/steam-guadao-helper && /usr/bin/python3 -m guadao watch --below 0.78 >> data/watch.log 2>&1
+```
+
+## Known limitations
+
+- SkinPan's third-party prices are converted from USD and differ from live BUFF prices; when ordering, the platform's price wins, and the program recomputes ratios from the prices you enter.
+- Steam's price API allows about 20 requests per minute, so re-checking 25 items takes about 1.5 minutes. On rate limiting (429) it cools down 60 / 120 / 180 s and continues, with a countdown in the progress bar; only after a 4th 429 or more than 10 minutes in total are the rest marked "not re-checked". List generation stops early once passing items reach twice the number of item types per batch.
+- **Why scans used to hit rate limits immediately (before v0.6)**: the program claimed to be Chrome when calling Steam Community, and Steam answers almost every request that claims to be a browser without other browser traits with 429 (measured 2026-11-23: alternating requests from the same IP got 429 every time with a browser UA and 200 every time with this program's honest UA). It now identifies itself honestly to steamcommunity.com.
+- The re-check count chosen on the market page is remembered (setting `scan_limit`).
+- **The program cannot tell whether your listings have sold.** Steam's sale history requires login, and listing or delisting changes the asset id, so public data cannot follow items. The listing monitor reports only what public data can establish: undercutting, items back in inventory, recent market volume. Enter sales from "My Market History".
+- Wishlist import needs "Game details" set to public in Steam privacy settings; up to 60 games per import, click again for more.
+- Historical lows and price charts come from IsThereAnyDeal (Steam CN, verified 2026-11); without a key only the program's own daily records are shown, starting from the day the game was added.
+- The positive-rate API (appreviews) redirects to the Steam home page on some networks; then only the total review count is shown.
+- The sale calendar ships with Valve's announced Winter Sale 2026 and Spring/Summer Sales 2027; add later events yourself. "Latest start" = sale start − trade protection − 2 days of preparation.
+- Price snapshots and historical lows update daily and player counts hourly, only while the app runs (closing the window is fine; ⌘Q stops them).
+- The market baseline is fixed as: BUFF · high liquidity · ¥30–300 · the 50 items with the lowest SkinPan ratio, median. It is not re-checked on Steam (per-item re-checks get interrupted by rate limits, making the sample size jump), so its absolute value is optimistic and only the trend matters; the "my filter" line is the Steam-checked ratio you can actually get.
+- Item track record needs at least 2 items received; items that average more than 5% below planned proceeds or leave 10%+ unsold are down-weighted (sorted later, not removed).
+
+## How the wishlist works
+
+| Feature | Data | Frequency |
+|---|---|---|
+| Price, discount | Steam store | Recorded daily while the app is open; immediately on "Refresh prices and lows" |
+| Historical low, price chart | IsThereAnyDeal (Steam CN) | Daily, cached 1 day |
+| Discount alerts | Price snapshots | One alert per discount, reset when back to full price |
+| Discount end time | ITAD (key required) | Shown as "ends 12-07 13:00 · 14 days left" (local time zone), red under 24 hours; one request for the whole wishlist, daily, re-queried on new discounts or when the time passes |
+| Target / historical-low alerts | Price + low | Checked after each price update, alert once, reset when the price rises again |
+| Player count | Steam public API | Hourly, 30-day chart in details |
+| Top-up advice | Sale calendar + trade protection + guadao index + wishlist shortfall | Computed when Overview or Wishlist opens |
+| Purchased | Price paid and the guadao ratio at the time | Cash cost = paid × ratio, defaulting to the latest batch's actual ratio |
+
+- Trade protection is estimated as confirm-receipt time + 7 days (slightly later than the per-trade "protected until" in Steam's trade history, i.e. conservative).
+- **CS2 receipt is entered by hand**: measured 2026-11-23, Steam does not show CS2 items under trade protection to logged-out visitors; both `730/2` and `730/16` in the public inventory show 0 items. The program reads only public data, so it cannot count arrivals during the 7-day protection. The receipt page pre-fills "quantity bought"; correct the rows that did not arrive using your Steam trade history. When protection ends and you move to listing, the program reads the inventory once, warns on mismatches and can update from inventory in one click.
+- Once a purchase is recorded a batch cannot be "cancelled" (the spending would vanish from stats); to stop tracking, use "End this batch early": purchases still count, proceeds count only recorded sales.
+- If earlier batches still have unsold items with the same name, the UI warns that they may be counted as this batch's items once delisted back to inventory.
+- **Parallel batches** (v0.11): start the next batch while one waits for trade protection, and switch with the bar at the top of "Current batch". To keep inventory counts correct, the same item never appears in two batches (excluded automatically when generating lists; only one TF2-key batch at a time); list generation shows how much from other batches has not paid out yet.
+- **CSQAQ data** (v0.15, recommended): after entering a free csqaq.com ApiToken in settings (and allowlisting your IP), weekly volatility and 30-day trends use real Steam price history; list generation adds Steam and BUFF 7-day changes for the 12 best-ratio items (cases included) and blocks items where BUFF crashed but Steam has not followed yet ("falling knife"); during protection, holdings are valued at current prices every 3 hours, with one alert when a batch is 8%+ below plan. Steam item pages are no longer requested (they get rate-limited and slow down listing).
+- **Historical backtest** (v0.16, needs a CSQAQ token): click "Fetch historical prices" on the Ledger page (about an hour, only once, can stop and resume) to replay, with about 650 items' BUFF / Steam daily prices over the past year, "pick items each day by some ranking; what are the proceeds 8 days later", comparing ratio-only, risk-adjusted, following / contrarian 7-day trend, relative to market, and minus Steam lag. The criteria are pre-registered (the primary strategy "risk-adjusted · balanced" must meet all six); only then does a "switch to risk-adjusted ranking" button appear. Default stays ratio-only.
+- **Real profit/loss** (v0.14): besides "ratio of sold part · saved", Overview shows the "all-cash ratio" and unsold cost when items are unsold or not received; each batch in the ledger shows the "all" ratio and a timeline (steps back, extra purchases, unlock extensions). Completing a batch asks whether to add the proceeds to the wallet balance.
+- **Back to previous step** (v0.11): every step has "← back to previous step" in the top right; entered quantities, prices and listing prices are kept. Order → pick items voids the batch and is only allowed before any purchase is recorded (the list goes back to the pick page); list → protection if protection has not ended, otherwise → receive; after stepping back and re-confirming receipt, protection still counts from the first confirmation instead of restarting 7 days; cannot go back to mobile confirm after saving sales; completed batches cannot step back.
+- Wishlist games whose price the store did not return this time show "price unknown" instead of ¥0; "guadao savings" counts only games with a guadao ratio entered (bought with guadao balance).
+
+## Logs and diagnostics
+
+- The run log is `data/logs/guadao.log` (2 MB rotation, up to 5 files): every API request (host + path, status, duration, retries and rate-limit waits), filter stats for every scan (candidates, how many each condition removed, re-check successes / skips, whether the guadao index recorded a point and why), shopping list results, background jobs, notifications, UI errors and full stack traces.
+- View → View log opens the log folder; Setup & settings → Logs and diagnostics shows recent log lines and **exports a diagnostics bundle** (zip: log + redacted settings + version + table row counts and recent index/batch records, in `data/exports/`).
+- Everything is redacted before writing: URL query strings removed, page tokens and ITAD keys (and any hex string of 32+ characters) replaced, Steam IDs reduced to the last 4 digits. The bundle does not include the ledger database.
+- `data/app.log` is still kept: the native shell's startup output, useful when the server fails to start.
+
+## Event calendar and guadao cycles (v0.7)
+
+- The calendar holds Steam sales, CS2 Majors, big CS2 updates, holidays and so on. Each event type has a **risk window**: 5 days before a sale until it ends (everyone sells items for balance, pushing Steam prices down), 7 days before and after a Major (sticker capsules, volatile prices), 7 days after a big update, 2 days before a holiday until it ends. Editable per event.
+- Built-in dates (verified 2026-11-23): Winter Sale 2026-12-17 → 2027-01-04, Spring Sale 03-18 → 03-25, Summer Sale 06-24 → 07-08 (announced by Valve, starting 10:00 Pacific); PGL Major Singapore 2026-11-24 → 12-13; Major Buenos Aires 2027-05-31 → 06-20, Shanghai 2027-11-22 → 12-12; Chinese New Year 2027 (estimated).
+- Sale start times are stored as 10:00 Pacific per Valve's habit and shown in **your computer's time zone** (set automatically by macOS from your location), following that day's DST rules.
+- The "events and guadao cycles" board on Overview and Market shows risk windows for the next 120 days, the current batch's buy / protection / sell periods and recommended start dates (selling day outside every risk window; darker means it still makes the next sale). If starting today would mean selling inside a risk window, the shopping list says so at the top.
+
+## Historical-low forecast and reviews
+
+- Next expected low: from ITAD price history, find discounts that reached near the low of the time (at most 105% of it), and compute for each past sale how often it hit the low; the first upcoming sale with ≥ 50% is the forecast (≥ 75% marked "high"). Otherwise extrapolate from historical intervals (marked "low"). No forecast with less than a year of history or too few events. For reference only.
+- Reviews: Steam's review API redirects to the home page on some networks; then the Steam positive rate from ITAD is used (ITAD key required), rated with Steam's official tiers: Overwhelmingly Positive (≥95%, ≥500 reviews), Very Positive, Positive, Mostly Positive, Mixed, Mostly Negative, Negative, Very Negative, Overwhelmingly Negative, Not enough reviews (<10).
+- "Store page" in details opens `steam://store/<appid>` in the Steam client (launching it if needed); without Steam installed, the web page opens.
+
+## Price history and volume pre-filter (v0.8, phase 3a)
+
+- **Volume pre-filter**: SkinPan's trading activity is on the same scale as Steam 24h volume (20 items measured, about 0.5–1.6×). Items below half the "Steam 24h volume threshold" are no longer re-checked on Steam, saving about 40% of requests. For items that could not be re-checked, volume uses SkinPan activity (previously ×3, which overestimated).
+- **Early stop when generating lists**: stop re-checking once the obtainable proceeds of passing items (each at 1/4 of daily volume) reach 1.5× the target and at least 2 × item types per batch.
+- **Item price history**: Steam item pages (no login) embed the full public price history — USD median sale price and sale count, daily since 2014 and hourly for recent days. The program fetches it slowly in the background:
+  - candidate pool = top 40 items re-checked in the last 14 days within the ratio range + items bought in the ledger;
+  - item pages are rate-limited far more strictly than the price API (locked after 5–6 pages in a row), so at least 1 minute between pages, a 30-minute pause on rate limiting, doubling on repeats (up to 6 hours); each item updated at most weekly;
+  - the market page shows progress; scan results gain **weekly volatility** (std. dev. of 7-day changes over 90 days) and **30-day** trend. Phase 3a only displays them; they do not affect ranking.
+- **Price snapshots**: every re-check stores CNY prices in `item_prices` for later trend estimates.
+- **Ledger "Steam market over the same period"**: the trade-protection loss card shows how these items moved on Steam during the same period, separating "the market fell" from "listing price / timing problems".
+
+## Item selection backtest (v0.9, phase 3b prep)
+
+- An hourly background SkinPan snapshot (2 pages of your filter + 1 page of the market baseline, about 200 items after de-duplication): third-party price, Steam price and proceeds, ratio, volume, 7-day trend and the 7-day volatility derived from it. **Steam is not touched**, so no rate limits. When SkinPan is busy it retries after 15 minutes instead of recording "0 items".
+- Snapshots live in a separate `data/snapshots.db` and are **not included in automatic backups** (losing it only means less backtest data). On the first run each day: data older than 2 days is reduced to every 6 hours, older than 90 days to daily, then the file is compacted. The backtest uses only one decision time per day, so downsampling does not affect results.
+- "Item selection backtest" on the Ledger page replays "pick items by some ranking that day; what are the actual proceeds 8 days later (7 days protection + 1 day selling)", comparing the current ranking (ratio only) with 5 risk-adjusted rankings (effective ratio = ratio ÷ (1 + expected change − k × 7-day volatility), k = 0.5 / 1 / 1.5, plus following and contrarian 7-day trend). Needs at least 22 days (14 decision days + 8 days to see results); 36+ days is more reliable.
+- **Decision time**: the first snapshot of each day. Candidates are only items in that snapshot that pass your current platform, price range, ratio, volume and 7-day drop filters; the sale uses the first priced record after 8 days (day 9 at the latest). Each item is weighted by a nominal $50 investment, capped at 1/4 of daily volume.
+- **Survivorship bias**: snapshots only keep the top 200 by ratio. Items that passed the filter at decision time but are missing from the snapshot at sell time are priced individually via SkinPan name search (in decision-time ratio order, at most one item per 15 minutes, until day 9). For those still not found: if the sell-time list was full and the price was not at the range edge, it is known to be worse than #200 (estimated at #200 minus 10%); otherwise the reason is unknown (estimated at proceeds −10%). Items that joined the list after the decision time do not affect results.
+- **What counts as "better"**: only the pre-specified primary strategy "balanced (k=1)" is judged (picking the best of 5 would produce false positives). Holding periods of adjacent decision days overlap by 7/8 days, so a block bootstrap with 8-day blocks gives the 90% confidence interval of the ratio difference "primary − current". It counts as better only if the whole interval is below 0, both the first 2/3 and the last 1/3 are better, the conclusion holds with untracked items at 0/10/20%, and losses of 5%+ do not become noticeably more frequent. If fewer than 95% of picked items have real sale prices, the result is "reference only". The table also shows the "worst 10%" (tail risk), and the conclusion names both the "best ratio" and the "fewest losses" strategy so you can weigh them yourself.
+- **The backtest only advises; it never changes item selection by itself**: when a strategy is judged better you are told, and it is enabled only with your approval. Results are cached per latest snapshot and shown directly on the Ledger page.
+- The scan "weekly volatility" column uses Steam price history when available (last 90 days), otherwise an estimate from SkinPan's 7-day trend.
+- Steam item page price history is now a low-priority supplement: at most one page per 10 minutes, backing off from 2 hours after rate limiting, up to 24 hours (measured: still locked 25+ minutes after a lock).
+- Why not use a Steam login cookie for price history: a cookie is a logged-in session (it can spend wallet balance), so leaking it is costly; and it only has the Steam side, not the BUFF history the backtest needs most.
+
+## Backup and restore
+
+- The app backs up `ledger.db` and `config.json` daily in the background to `data/backups/`, keeping up to 14 automatic backups; Setup & settings → Ledger backup can back up now, reveal in Finder, or restore any backup.
+- Backups **do not include the ITAD key**; restoring keeps the key you have now.
+- Before restoring, the current state is backed up automatically (type "auto before restore"), so a wrong restore can be undone. Restoring is blocked while background jobs run.
+- The ledger is copied with SQLite's online backup API, so backups are consistent even while the app writes; restoring an older backup adds tables and columns introduced later.
+
+## Tests
+
+```bash
+python3 -m unittest discover tests
+```
+
+## What to trade: CS2 skins / CS2 cases / TF2 keys (v0.10)
+
+Choose in the top right of the Market page; one kind per batch.
+
+| | CS2 skins | CS2 cases | TF2 keys |
+|---|---|---|---|
+| Candidates | SkinPan (your filter) | All cases in the item ID table (about 40), buy prices from BUFF / Youpin public APIs | Only one kind |
+| Buy price | SkinPan, replaced with live platform prices when generating the list | Live platform prices | **Entered by you** (BUFF / Youpin TF2 prices need login), plus an overseas public reference price |
+| Trade protection | 7 days, cannot list during it; not visible in public inventory | Same as skins | **None**: traded keys can be listed on arrival; public inventory (440) counts them automatically |
+| Pitfalls | — | Each of Steam's two fee parts has a 0.01 minimum, so cheap cases lose a lot (¥0.61 nets only ¥0.49); items with a Steam price under ¥2 are hidden by default | Buy only on third-party platforms (keys from the Mann Co. store cannot be traded for 7 days); accounts without the mobile authenticator for 7 days may have trades held up to 15 days; ratio about 0.89 in 2026-11, worse than skins |
+
+The guadao index, price history and backtests cover CS2 skins only. Dota 2 is not supported: since 2025-10-09 items on trade cooldown cannot be listed, there is no official statement on whether traded items get a cooldown, and there is no no-login bulk ratio data source.
+
+**Bulk listing tool**: keep using Steam Economy Enhancer (MIT, runs only on Steam inventory / market / trade pages, connects only to steamcommunity.com). From Chrome 138 on, enable "Allow user scripts" (or developer mode) in Tampermonkey's extension details. Steam Inventory Helper is not recommended (it can read data and cookies on all sites, and was caught monitoring browsing history in 2017).
+
+## License
+
+[MIT](LICENSE)
+
+---
+
+<a id="chinese"></a>
+
 # 挂刀助手 steam-guadao
 
 把现金折价换成 Steam 钱包余额的半自动工具：程序负责查行情、算比例、生成购物清单、核对库存、提醒和记账；下单、收货、上架、手机确认这些涉及账号的操作由你来做，程序会给出提示并等你完成。
@@ -7,6 +244,23 @@
 需要 Python 3.10+，只用标准库，不用安装任何依赖。
 
 ## 快速开始
+
+### 获取代码
+
+```bash
+git clone --recursive https://github.com/Alex-Xu-1/steam-guadao-helper.git
+cd steam-guadao-helper
+```
+
+`--recursive` 会一起下载子模块 `vendor/steam-hangdao-calc`。已经克隆过、没带这个参数的话，在项目文件夹里运行：
+
+```bash
+git submodule update --init
+```
+
+子模块是可选的：只有备用的选饰品引擎（`--engine hangdao`）会用到，其他功能都不需要它。
+
+### 安装 App
 
 第一次使用先安装 App（之后每次更新代码也重新运行一次）：
 
@@ -85,7 +339,7 @@ python3 -m guadao batch --engine hangdao   # 用开源 steam-hangdao-calc 选饰
 | Steam 商店接口 | 愿望单 | 商店搜索、国区价格、公开愿望单（IWishlistService）、在线人数（GetNumberOfCurrentPlayers）、评测 |
 | [IsThereAnyDeal API](https://github.com/IsThereAnyDeal/API) | 愿望单史低、价格曲线 | 可选。需要免费注册的 API Key，在“准备与设置”里填写；Key 只存在本机、只放在请求头里发给 api.isthereanydeal.com，界面上只显示末 4 位 |
 
-刻意没有整合的：Steamauto 自动收货、steamguard-cli / ASF 自动确认、任何需要令牌文件或 Cookie 的工具。原因见 [挂刀充值手册](docs/挂刀充值手册.html)（下载后用浏览器打开）。
+刻意没有整合的：Steamauto 自动收货、steamguard-cli / ASF 自动确认、任何需要令牌文件或 Cookie 的工具。原因见 [挂刀充值手册](docs/挂刀充值手册.html)（[English](docs/guadao-top-up-manual-en.html)；下载后用浏览器打开）。
 
 ## 定时提醒（可选）
 
@@ -94,7 +348,7 @@ python3 -m guadao batch --engine hangdao   # 用开源 steam-hangdao-calc 选饰
 ```bash
 crontab -e
 # 加入一行（路径按你的实际情况修改）：
-0 */2 * * * cd ~/Projects/steam-guadao && /usr/bin/python3 -m guadao watch --below 0.78 >> data/watch.log 2>&1
+0 */2 * * * cd ~/steam-guadao-helper && /usr/bin/python3 -m guadao watch --below 0.78 >> data/watch.log 2>&1
 ```
 
 ## 已知限制
@@ -207,3 +461,7 @@ python3 -m unittest discover tests
 挂刀指数、价格历史、回测只统计 CS2 饰品。Dota 2 暂不支持：自 2025-10-09 起交易冷却中的物品不能上架，交易来的物品是否有冷却没有官方说明，也没有免登录的批量比例数据源。
 
 **批量上架工具**：继续用 Steam Economy Enhancer（MIT 开源、只在 Steam 库存/市场/交易页运行、只连 steamcommunity.com）。Chrome 138 以后要在 Tampermonkey 的扩展详情里打开“允许用户脚本”（或开发者模式）。不建议用 Steam Inventory Helper（能读所有网站的数据和 Cookie，2017 年出过监控浏览记录的事）。
+
+## 许可证
+
+[MIT](LICENSE)
