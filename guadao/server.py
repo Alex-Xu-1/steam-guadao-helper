@@ -223,7 +223,8 @@ class App:
             if len(parts) > 1 and parts[1] == "hist":
                 sub = parts[2] if len(parts) > 2 else ""
                 if sub == "fetch" and method == "POST":
-                    return backtest_hist.start_fetch("update" if body.get("mode") == "update" else "full")
+                    m = body.get("mode")
+                    return backtest_hist.start_fetch(m if m in ("update", "extend") else "full")
                 if sub == "stop" and method == "POST":
                     return backtest_hist.stop_fetch()
                 if sub == "run" and method == "POST":

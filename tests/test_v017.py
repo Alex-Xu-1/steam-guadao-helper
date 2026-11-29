@@ -181,3 +181,45 @@ class RulesJudgeTests(unittest.TestCase):
         self.assertEqual((br.EVENT_MIN_EFFECT, br.GUARD_MIN_EFFECT, br.ACTIVE_MIN_DAYS, br.ACTIVE_MIN_CHANGES),
                          (-0.010, -0.003, 25, 8))
         self.assertEqual(len(br.GUARD_CANDIDATES), 8)
+
+
+class ExtendFetchTests(unittest.TestCase):
+    """“延长到 3 年”：1095 天、已有的日子不覆盖、停了接着上次的延长拉；v0.16 的回测仍只回放最近一年。"""
+
+    def setUp(self):
+        from test_v016 import FetchTest
+        FetchTest.setUp(self)
+
+    def test_extend_keeps_existing_days(self):
+        from datetime import timezone
+        from guadao import backtest_hist as bh
+        bh.fetch({"mode": "full", "since": "", "active": True}, sleep=lambda s: None)
+        con = bh._con()
+        con.execute("UPDATE bt_fetch SET fetched_at='2026-11-01 00:00:00'")   # 第一次拉取在延长开始之前
+        con.commit()
+        before = dict(((r["name"], r["platform"], r["day"]), r["price"]) for r in bh._con().execute("SELECT * FROM bt_series"))
+        bj = timezone(timedelta(hours=8))
+        self.pts = [(datetime(2026, 10, d, 0, tzinfo=bj).timestamp(), 99.0) for d in range(1, 32)] + \
+                   [(t, p + 50) for t, p in self.pts]          # 更早的 10 月 + 11 月的价格变了
+        self.calls.clear()
+        n = bh.fetch({"mode": "extend", "since": ledger.now(), "active": True, "period": bh.EXTEND_PERIOD},
+                     sleep=lambda s: None)
+        self.assertEqual(n, 8)
+        self.assertTrue(all(p == bh.EXTEND_PERIOD for _, _, p in self.calls))
+        after = dict(((r["name"], r["platform"], r["day"]), r["price"]) for r in bh._con().execute("SELECT * FROM bt_series"))
+        self.assertTrue(all(after[k] == v for k, v in before.items()))     # 已有的日子不覆盖
+        self.assertEqual(after[("Skin 1", "steam", "2026-10-15")], 99.0)   # 更早的补进来
+        self.assertTrue(bh.status()["extended_at"])
+
+    def test_start_extend_resumes_same_since(self):
+        from guadao import backtest_hist as bh
+        self.addCleanup(setattr, bh, "ensure_running", bh.ensure_running)
+        bh.ensure_running = lambda: None
+        bh.fetch({"mode": "full", "since": "", "active": True}, sleep=lambda s: None)
+        bh.start_fetch("extend")
+        job = bh._get(bh._con(), "fetch")
+        self.assertEqual((job["mode"], job["period"]), ("extend", bh.EXTEND_PERIOD))
+        bh.stop_fetch()
+        bh.start_fetch("extend")                    # 停了再点：接着上次的延长（同一个 since）
+        self.assertEqual(bh._get(bh._con(), "fetch")["since"], job["since"])
+        self.assertTrue(bh.status()["extending"])

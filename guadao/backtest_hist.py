@@ -41,6 +41,8 @@ DAY_BASIS = "close_prev"            # 每天的价格口径：前一天收盘价
 PERIOD = 365                        # 第一次拉取的天数
 UPDATE_PERIOD = 30                  # “更新数据”最少拉最近 30 天
 PERIODS = (30, 90, 180, 365)        # 更新时按离上次拉取过了多久，选能盖住空档的最短一档
+EXTEND_PERIOD = 1095                # v0.17“延长到 3 年”：同一个饰品集合再拉 1095 天，已有的日子不覆盖
+V016_SPAN = 365                     # v0.16 的排序回测（run）只回放最近这么多天，延长数据后口径不变
 SAMPLE_N = 1500                     # C 组：先随机抽这么多名字查现价
 CONTROL_N = 150                     # C 组：留下这么多件
 CONTROL_SEED = 20261124
@@ -233,17 +235,25 @@ def build_universe(progress: Callable[[int, int, str], None] | None = None) -> d
 # ---------------- 拉取（后台线程，可停止、可续拉） ----------------
 
 def start_fetch(mode: str = "full") -> dict[str, Any]:
-    """开始拉取：full = 365 天（拉过的跳过）；update = 最近 30 天（这次更新开始后拉过的跳过）。"""
+    """开始拉取：full = 365 天（拉过的跳过）；update = 最近 30 天（这次更新开始后拉过的跳过）；
+    extend = 1095 天（v0.17，这次延长开始后拉过的跳过；停了再点接着上次的延长拉）。"""
     from . import csqaq
     if not csqaq.enabled():
         raise flow.FlowError("先在“准备与设置”里填 CSQAQ 令牌")
     con = _con()
     last = con.execute("SELECT MAX(day) d FROM bt_series").fetchone()["d"]
-    if mode == "update" and not last:
+    if mode in ("update", "extend") and not last:
         mode = "full"
-    period = update_period(last) if mode == "update" else PERIOD
-    _set(con, "fetch", {"mode": mode, "since": ledger.now() if mode == "update" else "", "active": True, "period": period,
-                        "gen": uuid.uuid4().hex[:12]})
+    prev = _get(con, "fetch") or {}
+    if mode == "extend":
+        period = EXTEND_PERIOD
+        since = prev["since"] if prev.get("mode") == "extend" and prev.get("since") and not _get(con, "extended_at") \
+            else ledger.now()
+    elif mode == "update":
+        period, since = update_period(last), ledger.now()
+    else:
+        period, since = PERIOD, ""
+    _set(con, "fetch", {"mode": mode, "since": since, "active": True, "period": period, "gen": uuid.uuid4().hex[:12]})
     _state.update(error="")
     ensure_running()   # 上一次的线程还没退出时，它看到代号变了会自己退出，退出时再接着开这一次
     return status()
@@ -358,7 +368,8 @@ def fetch(job: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> i
             continue
         errors = 0
         days = daily_points(pts)
-        con.executemany("INSERT OR REPLACE INTO bt_series(name, platform, day, price) VALUES (?,?,?,?)",
+        verb = "INSERT OR IGNORE" if job.get("mode") == "extend" else "INSERT OR REPLACE"   # 延长：已有的日子不覆盖
+        con.executemany(f"{verb} INTO bt_series(name, platform, day, price) VALUES (?,?,?,?)",
                         [(name, plat, d, p) for d, p in days.items()])
         con.execute("INSERT OR REPLACE INTO bt_fetch(name, platform, fetched_at, n) VALUES (?,?,?,?)",
                     (name, plat, ledger.now(), len(days) if gid else -1))
@@ -370,6 +381,8 @@ def fetch(job: dict[str, Any], sleep: Callable[[float], None] = time.sleep) -> i
             job["active"] = False
             _set(con, "fetch", job)
     _set(con, "fetched_at", ledger.now())
+    if job.get("mode") == "extend":
+        _set(con, "extended_at", ledger.now())
     log.info("历史回测：拉取完成，%d 条曲线", n)
     return n
 
@@ -609,7 +622,8 @@ def run(cfg: dict[str, Any] | None = None, kinds: int | None = None) -> dict[str
         out["verdict"] = "还没有历史价：点“拉取历史价”（约 1 小时，只需要一次）。"
         return _save(con, out, cfg)
     last = all_days[-1]
-    days = [d for d in all_days if _shift(d, HOLD + EXIT_TOL) <= last and d >= _shift(all_days[0], SIGMA_WINDOW)]
+    first = max(all_days[0], _shift(last, -V016_SPAN))   # 延长到 3 年后仍只回放最近一年（v0.16 的判定口径）
+    days = [d for d in all_days if _shift(d, HOLD + EXIT_TOL) <= last and d >= _shift(first, SIGMA_WINDOW)]
     windows = _event_windows()
     event_days = {d for d in days if in_event(d, windows)}
     feats = prepare(series)
@@ -726,5 +740,6 @@ def status() -> dict[str, Any]:
             "active": bool(job.get("active")), "mode": job.get("mode"), "running": running,
             "phase": _state["phase"] if running else "", "done": _state["done"], "total": _state["total"],
             "current": _state["current"] if running else "", "error": _state["error"],
-            "fetched_at": _get(con, "fetched_at"), "result": res,
+            "fetched_at": _get(con, "fetched_at"), "result": res, "extended_at": _get(con, "extended_at"),
+            "extending": job.get("mode") == "extend" and not _get(con, "extended_at"),
             "result_stale": bool(res) and res.get("settings") != settings_key(load_config())}
