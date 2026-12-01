@@ -1557,6 +1557,8 @@ def update_list_price(bid: int, line_id: int, price: float) -> dict[str, Any]:
         if line_id not in {l["id"] for l in ledger.batch_lines(con, bid)}:
             raise FlowError("这一行不属于这一批")
         ledger.update_line(con, line_id, list_price_each=float(price))
+        # 重挂后按新价重新判断：再被压价要能再提醒（审查 L4）
+        con.execute("UPDATE watch_state SET undercut=0 WHERE line_id=?", (line_id,))
         ledger.log(con, bid, "relist", f"line {line_id} → {price}")
     return get_batch(bid)
 

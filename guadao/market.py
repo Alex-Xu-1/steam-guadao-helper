@@ -247,7 +247,8 @@ def steam_overview(name: str, appid: int = 730) -> dict[str, Any]:
     }
 
 
-# Steam 限流时的冷却：第 1、2、3 次 429 分别等 60、120、180 秒后继续；再被限流就把剩下的标为“未复核”
+# Steam 限流时的冷却：第 1、2、3 次 429 分别等 60、120、180 秒后继续；再被限流就把剩下的标为“未复核”。
+# v0.19 起真实请求的 429 会打开 net 断路器、verify 直接放弃，这几档只在没有经过 net.get 的情况（比如测试里的假行情）还会用到（审查 N1）
 VOLUME_PREFILTER = 0.5   # SkinPan 成交活跃度低于“Steam 24h 成交量门槛”的一半就不复核
 STEAM_COOLDOWNS = (60, 120, 180)
 COOL_RESET_AFTER = 5      # 冷却后连续成功这么多次，冷却档位退回一档（零散的限流不累计到放弃）
@@ -329,9 +330,9 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
                 if exc.kind == "ratelimit":
                     total_429 += 1
                     ok_streak = 0
-                    if getattr(exc, "cooling", False) or _net.breaker_open():
+                    if getattr(exc, "cooling", False) or _net.breaker_open(_net.MARKET):
                         # v0.19：断路器已经打开，等几十秒再试也只会被挡回来，直接把剩下的标“未复核”
-                        give_up = _net.cooling_message() or str(exc)
+                        give_up = _net.cooling_message(_net.MARKET) or str(exc)
                         break
                     if cool_i >= len(STEAM_COOLDOWNS):
                         give_up = f"Steam 短时间内限流 {cool_i + 1} 次（本次复核共 {total_429} 次）"
@@ -1010,6 +1011,8 @@ INVENTORY_PAGES = 5  # 每页 2000 件，最多读 1 万件
 
 def _inventory_error(exc: FetchError) -> FetchError:
     if exc.kind == "ratelimit":
+        if getattr(exc, "cooling", False):  # 断路器在冷却：照实写什么时候能再试（审查 L3）
+            return FetchError(f"Steam 暂时限制了库存查询，{exc}。", status=429, kind="ratelimit", cooling=True)
         return FetchError(RATE_LIMITED, status=429, kind="ratelimit")
     if exc.kind in ("network", "badjson") or (exc.status or 0) >= 500:
         return FetchError(NETWORK_ERROR, status=exc.status, kind="network")

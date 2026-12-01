@@ -7,6 +7,9 @@ import urllib.error
 from datetime import datetime, timedelta
 
 from helpers import ORIGINAL_NET_GET, PLAN_LINES, isolate
+from guadao import market as _m
+
+ORIGINAL_MARKET_INVENTORY = _m.inventory
 
 from guadao import backtest, csqaq, fees, flow, ledger, market, net, server
 from guadao.net import FetchError
@@ -68,7 +71,7 @@ class BreakerTests(unittest.TestCase):
         self.assertEqual(cm.exception.kind, "ratelimit")
         self.assertEqual(len(op.urls), 1)                     # 429 不再等 15 秒重试
         with self.assertRaises(FetchError) as cm:
-            ORIGINAL_NET_GET("https://steamcommunity.com/inventory/1/730/2")
+            ORIGINAL_NET_GET("https://steamcommunity.com/market/priceoverview/?x=2")
         self.assertTrue(cm.exception.cooling)
         self.assertEqual(cm.exception.kind, "ratelimit")
         self.assertIn("Steam 限流中", str(cm.exception))
@@ -82,10 +85,10 @@ class BreakerTests(unittest.TestCase):
             ORIGINAL_NET_GET(STEAM)
         until = net.breaker_until()
         self.assertAlmostEqual(until - time.time(), 10 * 60, delta=5)
-        net._breaker["steamcommunity.com"]["until"] = time.time() - 1   # 时间到了
+        net._breaker[net.MARKET]["until"] = time.time() - 1   # 时间到了
         self.assertFalse(net.breaker_open())
         ORIGINAL_NET_GET(STEAM)                                   # 成功一次：档位清零
-        self.assertNotIn("steamcommunity.com", net._breaker)
+        self.assertNotIn(net.MARKET, net._breaker)
         with self.assertRaises(FetchError):
             ORIGINAL_NET_GET(STEAM)
         self.assertAlmostEqual(net.breaker_until() - time.time(), 10 * 60, delta=5)
@@ -94,8 +97,55 @@ class BreakerTests(unittest.TestCase):
     def test_doubling_and_cap(self):
         mins = []
         for _ in range(7):
-            mins.append(net._breaker_trip("steamcommunity.com"))
+            mins.append(net._breaker_trip(net.MARKET))
+            net._breaker[net.MARKET]["until"] = time.time() - 1   # 冷却到期后又被限流
         self.assertEqual(mins, [10, 20, 40, 80, 120, 120, 120])
+
+    def test_endpoints_tracked_separately(self):
+        """审查 M1：库存成功不能把查价的档位清零；查价冷却时库存照常可查。"""
+        op = self.use([200, 429, 200, 429])
+        inv = "https://steamcommunity.com/inventory/1/730/2"
+        steps = []
+        for _ in range(2):                                     # 两轮挂单监控：库存 200、查价 429
+            ORIGINAL_NET_GET(inv)
+            with self.assertRaises(FetchError):
+                ORIGINAL_NET_GET(STEAM)
+            steps.append(net._breaker[net.MARKET]["step"])
+            net._breaker[net.MARKET]["until"] = time.time() - 1
+        self.assertEqual(steps, [1, 2])                        # 档位照常升
+        self.assertFalse(net.breaker_open(net.INVENTORY))
+        self.assertEqual(len(op.urls), 4)
+
+    def test_trip_while_open_does_not_escalate(self):
+        """审查 L1：已经在冷却时，在途的并发请求再回 429 不升档。"""
+        self.assertEqual(net._breaker_trip(net.MARKET), 10)
+        net._breaker_trip(net.MARKET)
+        net._breaker_trip(net.MARKET)
+        self.assertEqual(net._breaker[net.MARKET]["step"], 1)
+        self.assertAlmostEqual(net.breaker_until() - time.time(), 600, delta=5)
+
+    def test_queued_request_rechecks_after_throttle(self):
+        """审查 L1：排队等时间槽时断路器打开了，就不再发出去。"""
+        op = self.use([200])
+        orig = net._throttle
+        self.addCleanup(setattr, net, "_throttle", orig)
+        net._throttle = lambda host, gap: net._breaker_trip(net.MARKET)
+        with self.assertRaises(FetchError) as cm:
+            ORIGINAL_NET_GET(STEAM)
+        self.assertTrue(cm.exception.cooling)
+        self.assertEqual(op.urls, [])
+
+    def test_inventory_message_keeps_cooling_time(self):
+        """审查 L3：库存提示照实写什么时候能再试。"""
+        op = self.use([429])                                   # 万一没挡住也不会真的联网
+        net.get = ORIGINAL_NET_GET
+        market.inventory = ORIGINAL_MARKET_INVENTORY
+        net._breaker_trip(net.INVENTORY)
+        with self.assertRaises(FetchError) as cm:
+            market.inventory("76561190000000000")
+        self.assertEqual(op.urls, [])
+        self.assertIn("约", str(cm.exception))
+        self.assertNotIn("过几分钟", str(cm.exception))
 
     def test_other_hosts_keep_retrying_429(self):
         op = self.use([429, 200])
@@ -120,7 +170,7 @@ class VerifyAndWatchTests(unittest.TestCase):
 
         def ov(name):
             calls.append(name)
-            net._breaker_trip("steamcommunity.com")
+            net._breaker_trip(net.MARKET)
             raise FetchError("429", status=429)
         market.steam_overview = ov
         good = market.verify([cand(f"x{i}") for i in range(5)], cfg, limit=5)
@@ -128,11 +178,28 @@ class VerifyAndWatchTests(unittest.TestCase):
         self.assertEqual(self.waits, [])
         self.assertTrue(all("未复核" in c.notes for c in good))
 
+    def test_auto_scan_skips_while_cooling(self):
+        """审查 L2：冷却中不自动扫描（扫出来全是“未复核”，还会盖掉上次的结果）。"""
+        from guadao import paths
+        cfg = paths.load_config()
+        cfg["auto_scan"] = True
+        paths.save_config(cfg)
+        app = server.App(token="a")
+        started = []
+        app.jobs.start = lambda name, fn: started.append(name)
+        net._breaker_trip(net.MARKET)
+        app.auto_scan_tick()
+        self.assertEqual(started, [])
+        net.breaker_reset()
+        app.auto_scan_tick()
+        self.assertEqual(started, ["scan"])
+
     def test_watch_tick_skips_while_cooling(self):
         b = to_sell(self.fake)
         calls = []
         market.steam_overview = lambda name: calls.append(name) or {"low": 1.0, "median": 1.0, "volume": 1}
-        net._breaker_trip("steamcommunity.com")
+        net._breaker_trip(net.MARKET)
+        net._breaker_trip(net.INVENTORY)
         self.assertEqual(server.App(token="a").watch_tick(), [])
         self.assertEqual(calls, [])
         self.assertEqual(flow.load_watch_state(b["id"]), {})    # 没查就不写状态
@@ -156,6 +223,17 @@ class WatchStateTests(unittest.TestCase):
         self.assertEqual(flow.check_listings(self.b["id"])[1], [])
         market.steam_overview = ok
         self.assertEqual(flow.check_listings(self.b["id"])[1], [])   # 同一个压价不再提醒
+
+    def test_relist_resets_undercut(self):
+        """审查 L4：重挂后又被压价，要能再提醒。"""
+        ak = [l for l in self.b["lines"] if l["name"] == AK][0]["id"]
+        self.fake.prices[AK] = {"low": 80.0, "median": 85.0, "volume": 5}
+        self.assertEqual(len(flow.check_listings(self.b["id"])[1]), 1)
+        flow.update_list_price(self.b["id"], ak, 79.99)
+        self.fake.prices[AK] = {"low": 75.0, "median": 85.0, "volume": 5}
+        msgs = flow.check_listings(self.b["id"])[1]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("79.99", msgs[0])
 
     def test_failed_inventory_keeps_in_inventory(self):
         self.fake.give(AK, 1)

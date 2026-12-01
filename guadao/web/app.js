@@ -577,7 +577,7 @@ function viewSell(b) {
     <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">共</th><th class="r">已不在库存</th><th class="r">已卖</th><th class="r">挂单价</th><th class="r">成交单价（买家支付）</th><th class="r">到手合计</th><th class="r">实际比例</th></tr></thead><tbody>
     ${rows.map((r) => {
       const net = r.net ?? (r.price && r.sold ? Math.round(netEach(Number(r.price)) * r.sold * 100) / 100 : null);
-      return `<tr data-line="${r.line_id}" data-buy="${r.buy_each || 0}" data-gone="${r.gone ?? ""}" data-list="${r.list ?? ""}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.received}</td>
+      return `<tr data-line="${r.line_id}" data-buy="${r.buy_each || 0}" data-gone="${r.gone ?? ""}" data-list="${r.list ?? ""}" data-src="${r.net != null ? "net" : "price"}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.received}</td>
         <td class="r num muted">${r.gone ?? "—"}</td>
         <td class="r"><input type="number" min="0" max="${r.received}" step="1" value="${r.sold}" data-sold data-max="${r.received}" style="width:70px"></td>
         <td class="r"><div class="row" style="justify-content:flex-end"><input type="number" min="0" step="0.01" value="${r.list ?? ""}" data-relist-price style="width:86px"><button class="btn ghost sm" data-act="relist">改价</button></div></td>
@@ -1623,8 +1623,11 @@ document.addEventListener("input", (ev) => {
   if (el.matches("[data-sold],[data-sold-price],[data-net-input]") && el.closest("tr[data-line]")) {
     const tr = el.closest("tr"), sold = Number($("[data-sold]", tr).value || 0);
     const priceEl = $("[data-sold-price]", tr), netEl = $("[data-net-input]", tr);
-    if (el.matches("[data-net-input]")) {
-      // 填了到手合计：反推买家支付单价
+    // 记住这一行是按哪个数填的：改“已卖”件数时，以用户填的那个为准重算另一个（审查 M2）
+    if (el.matches("[data-net-input]")) tr.dataset.src = "net";
+    else if (el.matches("[data-sold-price]")) tr.dataset.src = "price";
+    if (tr.dataset.src === "net") {
+      // 到手合计是用户填的（钱包明细里的数）：反推买家支付单价，不动到手合计
       const p = priceForNet(Number(netEl.value || 0), sold).price;
       if (p) priceEl.value = p.toFixed(2);
     } else {

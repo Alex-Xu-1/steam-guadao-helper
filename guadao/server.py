@@ -484,6 +484,8 @@ class App:
             return
         if "scan" in self.jobs.running():
             return  # 用户正在手动扫描，下一轮再说
+        if net.breaker_open(net.MARKET):
+            return  # Steam 限流冷却中：扫出来全是“未复核”，还会盖掉上次复核过的结果（审查 L2）；冷却完下一轮再扫
         self._last_auto_scan = time.time()
         # 放进 Jobs 在单独线程里跑：复核遇到限流可能要冷却几分钟，不能卡住保护期到期通知等其他后台任务
         self.jobs.start("scan", lambda p: self.auto_scan_job(cfg, p))
@@ -537,8 +539,8 @@ class App:
             return []
         self._last_watch = time.time()
         out: list[str] = []
-        if not force and net.breaker_open():
-            log.info("挂单监控跳过这一轮：%s", net.cooling_message())
+        if not force and net.breaker_open(net.MARKET) and net.breaker_open(net.INVENTORY):
+            log.info("挂单监控跳过这一轮：%s", net.cooling_message(net.MARKET))
             return out
         for bid in flow.active_batch_ids():  # v0.11 起可以几批同时在等成交
             if flow.get_batch(bid)["status"] != "sell":
