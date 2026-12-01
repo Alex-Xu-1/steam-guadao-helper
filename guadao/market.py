@@ -21,6 +21,7 @@ from typing import Any
 
 from . import fees
 from .log import log
+from . import net as _net
 from .net import FetchError, drop_cache, get_json, get_text, post_json
 
 SKINPAN_API = "https://skinpan.com/api/steam-balance"
@@ -328,6 +329,10 @@ def verify(cands: list[Candidate], cfg: dict[str, Any], limit: int = 25, progres
                 if exc.kind == "ratelimit":
                     total_429 += 1
                     ok_streak = 0
+                    if getattr(exc, "cooling", False) or _net.breaker_open():
+                        # v0.19：断路器已经打开，等几十秒再试也只会被挡回来，直接把剩下的标“未复核”
+                        give_up = _net.cooling_message() or str(exc)
+                        break
                     if cool_i >= len(STEAM_COOLDOWNS):
                         give_up = f"Steam 短时间内限流 {cool_i + 1} 次（本次复核共 {total_429} 次）"
                         break

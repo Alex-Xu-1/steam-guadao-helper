@@ -392,6 +392,26 @@ def followup_tick(now: float | None = None) -> str | None:
         return None
     _state["fu_next_at"] = now + FOLLOWUP_EVERY
     _save_state()
+    # v0.19：掉出榜单的持仓排在回测跟踪前面（每件每天一次）
+    try:
+        held = flow.liquidity_followup_due()
+    except Exception:
+        log.exception("读掉榜持仓失败")
+        held = []
+    if held:
+        name, mkt = held[0]
+        try:
+            ok = followup_one(name, mkt)
+        except Exception as exc:
+            _state["fu_error"] = str(exc)
+            log.warning("补查掉榜持仓失败：%s（%s）", name, exc)
+            return None
+        _state["fu_error"] = ""
+        flow.liquidity_followup_done(name)
+        if not ok:  # 搜不到：记一条没有成交量的行，界面上照旧显示“掉出榜单”
+            _insert([(ledger.now(), name, mkt, None, None, None, None, None, None, None, "followup-miss")])
+        log.info("补查掉榜持仓：%s（%s）", name, "已记录" if ok else "搜不到")
+        return name
     due = followup_due()
     if not due:
         return None

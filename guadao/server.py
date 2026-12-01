@@ -17,6 +17,7 @@ from typing import Any, Callable
 from . import __version__, backtest, backtest_hist, backup, diag, events, flow, history, market, ui, wish
 from . import log as logmod
 from .log import log
+from . import net
 from .net import FetchError
 from .paths import WEB, load_config
 from . import paths as _paths
@@ -536,6 +537,9 @@ class App:
             return []
         self._last_watch = time.time()
         out: list[str] = []
+        if not force and net.breaker_open():
+            log.info("挂单监控跳过这一轮：%s", net.cooling_message())
+            return out
         for bid in flow.active_batch_ids():  # v0.11 起可以几批同时在等成交
             if flow.get_batch(bid)["status"] != "sell":
                 continue

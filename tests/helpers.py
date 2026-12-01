@@ -63,6 +63,8 @@ def isolate(test_case, steamid="76561190000000000"):
     for (mod, name), val in saved.items():
         test_case.addCleanup(setattr, mod, name, val)
     market._sleep = lambda seconds: None  # 限流冷却不真的等
+    net.breaker_reset()
+    test_case.addCleanup(net.breaker_reset)
     from guadao import history
     history._state.update(next_at=0.0, backoff=0.0, last_error="", last_name="", last_ok="", loaded=False)
     from guadao import backtest

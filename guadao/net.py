@@ -30,6 +30,55 @@ SENSITIVE_HEADERS = {"itad-api-key", "apitoken", "authorization", "cookie"}
 _next_slot: dict[str, float] = {}
 _throttle_lock = threading.Lock()
 
+# v0.19 断路器：Steam 社区回 429 后，这个主机一段时间内不再发请求（2026-12-01 实测：挂单监控每 30 分钟照常请求，
+# 12 小时 135 次 429、1 次成功，还可能拖长整个 IP 的限流）。连续 429 依次加倍，任何一次成功清零；只存在内存里。
+BREAKER_HOSTS = ("steamcommunity.com",)
+BREAKER_STEPS_MIN = (10, 20, 40, 80, 120)
+_breaker: dict[str, dict[str, float]] = {}
+_breaker_lock = threading.Lock()
+
+
+def _breaker_host(host: str) -> str | None:
+    for h in BREAKER_HOSTS:
+        if host == h or host.endswith("." + h):
+            return h
+    return None
+
+
+def breaker_until(host: str = "steamcommunity.com") -> float:
+    """这个主机冷却到什么时候（时间戳）；没在冷却返回 0。"""
+    with _breaker_lock:
+        st = _breaker.get(host)
+        return st["until"] if st and st["until"] > time.time() else 0.0
+
+
+def breaker_open(host: str = "steamcommunity.com") -> bool:
+    return breaker_until(host) > 0
+
+
+def _breaker_trip(host: str) -> float:
+    with _breaker_lock:
+        st = _breaker.setdefault(host, {"until": 0.0, "step": 0})
+        mins = BREAKER_STEPS_MIN[min(int(st["step"]), len(BREAKER_STEPS_MIN) - 1)]
+        st["step"] += 1
+        st["until"] = time.time() + mins * 60
+        return mins
+
+
+def _breaker_ok(host: str) -> None:
+    with _breaker_lock:
+        _breaker.pop(host, None)
+
+
+def breaker_reset() -> None:
+    with _breaker_lock:
+        _breaker.clear()
+
+
+def cooling_message(host: str = "steamcommunity.com") -> str:
+    until = breaker_until(host)
+    return f"Steam 限流中，约 {time.strftime('%H:%M', time.localtime(until))} 后再试" if until else ""
+
 
 class FetchError(RuntimeError):
     """网络请求失败。
@@ -39,9 +88,10 @@ class FetchError(RuntimeError):
           badjson（返回的不是 JSON，比如空内容或网页）/ busy（对方返回了“正忙”之类的错误对象）。调用方据此给出准确的提示。
     """
 
-    def __init__(self, msg: str, status: int | None = None, kind: str | None = None) -> None:
+    def __init__(self, msg: str, status: int | None = None, kind: str | None = None, cooling: bool = False) -> None:
         super().__init__(msg)
         self.status = status
+        self.cooling = cooling  # True：断路器在冷却，这次根本没有发请求
         if kind is None:
             kind = ("network" if status is None else "ratelimit" if status == 429
                     else "forbidden" if status in (401, 403) else "http")
@@ -96,6 +146,9 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
     last_err: Exception | None = None
     where = _safe(url)
     method = "POST" if data is not None else "GET"
+    bhost = _breaker_host(host)
+    if bhost and breaker_open(bhost):
+        raise FetchError(cooling_message(bhost), status=429, kind="ratelimit", cooling=True)
     for attempt in range(retries + 1):
         _throttle(host, min_interval)
         t0 = time.time()
@@ -107,10 +160,16 @@ def get(url: str, *, min_interval: float = 0.0, timeout: float = 20, retries: in
                     body = gzip.decompress(body)
                 log.debug("%s %s → %s %d 字节 %.0fms%s", method, where, resp.status, len(body),
                           (time.time() - t0) * 1000, f"（第 {attempt + 1} 次）" if attempt else "")
+                if bhost:
+                    _breaker_ok(bhost)
                 return body
         except urllib.error.HTTPError as exc:
             last_err = exc
             ms = (time.time() - t0) * 1000
+            if exc.code == 429 and bhost:
+                mins = _breaker_trip(bhost)
+                log.warning("%s %s → 429 限流 %.0fms，%d 分钟内不再请求这个网站", method, where, ms, mins)
+                break
             if exc.code == 429:
                 wait = 15 * (attempt + 1)
                 log.warning("%s %s → 429 限流 %.0fms（第 %d/%d 次）%s", method, where, ms, attempt + 1, retries + 1,

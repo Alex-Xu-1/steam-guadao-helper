@@ -1365,6 +1365,37 @@ def snapshot_liquidity(lines: list[dict[str, Any]]) -> dict[int, dict[str, Any]]
     return out
 
 
+def liquidity_followup_due(today: str | None = None) -> list[tuple[str, str]]:
+    """v0.19：还没上架、掉出了 SkinPan 榜单的持仓，按名字补查一次（复用回测的“跟踪掉榜饰品”，每 15 分钟最多一件）。
+    同一个名字一天只查一次；查到的成交量写成 followup 快照，snapshot_liquidity 就按“减半”规则判断。"""
+    today = today or ledger.now()[:10]
+    con = _con()
+    lines = []
+    for b in ledger.active_batches(con):
+        if b["status"] not in LIQ_STATUSES:
+            continue
+        lines += [_row(l) for l in ledger.batch_lines(con, b["id"]) if _held(b["status"], l) > 0]
+    if not lines:
+        return []
+    done = ledger.get_state("liq_followups", {}) or {}
+    liq = snapshot_liquidity(lines)
+    out: list[tuple[str, str]] = []
+    for l in lines:
+        x = liq.get(l["id"])
+        key = (l["name"], l.get("platform") or "buff163")
+        if x and x["missing"] and done.get(l["name"]) != today and key not in out:
+            out.append(key)
+    return out
+
+
+def liquidity_followup_done(name: str, today: str | None = None) -> None:
+    done = ledger.get_state("liq_followups", {}) or {}
+    today = today or ledger.now()[:10]
+    done = {k: v for k, v in done.items() if v == today}  # 只留今天的，不越攒越多
+    done[name] = today
+    ledger.set_state("liq_followups", done)
+
+
 def net_each(price: float) -> float:
     return fees.net_from_price(round(price * 100)) / 100
 
@@ -1404,6 +1435,18 @@ def sell_rows(bid: int) -> list[dict[str, Any]]:
     return rows
 
 
+def price_for_net(net_total: float, sold: int) -> tuple[float, bool]:
+    """v0.19：由到手合计反推买家支付单价。返回（单价，是否精确）。
+    到手 → 买家支付是一一对应的（fees.price_from_net），每件到手相同时没有误差；
+    几件到手不一样（中途改过价）时只能给平均值，这时到手合计按填的数记。"""
+    fen = round(net_total * 100)
+    if sold <= 0 or fen <= 0:
+        return 0.0, False
+    if fen % sold == 0:
+        return fees.price_from_net(fen // sold) / 100, True
+    return fees.price_from_net((2 * fen + sold) // (2 * sold)) / 100, False  # 四舍五入（半分向上，和前端一致）
+
+
 def sell_guess(bid: int) -> dict[str, Any]:
     """读取库存，数出每种饰品有几件已经不在库存里。
 
@@ -1440,15 +1483,22 @@ def record_sales(bid: int, entries: dict[int, dict[str, float]], finish: bool) -
                 continue
             sold = max(0, min(int(e.get("sold") or 0), l["received_qty"] or 0))
             price = float(e.get("price") or 0)
+            # v0.19：可以直接填到手合计（钱包明细里看得到的数），单价由它反推；和单价算出来的一致时照旧
+            net_in = round(float(e.get("net") or 0), 2)
+            net_total = None
+            if sold and net_in > 0:
+                net_total = net_in
+                if not (price > 0 and ledger.net_for_sale(price, sold) == net_in):
+                    price = price_for_net(net_in, sold)[0]
             if sold and price <= 0:
-                raise FlowError(f"请填写 {l['name_zh']} 的成交单价")
+                raise FlowError(f"请填写 {l['name_zh']} 的成交单价或到手金额")
             # 卖出时间只在第一次记录或件数变化时更新，反复“先保存”不会把它改成当前时间
             sold_at = None
             if sold:
                 sold_at = l["sold_at"] if (l["sold_at"] and sold == (l["sold_qty"] or 0)) else ledger.now()
             ledger.update_line(con, l["id"], sold_qty=sold,
                                sold_price_each=price if sold else None,
-                               net_total=ledger.net_for_sale(price, sold) if sold else None,
+                               net_total=(net_total or ledger.net_for_sale(price, sold)) if sold else None,
                                sold_at=sold_at)
         if finish:
             ledger.set_status(con, bid, "done", done_at=ledger.now())
@@ -1518,20 +1568,27 @@ def load_watch_state(bid: int) -> dict[int, dict[str, Any]]:
     return {r["line_id"]: {"undercut": bool(r["undercut"]), "in_inventory": r["in_inventory"] or 0} for r in rows}
 
 
-def save_watch_state(cur: dict[str, Any]) -> None:
+def save_watch_state(cur: dict[str, Any], prev: dict[int, dict[str, Any]] | None = None) -> None:
+    """保存这次的结果。这次没查到的字段（价格查失败、库存读不到）沿用上一次的值：
+    v0.19 以前存成 0，限流时查成功、失败交替，同一个“被压价 / 回到库存”会反复提醒。"""
+    prev = prev or {}
     with _db_lock:
         con = _con()
         for r in cur["rows"]:
+            p = prev.get(r["line_id"], {})
+            undercut = r["undercut"] if "undercut" in r else p.get("undercut", False)
+            in_inv = r["in_inventory"] if "in_inventory" in r else p.get("in_inventory", 0)
             con.execute("INSERT OR REPLACE INTO watch_state(line_id,undercut,in_inventory,checked_at) VALUES (?,?,?,?)",
-                        (r["line_id"], int(bool(r.get("undercut"))), int(r.get("in_inventory") or 0), cur["checked_at"]))
+                        (r["line_id"], int(bool(undercut)), int(in_inv or 0), cur["checked_at"]))
         con.commit()
 
 
 def check_listings(bid: int) -> tuple[dict[str, Any], list[str]]:
     """检查一次挂单，和账本里存的上一次结果比较，返回（本次结果，新出现的提醒），并保存本次结果。"""
     cur = listing_watch(bid)
-    msgs = watch_alerts(load_watch_state(bid), cur)
-    save_watch_state(cur)
+    prev = load_watch_state(bid)
+    msgs = watch_alerts(prev, cur)
+    save_watch_state(cur, prev)
     return cur, msgs
 
 

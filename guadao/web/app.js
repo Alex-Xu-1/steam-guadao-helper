@@ -112,6 +112,13 @@ function netFromPrice(p) {
   return n;
 }
 const netEach = (price) => netFromPrice(Math.round(price * 100)) / 100;
+// v0.19：到手合计 → 买家支付单价（和 flow.price_for_net 一致）。每件到手相同时是精确的，否则是平均值
+function priceForNet(netTotal, sold) {
+  const fen = Math.round(netTotal * 100);
+  if (!(sold > 0) || !(fen > 0)) return { price: 0, exact: false };
+  if (fen % sold === 0) return { price: priceFromNet(fen / sold) / 100, exact: true };
+  return { price: priceFromNet(Math.floor((2 * fen + sold) / (2 * sold))) / 100, exact: false };  // 和 flow.price_for_net 一致
+}
 
 // ---------------- 状态 ----------------
 const S = {
@@ -557,23 +564,28 @@ function viewSell(b) {
   const gone = (sg && sg.gone) || {};
   const rows = b.lines.filter((l) => l.received_qty > 0).map((l) => ({
     line_id: l.id, name_zh: l.name_zh, received: l.received_qty, sold: l.sold_qty || 0,
-    price: l.sold_price_each ?? l.list_price_each, buy_each: l.buy_each, gone: gone[l.id] }));
+    price: l.sold_price_each ?? l.list_price_each, buy_each: l.buy_each, gone: gone[l.id],
+    list: l.list_price_each, net: l.sold_qty ? l.net_total : null }));
   return stepCard(7, "核对成交并记录到手金额", "manual", `
-    <p>打开 Steam 市场的“我的市场历史”核对。程序会按 Steam 手续费规则算出实际到手额和比例。</p>
+    <p>打开 Steam 市场的“我的市场历史”核对件数。<b>到手金额以钱包明细为准</b>：直接填“到手合计”，程序按 Steam 手续费规则反推买家支付单价（一一对应，没有误差）；填单价也会自动算到手。</p>
     <div class="row"><button class="btn" data-open="https://steamcommunity.com/market/#tab_myhistory">打开市场历史</button>
+      <button class="btn" data-open="https://store.steampowered.com/account/history/">打开钱包明细</button>
       <button class="btn" data-act="sell-guess" ${S.busy ? "disabled" : ""}>查看库存里还剩几件</button>
       ${sg && sg.auto ? `<button class="btn ghost" data-act="sell-use-gone">把“已不在库存”的件数填进去</button>` : ""}</div>
     ${sg && sg.auto ? `<p class="note">“已不在库存”包含<b>还挂着没卖出</b>的饰品，只是卖出件数的上限。请以市场历史为准填写“已卖”。</p>` : ""}
     ${sg && sg.reason ? `<p class="note">${esc(sg.reason)}</p>` : ""}
-    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">共</th><th class="r">已不在库存</th><th class="r">已卖</th><th class="r">成交单价（买家支付）</th><th class="r">到手合计</th><th class="r">实际比例</th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">共</th><th class="r">已不在库存</th><th class="r">已卖</th><th class="r">挂单价</th><th class="r">成交单价（买家支付）</th><th class="r">到手合计</th><th class="r">实际比例</th></tr></thead><tbody>
     ${rows.map((r) => {
-      const ne = r.price ? netEach(Number(r.price)) : 0, net = ne * r.sold;
-      return `<tr data-line="${r.line_id}" data-buy="${r.buy_each || 0}" data-gone="${r.gone ?? ""}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.received}</td>
+      const net = r.net ?? (r.price && r.sold ? Math.round(netEach(Number(r.price)) * r.sold * 100) / 100 : null);
+      return `<tr data-line="${r.line_id}" data-buy="${r.buy_each || 0}" data-gone="${r.gone ?? ""}" data-list="${r.list ?? ""}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.received}</td>
         <td class="r num muted">${r.gone ?? "—"}</td>
         <td class="r"><input type="number" min="0" max="${r.received}" step="1" value="${r.sold}" data-sold data-max="${r.received}" style="width:70px"></td>
-        <td class="r"><input type="number" min="0" step="0.01" value="${r.price ?? ""}" data-sold-price></td>
-        <td class="r num" data-net>${net ? yuan(net) : "—"}</td><td class="r num ${ratioCls(ne ? r.buy_each / ne : 0)}" data-ratio>${ne ? r3(r.buy_each / ne) : "—"}</td></tr>`;
+        <td class="r"><div class="row" style="justify-content:flex-end"><input type="number" min="0" step="0.01" value="${r.list ?? ""}" data-relist-price style="width:86px"><button class="btn ghost sm" data-act="relist">改价</button></div></td>
+        <td class="r"><input type="number" min="0" step="0.01" value="${r.price ?? ""}" data-sold-price><div class="small" data-price-hint></div></td>
+        <td class="r"><input type="number" min="0" step="0.01" value="${net ?? ""}" data-net-input style="width:96px"></td>
+        <td class="r num" data-ratio>—</td></tr>`;
     }).join("")}</tbody></table></div>
+    <p class="small muted">中途在 Steam 改过价：在“挂单价”里改成新价、点“改价”（不查 Steam，之后的挂单监控按新价比较）。同一行几件卖的价不一样时，填到手合计就行，单价会显示平均值。</p>
     <div class="row between"><p class="muted" id="sellTotal"></p>
       <div class="row"><button class="btn" data-act="sell-save">先保存，稍后再记</button><button class="btn primary" data-act="sell-finish">标记本批完成</button></div></div>`)
     + watchCard();
@@ -589,24 +601,39 @@ function watchCard() {
     ${w && w.inventory_error ? `<p class="note">${esc(w.inventory_error)}</p>` : ""}
     ${w ? (w.rows.length ? `<div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">未卖</th><th class="r">你的挂单价</th><th class="r">当前最低</th><th>状态</th><th class="r">24h 成交</th><th class="r">在库存</th></tr></thead><tbody>
       ${w.rows.map((r) => `<tr data-watch="${r.line_id}"><td class="name">${esc(r.name_zh)}</td><td class="r num">${r.unsold}</td>
-        <td class="r"><div class="row" style="justify-content:flex-end"><input type="number" min="0" step="0.01" value="${r.list_price}" data-relist-price style="width:86px"><button class="btn ghost sm" data-act="relist">改价</button></div></td>
+        <td class="r num">${yuan(r.list_price)}</td>
         <td class="r num">${yuan(r.low)}</td>
         <td>${r.error ? `<span class="tag grey">没取到价格</span>` : r.undercut ? `<span class="tag bad">被压价</span>` : `<span class="tag auto">仍是最低</span>`}</td>
         <td class="r num">${r.volume ?? "—"}</td><td class="r num">${r.in_inventory ?? "—"}</td></tr>`).join("")}</tbody></table></div>
-      ${w.rows.some((r) => r.undercut) ? `<p class="note">被压价的挂单可能卖不动。可以在 Steam 撤下后按新的最低价重挂，再在上表改成新的挂单价、点“改价”（之后的检查按新价比较）。</p>` : ""}`
+      ${w.rows.some((r) => r.undercut) ? `<p class="note">被压价的挂单可能卖不动。可以在 Steam 撤下后按新的最低价重挂，再在上面成交表的“挂单价”里改成新价、点“改价”（之后的检查按新价比较）。</p>` : ""}`
       : `<p class="muted">没有待卖出的挂单。</p>`) : ""}
   </div>`;
 }
 
 after.batch = () => {
-  if (S.batch && S.batch.status === "sell") updateSellTotal();
+  if (S.batch && S.batch.status === "sell") { $$("tr[data-line]").forEach(sellRowHints); updateSellTotal(); }
 };
+
+// 成交表一行：实际比例、“平均”标记、成交价和挂单价不一致的提示
+function sellRowHints(tr) {
+  const sold = Number($("[data-sold]", tr)?.value || 0), price = Number($("[data-sold-price]", tr)?.value || 0);
+  const net = Number($("[data-net-input]", tr)?.value || 0), buy = Number(tr.dataset.buy), list = Number(tr.dataset.list || 0);
+  const per = sold && net ? net / sold : 0;
+  const rc = $("[data-ratio]", tr);
+  if (rc) { rc.textContent = per ? r3(buy / per) : "—"; rc.className = "r num " + ratioCls(per ? buy / per : 0); }
+  const hint = $("[data-price-hint]", tr);
+  if (!hint) return;
+  const avg = sold > 1 && net > 0 && !priceForNet(net, sold).exact;
+  const diff = !avg && sold && price && list && Math.abs(price - list) >= 0.005;
+  hint.innerHTML = (avg ? `<span class="tag grey">平均</span>` : "")
+    + (diff ? `<span class="tag manual">和挂单价 ${yuan(list)} 不一样</span> <button class="btn ghost sm" data-act="relist-from-sale">改过价：把挂单价改成 ${yuan(price)}</button>` : "");
+}
 
 function updateSellTotal() {
   let net = 0, cost = 0;
   $$("tr[data-line]").forEach((tr) => {
-    const sold = Number($("[data-sold]", tr)?.value || 0), price = Number($("[data-sold-price]", tr)?.value || 0);
-    if (sold && price) { net += netEach(price) * sold; cost += Number(tr.dataset.buy) * sold; }
+    const sold = Number($("[data-sold]", tr)?.value || 0), n = Number($("[data-net-input]", tr)?.value || 0);
+    if (sold && n) { net += n; cost += Number(tr.dataset.buy) * sold; }
   });
   const el = $("#sellTotal");
   if (el) el.innerHTML = net ? `到手合计 <b class="mono">${yuan(net)}</b>，实际比例 <b class="mono ${ratioCls(cost / net)}">${r3(cost / net)}</b>` : "";
@@ -1593,13 +1620,18 @@ document.addEventListener("input", (ev) => {
     rc.textContent = ne ? r3(buy / ne) : "—";
     rc.className = "r num " + ratioCls(ne ? buy / ne : 0);
   }
-  if (el.matches("[data-sold],[data-sold-price]")) {
-    const tr = el.closest("tr"), sold = Number($("[data-sold]", tr).value || 0), price = Number($("[data-sold-price]", tr).value || 0);
-    const ne = price ? netEach(price) : 0, buy = Number(tr.dataset.buy);
-    $("[data-net]", tr).textContent = ne && sold ? yuan(ne * sold) : "—";
-    const rc = $("[data-ratio]", tr);
-    rc.textContent = ne ? r3(buy / ne) : "—";
-    rc.className = "r num " + ratioCls(ne ? buy / ne : 0);
+  if (el.matches("[data-sold],[data-sold-price],[data-net-input]") && el.closest("tr[data-line]")) {
+    const tr = el.closest("tr"), sold = Number($("[data-sold]", tr).value || 0);
+    const priceEl = $("[data-sold-price]", tr), netEl = $("[data-net-input]", tr);
+    if (el.matches("[data-net-input]")) {
+      // 填了到手合计：反推买家支付单价
+      const p = priceForNet(Number(netEl.value || 0), sold).price;
+      if (p) priceEl.value = p.toFixed(2);
+    } else {
+      const price = Number(priceEl.value || 0);
+      netEl.value = price && sold ? (Math.round(netEach(price) * sold * 100) / 100).toFixed(2) : "";
+    }
+    sellRowHints(tr);
     updateSellTotal();
   }
   if (el.matches("[data-confirm-item]")) {
@@ -1780,9 +1812,13 @@ const ACTIONS = {
   async relist(btn) {
     const tr = btn.closest("tr"), price = Number($("[data-relist-price]", tr).value);
     if (!(price > 0)) throw new Error("请填写新的挂单价");
-    S.batch = await api(`batch/${S.batch.id}/list/update`, { line_id: Number(tr.dataset.watch), price });
-    toast("挂单价已更新，正在重新检查");
-    await ACTIONS.watch();
+    await relistLine(tr, price);
+  },
+  async "relist-from-sale"(btn) {
+    const tr = btn.closest("tr"), price = Number($("[data-sold-price]", tr).value);
+    if (!(price > 0)) throw new Error("请先填成交单价");
+    $("[data-relist-price]", tr).value = price.toFixed(2);
+    await relistLine(tr, price);
   },
   async watch() {
     S.busy = { label: "检查挂单" }; render();
@@ -2050,10 +2086,21 @@ const ACTIONS = {
   },
 };
 
+// 改挂单价：不查 Steam，也不重画成交表（免得清掉还没保存的成交记录）
+async function relistLine(tr, price) {
+  const data = await api(`batch/${S.batch.id}/list/update`, { line_id: Number(tr.dataset.line), price });
+  S.batch = data;
+  tr.dataset.list = String(price);
+  if (S.watch) S.watch.rows.forEach((r) => { if (r.line_id === Number(tr.dataset.line)) { r.list_price = price; r.undercut = false; } });
+  sellRowHints(tr);
+  toast("挂单价已更新，下次挂单监控按新价比较");
+}
+
 async function saveSales(finish) {
   const entries = {};
   for (const tr of $$("tr[data-line]")) {
-    entries[tr.dataset.line] = { sold: Number($("[data-sold]", tr).value || 0), price: Number($("[data-sold-price]", tr).value || 0) };
+    entries[tr.dataset.line] = { sold: Number($("[data-sold]", tr).value || 0), price: Number($("[data-sold-price]", tr).value || 0),
+      net: Number($("[data-net-input]", tr).value || 0) };
   }
   const data = await api(`batch/${S.batch.id}/sell/save`, { entries, finish });
   toast(finish ? "本批已完成，账本已导出" : "已保存");
