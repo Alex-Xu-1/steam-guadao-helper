@@ -265,9 +265,8 @@ function marksLine(m) {
 
 function liqCell(x) {
   if (!x) return `<td class="r num muted">—</td>`;
-  const bad = x.missing || x.drop;
-  const now = x.missing ? `${esc(x.last_seen.slice(5, 10))} 后没再出现` : x.vol_now;
-  return `<td class="r num ${bad ? "ratio-bad" : ""}">${x.vol_buy} → ${now}</td>`;
+  if (x.missing) return `<td class="r num muted" title="SkinPan 的榜单按比例排前 200 件，掉出榜单多半只是比例排名变了，不一定是成交变少">${x.vol_buy} → 掉出榜单（${esc(x.last_seen.slice(5, 10))} 后）</td>`;
+  return `<td class="r num ${x.drop ? "ratio-bad" : ""}">${x.vol_buy} → ${x.vol_now}</td>`;
 }
 
 function marksTable(m) {
@@ -281,7 +280,7 @@ function marksTable(m) {
       <td class="r num ${r.change != null && r.change <= -0.08 ? "ratio-bad" : ""}">${r.change == null ? "—" : (r.change >= 0 ? "+" : "") + (r.change * 100).toFixed(1) + "%"}</td>
       <td class="r num">${r.steam_price ? yuan(r.steam_price) : "—"}</td>${hasLiq ? liqCell(r.liq) : ""}</tr>`).join("")}
     </tbody></table></div>${marksLine(m)}
-    ${m.rows.some((r) => r.liq && (r.liq.missing || r.liq.drop)) ? `<p class="small ratio-bad">标红的饰品成交变少了，解锁后可能要挂几天才卖得掉；进入上架时程序会再查一次 Steam 的成交量。</p>` : ""}</div>`;
+    ${m.rows.some((r) => r.liq && r.liq.drop) ? `<p class="small ratio-bad">标红的饰品成交变少了，解锁后可能要挂几天才卖得掉；进入上架时程序会再查一次 Steam 的成交量。</p>` : ""}</div>`;
 }
 
 function activeCard(b) {

@@ -293,9 +293,9 @@ footer{font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padd
             <ul>
               <li>Set the maximum of "price for other items" to <b>5000</b>. The default is 10 in your wallet currency (¥10): CS2 items are first capped at ¥10 and then raised to the highest buy order, well below the market price.</li>
               <li>Set "Calculate prices as the" to <b>Lowest sell listing</b>. The default "Maximum of the average history and lowest sell listing" lists above the lowest price when prices are falling, so items sell slowly.</li>
-              <li>Set "The value to add to the calculated price" to <b>-0.01</b> (one cent below the lowest); keep "Use the second lowest sell listing…" checked.</li>
+              <li>Set "The value to add to the calculated price" to <b>-0.01</b> (SEE applies it to the price before fees, so buyers see about one or two cents below the lowest); keep "Use the second lowest sell listing…" checked: when the lowest price has only one or two listings, far fewer than the next price, SEE lists at the second lowest price instead. That is expected, not a pricing error.</li>
             </ul></li>
-          <li>Try one item first with "Sell 1 Item" and check that its price is within a cent or two of the "Starting at" price Steam shows on the right; then use "Sell All Items".</li>
+          <li>Try one item first with "Sell 1 Item" and check that its price is within a cent or two of the "Starting at" price Steam shows on the right (or of the second lowest price, see above); then use "Sell All Items".</li>
           <li><b>Check every price before confirming on your phone</b> (Steam Market page, "listings awaiting confirmation"): when Steam rate-limits you, SEE may fail to get an item's listings and then lists it at the maximum price. Cancel any wrong one on your phone and the item returns to your inventory.</li>
           <li>To sell faster, sell to the highest buy order (instant, slightly lower price); especially worth it for items with very low volume.</li>
         </ol>

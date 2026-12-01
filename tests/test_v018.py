@@ -19,8 +19,14 @@ def ts(dt):
     return dt.replace(microsecond=0).isoformat(sep=" ")
 
 
-def snap(name, at, volume, sale=8.0):
-    backtest._insert([(ts(at), name, "buff163", 6.0, sale, 7.0, 0.8, volume, 0.0, 0.02, "test")])
+def snap(name, at, volume, sale=8.0, src="mine"):
+    backtest._insert([(ts(at), name, "buff163", 6.0, sale, 7.0, 0.8, volume, 0.0, 0.02, src)])
+
+
+def other_snaps(start, n, step_h=1):
+    """别的饰品的榜单快照：让“快照还在正常更新”。"""
+    for i in range(n):
+        snap("Filler | Item", start + timedelta(hours=step_h * i), 50)
 
 
 def price_row(name, at, volume):
@@ -77,6 +83,11 @@ class ListStepVolumeTests(unittest.TestCase):
         line = [l for l in flow.get_batch(self.bid)["lines"] if l["name"] == P90][0]
         self.assertEqual(flow._vol_at_buy(ledger.connect(), P90, line["bought_at"]), 26)
 
+    def test_vol_at_buy_lookback_limited(self):
+        price_row(AK, datetime.now() - timedelta(days=5), 80)        # 5 天前的复核不算“买入时”（审查 L3）
+        line = [l for l in flow.get_batch(self.bid)["lines"] if l["name"] == AK][0]
+        self.assertIsNone(flow._vol_at_buy(ledger.connect(), AK, line["bought_at"]))
+
     def test_note_rules(self):
         self.assertIsNone(flow.liquidity_note(None, 26, 20))
         self.assertIsNone(flow.liquidity_note(30, 26, 20))
@@ -97,19 +108,35 @@ class ProtectionLiquidityTests(unittest.TestCase):
         self.bid = flow.mark_received(b["id"])["id"]
         self.now = datetime.now()
 
-    def test_drop_and_missing_alert_once(self):
+    def test_drop_alerts_once_missing_only_shown(self):
         snap(P90, self.now - timedelta(hours=2), 30)
         snap(P90, self.now + timedelta(minutes=1), 10)               # 最近一次：成交量 30 → 10
         snap(AK, self.now - timedelta(days=2.5), 20)                 # 买入前见过，之后 2.5 天没再出现
-        msgs = flow.mark_holdings()
-        liq = [m for m in msgs if "冷门" in m]
-        self.assertEqual(len(liq), 2)
-        self.assertTrue(any("30 降到 10" in m for m in liq))
-        self.assertTrue(any("天不在 SkinPan" in m for m in liq))
+        other_snaps(self.now - timedelta(days=2), 8, step_h=6)
+        liq = [m for m in flow.mark_holdings() if "冷门" in m]
+        self.assertEqual(len(liq), 1)                                 # 掉出榜单只显示、不提醒（审查 M2）
+        self.assertIn("30 降到 10", liq[0])
         self.assertEqual([m for m in flow.mark_holdings() if "冷门" in m], [])      # 每件只提醒一次
         rows = {r["name_zh"]: r["liq"] for r in flow.get_batch(self.bid)["marks"]["rows"]}
         self.assertTrue(rows[PLAN_LINES[0]["name_zh"]]["drop"])
         self.assertTrue(rows[PLAN_LINES[1]["name_zh"]]["missing"])
+
+    def test_missing_needs_several_snapshots(self):
+        snap(AK, self.now - timedelta(days=3), 20)
+        other_snaps(self.now, 1)                                      # App 关了 3 天，刚来第一次快照
+        line = [l for l in flow.get_batch(self.bid)["lines"] if l["name"] == AK]
+        self.assertFalse(flow.snapshot_liquidity(line)[line[0]["id"]]["missing"])
+
+    def test_followup_rows_do_not_advance_latest(self):
+        snap(AK, self.now - timedelta(days=3), 20)
+        snap("Someone | Else", self.now, 9, src="followup")         # 只有按名字补查的行更新了（审查 L1）
+        line = [l for l in flow.get_batch(self.bid)["lines"] if l["name"] == AK]
+        self.assertFalse(flow.snapshot_liquidity(line)[line[0]["id"]]["missing"])
+
+    def test_zero_volume_is_not_a_drop(self):
+        snap(P90, self.now - timedelta(hours=2), 30)
+        snap(P90, self.now + timedelta(minutes=1), 0)               # SkinPan 缺成交量时存 0（审查 L2）
+        self.assertEqual([m for m in flow.mark_holdings() if "冷门" in m], [])
 
     def test_one_day_gap_and_steady_volume_no_alert(self):
         snap(P90, self.now - timedelta(hours=2), 30)
@@ -157,6 +184,27 @@ class OldMajorStickerTests(unittest.TestCase):
         self.assertIsNone(flow.old_major_sticker("Cologne 2026 Legends Sticker Capsule", c))           # 胶囊不算
         self.assertIsNone(flow.old_major_sticker("AK-47 | Slate (Field-Tested)", c))
         self.assertIsNone(flow.old_major_sticker(STICKER, None))                                       # 不在 Major 期间
+
+    def test_chinese_calendar_names(self):
+        from guadao import events
+        majors = [(n, s, e) for n, k, s, e, _ in events.SEED_EVENTS if k == "major"] + self.MAJORS[:1]
+        c = flow.major_context(date(2027, 11, 20), 8, majors)
+        self.assertEqual(c["name"], "Major 上海 2027")
+        self.assertEqual(flow.old_major_sticker("Sticker | NAVI | Buenos Aires 2027", c), "Buenos Aires 2027")   # 审查 M1
+        self.assertIsNone(flow.old_major_sticker("Sticker | NAVI | Shanghai 2027", c))
+        c = flow.major_context(date(2026, 12, 1), 8, majors)
+        self.assertEqual(c["name"], "PGL Major 新加坡 2026")
+        self.assertIsNone(flow.old_major_sticker("Sticker | Vitality (Holo) | Singapore 2026", c))
+        self.assertEqual(flow.old_major_sticker(STICKER, c), "Cologne 2026")
+
+    def test_calendar_risk_window_used(self):
+        majors = [("Major 上海 2027", "2027-11-22", "2027-12-12", 14, 7)]                         # 用户改成开始前 14 天（审查 L4）
+        self.assertIsNotNone(flow.major_context(date(2027, 11, 1), 8, majors))
+        self.assertIsNone(flow.major_context(date(2027, 11, 1), 8, [m[:3] for m in majors]))      # 默认 7 天时还不算
+
+    def test_sticker_slab(self):
+        self.assertEqual(flow.old_major_sticker("Sticker Slab | Sharks Esports (Holo) | Cologne 2026", self.ctx()),
+                         "Cologne 2026")                                                          # 审查 L5
 
     def test_cologne_during_cologne_is_current(self):
         c = self.ctx("2026-06-10")

@@ -202,27 +202,34 @@ def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
 # 2026-11 第 3 批：Cologne 2026 战队印花买入时 Steam 日成交 26，PGL 新加坡 Major 开赛后、解锁时只剩 1。
 # 只有这一个案例，默认只提示；设置里可以改成不选。
 
-STICKER_RE = re.compile(r"^Sticker \| .+ \| ([A-Za-z][A-Za-z .'-]*?) (20\d\d)$")
+STICKER_RE = re.compile(r"^Sticker(?: Slab)? \| .+ \| ([A-Za-z][A-Za-z .'-]*?) (20\d\d)$")
+# 活动日历里的 Major 多是中文名（“PGL Major 新加坡 2026”），印花名是英文城市：按这张表互相认（审查 M1）
+MAJOR_CITY_ZH = {"singapore": "新加坡", "shanghai": "上海", "buenos aires": "布宜诺斯艾利斯", "cologne": "科隆",
+                 "budapest": "布达佩斯", "austin": "奥斯汀", "copenhagen": "哥本哈根", "paris": "巴黎",
+                 "rio": "里约", "antwerp": "安特卫普", "stockholm": "斯德哥尔摩", "berlin": "柏林",
+                 "katowice": "卡托维兹", "london": "伦敦", "boston": "波士顿", "atlanta": "亚特兰大"}
 
 
-def _majors() -> list[tuple[str, str, str]]:
-    """已知的 Major：内置的历史列表 + 活动日历（名字、开始、结束）。"""
+def _majors() -> list[tuple]:
+    """已知的 Major：内置的历史列表 + 活动日历（名字、开始、结束[、开始前几天、结束后几天]）。
+    日历里的用它自己的风险期（用户可能改过），内置的用 EVENT_PAD。"""
     from . import backtest_hist
-    out = [(n, s, e) for n, k, s, e in backtest_hist.PAST_EVENTS if k == "major"]
+    out: list[tuple] = [(n, s, e) for n, k, s, e in backtest_hist.PAST_EVENTS if k == "major"]
     try:
         from . import events
-        out += [(r["name"], r["start"], r["end"]) for r in events.list_events(include_past=True, kinds=("major",))]
+        out += [(r["name"], r["start"], r["end"], r["risk_before"], r["risk_after"])
+                for r in events.list_events(include_past=True, kinds=("major",))]
     except Exception:  # pragma: no cover  日历读不到时只用内置的
         log.exception("读活动日历失败")
     return out
 
 
-def major_context(today: date, hold_days: int, majors: list[tuple[str, str, str]]) -> dict[str, Any] | None:
-    """买入到卖出（today … today + hold_days）碰到某届 Major 的活动窗口（前后各 7 天）时，返回这届 Major。"""
+def major_context(today: date, hold_days: int, majors: list[tuple]) -> dict[str, Any] | None:
+    """买入到卖出（today … today + hold_days）碰到某届 Major 的活动窗口（默认前后各 7 天）时，返回这届 Major。"""
     from . import backtest_hist
-    before, after = backtest_hist.EVENT_PAD["major"]
     end = today + timedelta(days=hold_days)
-    for n, s, e in majors:
+    for n, s, e, *pad in majors:
+        before, after = pad if len(pad) == 2 else backtest_hist.EVENT_PAD["major"]
         a = date.fromisoformat(s) - timedelta(days=before)
         b = date.fromisoformat(e) + timedelta(days=after)
         if not (end < a or today > b):
@@ -236,10 +243,11 @@ def old_major_sticker(name: str, ctx: dict[str, Any] | None) -> str | None:
     if not m or not ctx:
         return None
     city, year = m.group(1), int(m.group(2))
-    hit = lambda n: city.lower() in n.lower() and str(year) in n  # noqa: E731
+    zh = MAJOR_CITY_ZH.get(city.lower())
+    hit = lambda n: (city.lower() in n.lower() or (zh is not None and zh in n)) and str(year) in n  # noqa: E731
     if hit(ctx["name"]):
         return None  # 就是这届的印花
-    old = year < ctx["year"] or any(hit(n) and date.fromisoformat(e) < ctx["start"] for n, _, e in ctx["majors"])
+    old = year < ctx["year"] or any(hit(n) and date.fromisoformat(e) < ctx["start"] for n, _, e, *_ in ctx["majors"])
     return f"{city} {year}" if old else None
 
 
@@ -771,20 +779,19 @@ def mark_holdings(cfg: dict[str, Any] | None = None) -> list[str]:
 
 
 def liquidity_alerts(con, held: list[tuple[Any, Any]]) -> list[str]:
-    """还没上架的饰品在 SkinPan 快照里成交量减半、或连续 2 天不在快照里时提醒；每件只提醒一次。"""
+    """还没上架的饰品在 SkinPan 快照里成交量减半时提醒；每件只提醒一次。掉出榜单只在表里显示、不提醒（审查 M2）。"""
     lines = [_row(l) for b, l in held if b["status"] in LIQ_STATUSES]
     liq = snapshot_liquidity(lines)
     sent = ledger.get_state("liq_alerts", {}) or {}
     msgs = []
     for l in lines:
         x = liq.get(l["id"])
-        if not x or not (x["missing"] or x["drop"]) or sent.get(str(l["id"])):
+        if not x or not x["drop"] or sent.get(str(l["id"])):
             continue
         sent[str(l["id"])] = True
         z = l.get("name_zh") or l["name"]
-        what = (f"已经 {max(2, x['missing_days'])} 天不在 SkinPan 的活跃榜单里" if x["missing"]
-                else f"SkinPan 记的成交量从 {x['vol_buy']:g} 降到 {x['vol_now']:g}")
-        msgs.append(f"第 {l['batch_id']} 批的 {z} {what}，可能变冷门了，解锁后上架可能要等几天。"
+        msgs.append(f"第 {l['batch_id']} 批的 {z} SkinPan 记的成交量从 {x['vol_buy']:g} 降到 {x['vol_now']:g}，"
+                    "可能变冷门了，解锁后上架可能要等几天。"
                     "进入上架时程序会再查一次 Steam 的成交量。")
     if msgs:
         ledger.set_state("liq_alerts", sent)
@@ -1293,15 +1300,18 @@ def list_suggestions(bid: int, progress: Callable[[int, int, str], None] | None 
 # ---------- v0.18：流动性（上架前复查 + 保护期提醒） ----------
 
 LIQ_DROP = 0.5            # 成交量跌到买入时的这个比例以下就提示
-LIQ_MISSING_HOURS = 48    # SkinPan 快照里这么久没出现这件（快照本身还在更新）就提示
+LIQ_MISSING_HOURS = 48    # SkinPan 快照里这么久没出现这件（快照本身还在更新）
+LIQ_MISSING_SNAPS = 6     # 而且这期间至少有这么多次自己的榜单快照（App 关了两天再开，只看 1 次不下结论）
+VOL_LOOKBACK_DAYS = 3     # “买入时”的成交量最多往前找这么多天
 
 
 def _vol_at_buy(con, name: str, at: str | None) -> int | None:
     """买入时（at 之前最后一次复核）记下的 Steam 24h 成交量。"""
     if not at:
         return None
-    r = con.execute("SELECT volume FROM item_prices WHERE name=? AND volume IS NOT NULL AND ts<=? ORDER BY ts DESC LIMIT 1",
-                    (name, at)).fetchone()
+    since = (datetime.fromisoformat(at) - timedelta(days=VOL_LOOKBACK_DAYS)).isoformat(sep=" ")
+    r = con.execute("SELECT volume FROM item_prices WHERE name=? AND volume IS NOT NULL AND ts<=? AND ts>=? "
+                    "ORDER BY ts DESC LIMIT 1", (name, at, since)).fetchone()
     return int(r["volume"]) if r else None
 
 
@@ -1323,7 +1333,8 @@ def snapshot_liquidity(lines: list[dict[str, Any]]) -> dict[int, dict[str, Any]]
     out: dict[int, dict[str, Any]] = {}
     try:
         con = backtest._con()
-        latest = con.execute("SELECT MAX(ts) FROM skinpan_snapshots WHERE volume IS NOT NULL").fetchone()[0]
+        # 只看榜单快照（mine / basket）：按名字补查的 followup 行不代表快照还在正常更新（审查 L1）
+        latest = con.execute("SELECT MAX(ts) FROM skinpan_snapshots WHERE src IN ('mine','basket')").fetchone()[0]
         if not latest:
             return {}
         latest_dt = datetime.fromisoformat(latest)
@@ -1340,8 +1351,12 @@ def snapshot_liquidity(lines: list[dict[str, Any]]) -> dict[int, dict[str, Any]]
             if base is None or last is None:
                 continue  # 买入前后快照里就没有这件：没有比较的基准
             gap_h = (latest_dt - datetime.fromisoformat(last["ts"])).total_seconds() / 3600
-            missing = gap_h >= LIQ_MISSING_HOURS
-            drop = not missing and base["volume"] > 0 and last["volume"] < base["volume"] * LIQ_DROP
+            after = con.execute("SELECT COUNT(DISTINCT ts) FROM skinpan_snapshots WHERE src='mine' AND ts>?",
+                                (last["ts"],)).fetchone()[0]
+            # 掉出榜单多半只是比例排名变了（真实数据 4 天约两成），只显示、不提醒（审查 M2）
+            missing = gap_h >= LIQ_MISSING_HOURS and after >= LIQ_MISSING_SNAPS
+            # SkinPan 缺成交量时存成 0，不能当成“减半”（审查 L2）
+            drop = not missing and base["volume"] > 0 and 0 < last["volume"] < base["volume"] * LIQ_DROP
             out[l["id"]] = {"vol_buy": round(base["volume"], 1), "vol_now": round(last["volume"], 1),
                             "last_seen": last["ts"], "missing": missing, "drop": drop,
                             "missing_days": int(gap_h // 24)}
