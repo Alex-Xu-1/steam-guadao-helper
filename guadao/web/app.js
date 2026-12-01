@@ -263,16 +263,25 @@ function marksLine(m) {
   return `<p class="small ${bad ? "ratio-bad" : "muted"}">按现价估计到手 <b class="mono">${yuan(m.est_net)}</b>（计划 ${yuan(m.plan_net)}，${m.change >= 0 ? "+" : ""}${(m.change * 100).toFixed(1)}%）· ${esc((m.updated_at || "").slice(5, 16))} 更新</p>`;
 }
 
+function liqCell(x) {
+  if (!x) return `<td class="r num muted">—</td>`;
+  const bad = x.missing || x.drop;
+  const now = x.missing ? `${esc(x.last_seen.slice(5, 10))} 后没再出现` : x.vol_now;
+  return `<td class="r num ${bad ? "ratio-bad" : ""}">${x.vol_buy} → ${now}</td>`;
+}
+
 function marksTable(m) {
+  const hasLiq = m && m.rows.some((r) => r.liq);
   if (!m) return `<p class="small muted">按现价估值：填了 CSQAQ 令牌后每 3 小时更新一次（没填时用 SkinPan 快照里有的饰品）。</p>`;
   return `<div class="card flat"><div class="row between"><h3>价格变化</h3><span class="small muted">${esc((m.updated_at || "").slice(5, 16))} 更新 · 每 3 小时</span></div>
     <p class="small muted">保护期里卖不了，这里只是让你知道现在值多少：解锁时价格低就先挂高一点或等等，不用急着卖。</p>
-    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">计划到手/件</th><th class="r">现在到手/件</th><th class="r">变化</th><th class="r">Steam 现价</th></tr></thead><tbody>
+    <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">计划到手/件</th><th class="r">现在到手/件</th><th class="r">变化</th><th class="r">Steam 现价</th>${hasLiq ? `<th class="r" title="SkinPan 快照里的成交量：买入时 → 最近一次">成交量</th>` : ""}</tr></thead><tbody>
     ${m.rows.map((r) => `<tr><td class="name">${esc(r.name_zh)}${r.source === "snapshot" ? ` <small class="muted" title="CSQAQ 没有这件，用 SkinPan 快照">快照</small>` : ""}</td><td class="r num">${r.qty}</td>
       <td class="r num">${yuan(r.plan_net_each)}</td><td class="r num">${r.net_each ? yuan(r.net_each) : "—"}</td>
       <td class="r num ${r.change != null && r.change <= -0.08 ? "ratio-bad" : ""}">${r.change == null ? "—" : (r.change >= 0 ? "+" : "") + (r.change * 100).toFixed(1) + "%"}</td>
-      <td class="r num">${r.steam_price ? yuan(r.steam_price) : "—"}</td></tr>`).join("")}
-    </tbody></table></div>${marksLine(m)}</div>`;
+      <td class="r num">${r.steam_price ? yuan(r.steam_price) : "—"}</td>${hasLiq ? liqCell(r.liq) : ""}</tr>`).join("")}
+    </tbody></table></div>${marksLine(m)}
+    ${m.rows.some((r) => r.liq && (r.liq.missing || r.liq.drop)) ? `<p class="small ratio-bad">标红的饰品成交变少了，解锁后可能要挂几天才卖得掉；进入上架时程序会再查一次 Steam 的成交量。</p>` : ""}</div>`;
 }
 
 function activeCard(b) {
@@ -499,18 +508,21 @@ function viewList(b) {
   return icHtml + stepCard(5, "获取 Steam 实时价，计算建议挂单价", "auto", `
       ${S.busy ? progressBar(S.busy) : ""}
       ${sg && sg.errors && sg.errors.length ? `<p class="note">${sg.errors.length} 件没取到实时价（可能被 Steam 限流），请参考 Steam 市场页自己填写。</p>` : ""}
-      <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">最低挂单</th><th class="r">成交中位</th><th class="r">挂单价（可改）</th><th class="r">到手/件</th><th class="r">实际比例</th></tr></thead><tbody>
+      <div class="tablewrap"><table><thead><tr><th>饰品</th><th class="r">件数</th><th class="r">最低挂单</th><th class="r">成交中位</th><th class="r" title="Steam 24 小时成交量；括号里是买入时记下的">24h 成交</th><th class="r">挂单价（可改）</th><th class="r">到手/件</th><th class="r">实际比例</th></tr></thead><tbody>
       ${lines.map((l) => {
         const s = byId[l.id] || {};
         const price = l.list_price_each ?? s.price ?? "";
         const ne = price ? netEach(Number(price)) : null;
         return `<tr data-line="${l.id}" data-buy="${l.buy_each || 0}"><td class="name">${esc(l.name_zh)}</td><td class="r num">${l.received_qty}</td>
           <td class="r num">${yuan(s.low)}</td><td class="r num">${yuan(s.median)}</td>
+          <td class="r num ${s.liq ? "ratio-bad" : ""}" title="${esc(s.liq || "")}">${s.volume ?? "—"}${s.vol_buy != null ? `<small class="muted">（${s.vol_buy}）</small>` : ""}</td>
           <td class="r"><input type="number" min="0" step="0.01" value="${price}" data-list-price></td>
           <td class="r num" data-net>${yuan(ne)}</td><td class="r num ${ratioCls(ne ? l.buy_each / ne : 0)}" data-ratio>${ne ? r3(l.buy_each / ne) : "—"}</td></tr>`;
       }).join("")}</tbody></table></div>
       <div class="row"><button class="btn sm" data-act="suggest" ${S.busy ? "disabled" : ""}>重新获取实时价</button>
-      <span class="small muted">建议价 = 最低挂单价减 0.01 元；最低价明显偏高时改用成交中位价。</span></div>`)
+      <span class="small muted">建议价 = 最低挂单价减 0.01 元；最低价明显偏高时改用成交中位价。</span></div>
+      ${liqNote(sg)}
+      <p class="small muted">用 SEE 批量上架时，<b>在手机确认之前</b>把 Steam 里“等待确认的上架物品”的价格和上表对一遍：差很多多半是 SEE 设置的问题（“price for other items”的上限要改大，见充值手册）。</p>`)
     + stepCard(5, "批量上架", "manual", `
       ${b.multisell_url ? `<div class="note ok"><b>${b.lines.every((l) => l.commodity || !l.received_qty) ? "这批全是" : "这批里有"}“常规物品”（${b.appid === 440 ? "TF2 钥匙" : "武器箱、印花等"}）</b>，可以用 Steam 官方的批量上架页：一次填数量和价格，不用任何插件。
         <div class="row" style="margin-top:6px"><button class="btn sm" data-open="${esc(b.multisell_url)}">打开 Steam 官方批量上架</button><span class="small muted">在你平时的浏览器里打开（需要已登录 Steam）。枪皮、挂件、探员不适用。</span></div></div>` : ""}
@@ -521,6 +533,13 @@ function viewList(b) {
       ${b.lines.some((l) => (l.received_qty || 0) >= 3) ? `<p class="small muted">同一件饰品有 3 件以上时，建议<b>错开价格</b>挂（比如每件差 1 分），第二天再看一眼；一次全挂在最低价，被别人压价后会一起排到后面。</p>` : ""}
       <div class="row between"><button class="btn" data-act="open-inventory">打开我的库存</button>
         <button class="btn primary" data-act="list-save">已全部挂好 →</button></div>`);
+}
+
+function liqNote(sg) {
+  const bad = sg && sg.rows ? sg.rows.filter((r) => r.liq) : [];
+  if (!bad.length) return "";
+  return `<div class="note"><b>这些饰品成交变少了</b>：${bad.map((r) => `${esc(r.name_zh)}（${esc(r.liq)}${r.days ? `，${r.qty} 件按现在的成交量至少要 ${r.days} 天` : r.volume === 0 ? "，过去 24 小时没有成交" : ""}）`).join("；")}。
+    <br>可以挂最低价慢慢等（被压价时下架重挂）；想快点卖，就在 Steam 饰品页看最高求购价，差得不多就直接卖给求购。</div>`;
 }
 
 // ---- 手机确认 ----
@@ -1458,6 +1477,7 @@ function pSetup() {
         <button class="btn ghost" data-open="https://csqaq.com/home">打开 CSQAQ</button></div></div>
     <div class="card"><h2>风险护栏（v0.15 补充）</h2>
       <div class="grid g4">${num("max_drop_pct", "7 日跌幅上限（%）", 1, 1, 100)}${num("max_buy_drop_pct", "买入平台 7 日跌幅上限（%）", 1, 1, 100)}${num("max_lag_pct", "Steam 滞后上限（%，0 = 不拦）", 1, 0, 100)}${num("mark_alert_pct", "持仓下跌提醒（%）", 1, 1, 50)}</div>
+      <label class="chk"><input type="checkbox" data-cfg-bool="skip_old_major_stickers" ${c.skip_old_major_stickers ? "checked" : ""}><span>新 Major 前后不选往届 Major 的印花（不勾选时只在清单里提示）</span></label>
       <p class="small muted">Steam 价 7 天跌超过上限、或买入平台（BUFF）7 天跌超过上限的饰品不选：平台先暴跌、Steam 价还没跟上时比例显得很好，卖出时往往已经跟着跌了。Steam 滞后 = BUFF 7 天比 Steam 7 天多跌的部分（v0.17，默认不拦）。持仓按现价估计比计划少这么多时提醒一次。</p>
       ${guardAdvice()}</div>
     <div class="card"><h2>选饰品的排序</h2>

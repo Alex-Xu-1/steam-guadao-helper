@@ -289,8 +289,15 @@ footer{font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padd
         <div class="meta"><span class="chip">1–2 分钟</span><span class="chip">约第 8 天</span></div>
         <ol>
           <li>在浏览器里打开你的 Steam 库存页面（不是客户端），切换到 CS2 库存。</li>
-          <li>SEE 会在页面上加出售按钮：选中这批饰品，用“按最低挂单价出售”批量上架。按钮的具体名称以脚本当前版本为准。</li>
-          <li>想更快成交，可以在 SEE 设置里把价格设成比最低价低一分，或者直接卖给最高求购（立即成交，价格略低）。</li>
+          <li><b>第一次用之前先改 SEE 设置</b>（库存页上 SEE 的齿轮按钮）：
+            <ul>
+              <li>“price for other items”的 maximum <b>改成 5000</b>。默认是 10（单位是钱包货币，也就是 ¥10）：CS2 饰品会先被压到 ¥10，再被抬到最高求购价，比市场价低一截。</li>
+              <li>“Calculate prices as the”选 <b>Lowest sell listing</b>。默认的“Maximum of the average history and lowest sell listing”在价格下跌时会挂得比最低价还高，卖得很慢。</li>
+              <li>“The value to add to the calculated price”填 <b>-0.01</b>（比最低价低一分）；“Use the second lowest sell listing…”保持勾选。</li>
+            </ul></li>
+          <li>先选中一件，用“Sell 1 Item”试一下，看它的价格和右边 Steam 显示的“起始价格”是否只差一两分；没问题再用“Sell All Items”批量上架。</li>
+          <li><b>手机确认前逐条核对价格</b>（Steam 市场页“等待确认的上架物品”）：被 Steam 限流时 SEE 可能拿不到某件的挂单数据，这时它会按上限价挂出。价格不对的在手机上点“取消”就行，饰品会回到库存。</li>
+          <li>想更快成交，可以直接卖给最高求购（立即成交，价格略低）；成交量很低的饰品尤其值得考虑。</li>
         </ol>
         <label class="inl"><input type="checkbox" id="b5"> <span class="t small">已全部挂单</span></label>
       </div>

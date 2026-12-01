@@ -12,7 +12,7 @@ import json
 import re
 import statistics
 import threading
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
 
 from . import fees, kinds, ledger, market, ui
@@ -198,6 +198,51 @@ def risk_block(d: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     return None
 
 
+# ---------- v0.18：新 Major 期间往届 Major 的印花 ----------
+# 2026-11 第 3 批：Cologne 2026 战队印花买入时 Steam 日成交 26，PGL 新加坡 Major 开赛后、解锁时只剩 1。
+# 只有这一个案例，默认只提示；设置里可以改成不选。
+
+STICKER_RE = re.compile(r"^Sticker \| .+ \| ([A-Za-z][A-Za-z .'-]*?) (20\d\d)$")
+
+
+def _majors() -> list[tuple[str, str, str]]:
+    """已知的 Major：内置的历史列表 + 活动日历（名字、开始、结束）。"""
+    from . import backtest_hist
+    out = [(n, s, e) for n, k, s, e in backtest_hist.PAST_EVENTS if k == "major"]
+    try:
+        from . import events
+        out += [(r["name"], r["start"], r["end"]) for r in events.list_events(include_past=True, kinds=("major",))]
+    except Exception:  # pragma: no cover  日历读不到时只用内置的
+        log.exception("读活动日历失败")
+    return out
+
+
+def major_context(today: date, hold_days: int, majors: list[tuple[str, str, str]]) -> dict[str, Any] | None:
+    """买入到卖出（today … today + hold_days）碰到某届 Major 的活动窗口（前后各 7 天）时，返回这届 Major。"""
+    from . import backtest_hist
+    before, after = backtest_hist.EVENT_PAD["major"]
+    end = today + timedelta(days=hold_days)
+    for n, s, e in majors:
+        a = date.fromisoformat(s) - timedelta(days=before)
+        b = date.fromisoformat(e) + timedelta(days=after)
+        if not (end < a or today > b):
+            return {"name": n, "year": int(s[:4]), "start": a, "majors": majors}
+    return None
+
+
+def old_major_sticker(name: str, ctx: dict[str, Any] | None) -> str | None:
+    """是往届 Major 的印花时返回它的届别（如 “Cologne 2026”）。往届 = 比这届早的年份，或已经结束的同年 Major。"""
+    m = STICKER_RE.match(name or "")
+    if not m or not ctx:
+        return None
+    city, year = m.group(1), int(m.group(2))
+    hit = lambda n: city.lower() in n.lower() and str(year) in n  # noqa: E731
+    if hit(ctx["name"]):
+        return None  # 就是这届的印花
+    old = year < ctx["year"] or any(hit(n) and date.fromisoformat(e) < ctx["start"] for n, _, e in ctx["majors"])
+    return f"{city} {year}" if old else None
+
+
 CSQAQ_TREND_LIMIT = 12  # 生成清单时最多给比例最好的 12 件补 CSQAQ 走势（首次每件约 3 个请求、3.5 秒；之后 12 小时内走缓存）
 
 
@@ -299,6 +344,12 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
         if kind in ("skin", "case"):
             enrich_trends(candidates, progress)
         risky = {d["name"]: r for d in candidates if kind in ("skin", "case") and (r := risk_block(d, cfg))}
+        mctx = major_context(datetime.now().date(), int(cfg.get("protection_days") or 7) + 1, _majors()) \
+            if kind == "skin" else None
+        old_st = {d["name"]: o for d in candidates if (o := old_major_sticker(d["name"], mctx))}
+        if cfg.get("skip_old_major_stickers"):
+            for n, o in old_st.items():
+                risky.setdefault(n, f"往届 Major 印花（{o}），现在是 {mctx['name']} 前后，新胶囊上市时往届印花的成交量可能骤降（设置里选了不选）")
         good = [_candidate_from_dict(d) for d in candidates
                 if d["name"] not in banned and d["name"] not in other and d["name"] not in risky]
         risk_rank = cfg.get("rank_mode") == "risk"
@@ -325,6 +376,11 @@ def make_plan(target: float, engine: str = "default", candidates: list[dict[str,
             notes.append("这些饰品今天的成交量比平时高，件数上限按平时的算：" + "、".join(lowered[:5]) + "。")
         explain: list[dict[str, Any]] = []
         lines = market.build_plan(good, target, cfg, explain)
+        picked_old = [(l.get("name_zh") or l["name"], old_st[l["name"]]) for l in lines if l["name"] in old_st]
+        if picked_old:
+            notes.append("清单里有往届 Major 的印花：" + "、".join(f"{z}（{o}）" for z, o in picked_old[:5])
+                         + f"。现在是 {mctx['name']} 前后，新胶囊上市时往届印花的成交量可能骤降，保护期结束时可能卖不动；"
+                         "可以换掉，或在“准备与设置”里改成不选这类印花。")
         by_name = {d["name"]: d for d in candidates}
         for d in candidates:  # 选饰品之前就排除掉的，也放进“没选的”，说明原因
             if d["name"] in other:
@@ -597,6 +653,7 @@ def get_batch(bid: int) -> dict[str, Any]:
 
 MARK_EVERY = 3 * 3600
 MARK_STATUSES = ("receive", "wait", "list", "confirm", "sell")
+LIQ_STATUSES = ("receive", "wait", "list")   # 还没上架：成交量变少时提醒（v0.18）
 
 
 def _held(status: str, l) -> int:
@@ -632,6 +689,10 @@ def mark_summary(con, b, lines: list[dict[str, Any]]) -> dict[str, Any] | None:
                      "source": m["source"] if m else None, "ts": m["ts"] if m else None})
     if not rows or not have_mark:
         return None
+    if b["status"] in LIQ_STATUSES:  # v0.18：还没上架时顺便看成交量（只用快照）
+        liq = snapshot_liquidity([l for l in lines if l["id"] in {r["line_id"] for r in rows}])
+        for r in rows:
+            r["liq"] = liq.get(r["line_id"])
     return {"rows": rows, "plan_net": round(plan, 2), "est_net": round(est, 2),
             "change": round(est / plan - 1, 4) if plan else None, "updated_at": last}
 
@@ -702,9 +763,31 @@ def mark_holdings(cfg: dict[str, Any] | None = None) -> list[str]:
         elif s and s["change"] is not None and s["change"] > -pct / 2:
             alerted.pop(key, None)  # 回升了：以后再跌会再提醒
     ledger.set_state("mark_alerts", alerted)
+    msgs += liquidity_alerts(con, held)
     log.info("持仓估值：%d 行，%d 个名字（CSQAQ %d，快照 %d）", len(held), len(names),
              sum(1 for q in quotes.values() if q.get("source") == "csqaq"),
              sum(1 for q in quotes.values() if q.get("source") == "snapshot"))
+    return msgs
+
+
+def liquidity_alerts(con, held: list[tuple[Any, Any]]) -> list[str]:
+    """还没上架的饰品在 SkinPan 快照里成交量减半、或连续 2 天不在快照里时提醒；每件只提醒一次。"""
+    lines = [_row(l) for b, l in held if b["status"] in LIQ_STATUSES]
+    liq = snapshot_liquidity(lines)
+    sent = ledger.get_state("liq_alerts", {}) or {}
+    msgs = []
+    for l in lines:
+        x = liq.get(l["id"])
+        if not x or not (x["missing"] or x["drop"]) or sent.get(str(l["id"])):
+            continue
+        sent[str(l["id"])] = True
+        z = l.get("name_zh") or l["name"]
+        what = (f"已经 {max(2, x['missing_days'])} 天不在 SkinPan 的活跃榜单里" if x["missing"]
+                else f"SkinPan 记的成交量从 {x['vol_buy']:g} 降到 {x['vol_now']:g}")
+        msgs.append(f"第 {l['batch_id']} 批的 {z} {what}，可能变冷门了，解锁后上架可能要等几天。"
+                    "进入上架时程序会再查一次 Steam 的成交量。")
+    if msgs:
+        ledger.set_state("liq_alerts", sent)
     return msgs
 
 
@@ -1184,6 +1267,7 @@ def check_unlocks() -> list[int]:
 def list_suggestions(bid: int, progress: Callable[[int, int, str], None] | None = None) -> dict[str, Any]:
     con, b = _require(bid, "list")
     lines = [l for l in ledger.batch_lines(con, bid) if (l["received_qty"] or 0) > 0]
+    min_vol = load_config().get("min_steam_volume_24h") or 0
     rows, errors = [], []
     for i, l in enumerate(lines, 1):
         if progress:
@@ -1197,10 +1281,73 @@ def list_suggestions(bid: int, progress: Callable[[int, int, str], None] | None 
             continue
         low, med = ov["low"], ov["median"]
         price = med if (low and med and low > med * 1.15) else round((low or med or 0) - 0.01, 2)
+        vol, vol_buy = ov["volume"], _vol_at_buy(con, l["name"], l["bought_at"] or b["created_at"])
         rows.append({"line_id": l["id"], "name_zh": l["name_zh"], "qty": l["received_qty"],
                      "buy_each": l["buy_each"], "low": low, "median": med,
-                     "price": price if price > 0 else None, "volume": ov["volume"]})
+                     "price": price if price > 0 else None, "volume": vol, "vol_buy": vol_buy,
+                     "days": math.ceil(l["received_qty"] / vol) if vol else None,
+                     "liq": liquidity_note(vol, vol_buy, int(min_vol))})
     return {"rows": rows, "errors": errors}
+
+
+# ---------- v0.18：流动性（上架前复查 + 保护期提醒） ----------
+
+LIQ_DROP = 0.5            # 成交量跌到买入时的这个比例以下就提示
+LIQ_MISSING_HOURS = 48    # SkinPan 快照里这么久没出现这件（快照本身还在更新）就提示
+
+
+def _vol_at_buy(con, name: str, at: str | None) -> int | None:
+    """买入时（at 之前最后一次复核）记下的 Steam 24h 成交量。"""
+    if not at:
+        return None
+    r = con.execute("SELECT volume FROM item_prices WHERE name=? AND volume IS NOT NULL AND ts<=? ORDER BY ts DESC LIMIT 1",
+                    (name, at)).fetchone()
+    return int(r["volume"]) if r else None
+
+
+def liquidity_note(vol: int | None, vol_buy: int | None, min_vol: int) -> str | None:
+    """上架前：成交量比买入时少了一半以上，或低于选饰品时的门槛，返回说明；否则 None。"""
+    if vol is None:
+        return None
+    if vol_buy and vol < vol_buy * LIQ_DROP:
+        return f"成交变少：24h 成交 {vol}，买入时 {vol_buy}"
+    if min_vol and vol < min_vol:
+        return f"成交偏少：24h 成交 {vol}，低于选饰品时的门槛 {min_vol}"
+    return None
+
+
+def snapshot_liquidity(lines: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """保护期里的流动性，只用 SkinPan 快照（不额外请求 Steam）：买入时 vs 最近一次的成交量，
+    以及快照还在更新、这件却很久没出现（掉出了 SkinPan 的活跃榜单）。只和快照自己比，不和 Steam 的成交量混比。"""
+    from . import backtest
+    out: dict[int, dict[str, Any]] = {}
+    try:
+        con = backtest._con()
+        latest = con.execute("SELECT MAX(ts) FROM skinpan_snapshots WHERE volume IS NOT NULL").fetchone()[0]
+        if not latest:
+            return {}
+        latest_dt = datetime.fromisoformat(latest)
+        for l in lines:
+            at = l.get("bought_at")
+            if not at:
+                continue
+            q = "SELECT ts, volume FROM skinpan_snapshots WHERE name=? AND volume IS NOT NULL "
+            base = con.execute(q + "AND ts<=? ORDER BY ts DESC LIMIT 1", (l["name"], at)).fetchone()
+            if base is None or datetime.fromisoformat(at) - datetime.fromisoformat(base["ts"]) > timedelta(days=3):
+                base = con.execute(q + "AND ts>? AND ts<=? ORDER BY ts LIMIT 1",
+                                   (l["name"], at, (datetime.fromisoformat(at) + timedelta(days=1)).isoformat(sep=" "))).fetchone()
+            last = con.execute(q + "ORDER BY ts DESC LIMIT 1", (l["name"],)).fetchone()
+            if base is None or last is None:
+                continue  # 买入前后快照里就没有这件：没有比较的基准
+            gap_h = (latest_dt - datetime.fromisoformat(last["ts"])).total_seconds() / 3600
+            missing = gap_h >= LIQ_MISSING_HOURS
+            drop = not missing and base["volume"] > 0 and last["volume"] < base["volume"] * LIQ_DROP
+            out[l["id"]] = {"vol_buy": round(base["volume"], 1), "vol_now": round(last["volume"], 1),
+                            "last_seen": last["ts"], "missing": missing, "drop": drop,
+                            "missing_days": int(gap_h // 24)}
+    except Exception:  # 快照只是参考
+        log.exception("读快照成交量失败")
+    return out
 
 
 def net_each(price: float) -> float:
@@ -1916,7 +2063,7 @@ def _apply_config_patch(cfg: dict[str, Any], patch: dict[str, Any]) -> None:
             if tok and not re.fullmatch(r"[A-Za-z0-9]{16,64}", tok):
                 raise FlowError("CSQAQ 令牌应该是一串 16–64 位的字母和数字，请从 csqaq.com 头像 → 查看 ApiToken 复制")
             cfg["csqaq_token"] = tok
-        elif k == "auto_scan":
+        elif k in ("auto_scan", "skip_old_major_stickers"):
             cfg[k] = bool(v)
         elif k == "buy_market":
             if v not in BUY_MARKETS:

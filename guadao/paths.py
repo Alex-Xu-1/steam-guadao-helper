@@ -51,6 +51,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_rise_pct": 15.0,
     # v0.16：选饰品的排序。ratio = 只看比例；risk = 风险调整比例（历史回测通过、你点了按钮才会变成 risk）
     "rank_mode": "ratio",
+    # v0.18：新 Major 期间往届 Major 的印花：False = 只提示，True = 不选
+    "skip_old_major_stickers": False,
     "pad_percent": 8,
     # 交易保护期（天）
     "protection_days": 7,
